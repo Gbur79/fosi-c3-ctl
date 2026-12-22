@@ -1705,4 +1705,67 @@ mod tests {
         // Second stop() is a safe no-op.
         watcher.stop();
     }
+
+    #[test]
+    fn stamp_watcher_handle_empty_and_drop_joins_thread() {
+        let mut empty = StampWatcherHandle::empty();
+        assert!(empty.wake_wr.is_none());
+        assert!(empty.thread.is_none());
+        empty.stop();
+        drop(empty);
+
+        struct DropFlag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let watch_dir = tmp.path().join("watch-drop");
+        fs::create_dir_all(&watch_dir).unwrap();
+        let exited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = DropFlag(std::sync::Arc::clone(&exited));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let watcher = spawn_stamp_watcher(watch_dir.clone(), move || {
+            let _keep = &flag;
+            let _ = tx.send(());
+            true
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        write_stamp_atomic(&watch_dir, "drop-ping").unwrap();
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("expected stamp watcher event before drop");
+        assert!(!exited.load(Ordering::Acquire));
+
+        let start = Instant::now();
+        drop(watcher);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "stamp watcher Drop must wake and join immediately"
+        );
+        assert!(
+            exited.load(Ordering::Acquire),
+            "stamp watcher thread must have exited before Drop returned"
+        );
+    }
+
+    #[test]
+    fn open_lock_file_nofollow_rejects_fifo_and_foreign_uid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let uid = current_euid();
+
+        let reg = tmp.path().join("own.lock");
+        assert!(open_lock_file_nofollow(&reg, uid).is_ok());
+
+        let err_uid = open_lock_file_nofollow(&reg, uid.wrapping_add(1)).unwrap_err();
+        assert_eq!(err_uid.kind(), io::ErrorKind::PermissionDenied);
+
+        let fifo = tmp.path().join("bad.lock");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path in a private tempdir.
+        check_posix_rc(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }).unwrap();
+        let err_fifo = open_lock_file_nofollow(&fifo, uid).unwrap_err();
+        assert_eq!(err_fifo.kind(), io::ErrorKind::PermissionDenied);
+    }
 }

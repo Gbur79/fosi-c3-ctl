@@ -1343,6 +1343,71 @@ mod tests {
     }
 
     #[test]
+    fn track_child_drops_finished_and_tracks_then_reaps_live_child() {
+        if std::env::var_os("FOSI_TRAY_HOLD_STDIN").is_some() {
+            let mut buf = [0u8; 1];
+            let _ = std::io::Read::read(&mut std::io::stdin(), &mut buf);
+            return;
+        }
+        let wait_until_zombie = |pid: u32| {
+            let stat_path = format!("/proc/{pid}/stat");
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_secs(2) {
+                if let Ok(stat) = std::fs::read_to_string(&stat_path)
+                    && let Some((_, rest)) = stat.rsplit_once(')')
+                    && rest.trim_start().starts_with('Z')
+                {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("child pid {pid} did not reach zombie state within timeout");
+        };
+        let exe = std::env::current_exe().unwrap();
+        let spawn_finished = || {
+            let c = new_self_command(&exe)
+                .unwrap()
+                .args(["--help"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            wait_until_zombie(c.id());
+            c
+        };
+
+        let mut children = Vec::new();
+        track_child(&mut children, spawn_finished());
+        assert!(children.is_empty(), "finished child must not be retained");
+
+        let mut live = new_self_command(&exe)
+            .unwrap()
+            .args([
+                "--exact",
+                "tests::track_child_drops_finished_and_tracks_then_reaps_live_child",
+            ])
+            .env("FOSI_TRAY_HOLD_STDIN", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let live_stdin = live.stdin.take().unwrap();
+        let live_pid = live.id();
+        track_child(&mut children, live);
+        assert_eq!(children.len(), 1, "live child must be tracked");
+        assert_eq!(children[0].id(), live_pid);
+
+        drop(live_stdin);
+        wait_until_zombie(live_pid);
+        track_child(&mut children, spawn_finished());
+        assert!(
+            children.is_empty(),
+            "exited tracked child must be reaped and finished child dropped"
+        );
+    }
+
+    #[test]
     fn menu_busy_flags_disable_items_and_wiring_sends_actions() {
         let (tx_busy, _rx_busy) = mpsc::channel();
         let tray_busy = FosiTray {
