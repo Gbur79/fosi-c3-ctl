@@ -59,8 +59,24 @@ out=$(PATH="$tmp/bin:$PATH" bash "$verify_sh" --skip-footprint --mutants-list --
 out=$(PATH="$tmp/bin:$PATH" bash "$verify_sh" --mutants-only --diff-file "$tmp/empty.patch" 2>&1)
 [[ "$out" == *"MUTANTS: SKIP (empty diff)"* && "$out" == *"VERIFY_RUST: PASS"* ]] && ok || bad "empty_diff_skip" "$out"
 
-# 3. Scoped .fosi-mutants-dirty cleanup (leaf crate fosi-b only, not fosi-a)
+# 2b. Zero matching mutants skip + leaked delete-field narrowing (cargo-mutants 27.1.0 --re workaround)
 r1="$tmp/repo_mut"; init_repo "$r1"; : > "$tmp/cargo.log"
+mkdir -p "$tmp/bin2"
+cat > "$tmp/bin2/cargo" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "mutants" && "${2:-}" == "--list" ]]; then
+    [[ -n "${STUB_LIST:-}" ]] && printf '%b' "$STUB_LIST"; exit 0
+fi
+[[ "${1:-}" == "metadata" ]] && { printf '%s\n' '{"packages":[{"name":"fosi-a","dependencies":[]},{"name":"fosi-b","dependencies":[]}]}'; exit 0; }
+exit 0
+EOF
+chmod +x "$tmp/bin2/cargo"
+out=$(PATH="$tmp/bin2:$PATH" STUB_LIST="" bash "$r1/dev-tools/verify-rust.sh" --mutants-only --diff-file "$tmp/leaf.patch" 2>&1)
+[[ "$out" == *"MUTANTS: SKIP (0 matching mutants)"* && "$out" == *"VERIFY_RUST: PASS"* ]] && ok || bad "zero_matching_mutants_skip" "$out"
+out=$(PATH="$tmp/bin2:$PATH" STUB_LIST="crates/fosi-b/src/lib.rs:1:1: delete field foo in leaked\ncrates/fosi-b/src/lib.rs:2:1: replace target_fn with ()\n" bash "$r1/dev-tools/verify-rust.sh" --mutants-list --mutants-filter "target_fn" --diff-file "$tmp/leaf.patch" 2>&1)
+[[ "$out" == *"replace target_fn"* && "$out" != *"delete field foo"* ]] && ok || bad "filter_drops_leaked_delete_field" "$out"
+
+# 3. Scoped .fosi-mutants-dirty cleanup (leaf crate fosi-b only, not fosi-a)
 PATH="$tmp/bin:$PATH" CARGO_LOG="$tmp/cargo.log" CARGO_TARGET_DIR="$tmp/tgt" bash "$r1/dev-tools/verify-rust.sh" --mutants-only --diff-file "$tmp/leaf.patch" >/dev/null 2>&1
 grep -q 'clean.*-p fosi-b' "$tmp/cargo.log" && ! grep -q 'clean.*-p fosi-a' "$tmp/cargo.log" && ok || bad "scoped_dirty_cleanup" "$(cat "$tmp/cargo.log")"
 

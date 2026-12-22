@@ -39,7 +39,7 @@ target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
 cov_target_dir="$target_dir/llvm-cov"
 dirty_stamp="$target_dir/.fosi-mutants-dirty"
 log=$(mktemp /tmp/fosi-c3-verify.XXXXXX.log)
-diff_file=""; mut_dir=""; keep_log=0
+diff_file=""; filtered_diff=""; list_out=""; mut_dir=""; keep_log=0
 
 clean_dirty_pkgs() {
     [[ -f "$dirty_stamp" ]] || return 0
@@ -53,6 +53,8 @@ cleanup() {
     clean_dirty_pkgs
     [[ -n "$mut_dir" && -d "$mut_dir" ]] && rm -rf -- "$mut_dir"
     [[ -n "$diff_file" && -e "$diff_file" ]] && rm -f -- "$diff_file"
+    [[ -n "$filtered_diff" && -e "$filtered_diff" ]] && rm -f -- "$filtered_diff"
+    [[ -n "$list_out" && -e "$list_out" ]] && rm -f -- "$list_out"
     (( ! keep_log )) && [[ -n "$log" && -e "$log" ]] && rm -f -- "$log"
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
@@ -182,16 +184,47 @@ if (( run_mutants )); then
     else
         mut_args=(--in-diff "$local_diff")
         [[ -n "$mutants_filter" ]] && mut_args+=(--re "$mutants_filter")
-        if (( mutants_list )); then cargo mutants --list "${mut_args[@]}"
-        else
-            mut_dir=$(mktemp -d /var/tmp/fosi-c3-mutants.XXXXXX); mkdir -p -- "$target_dir"
-            if ! dirty_crates_for_diff "$local_diff" >"$dirty_stamp" 2>/dev/null || [[ ! -s "$dirty_stamp" ]]; then
-                find "$repo_root/crates" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -u > "$dirty_stamp"
+        filtered_diff=$(mktemp /tmp/fosi-c3-mutfilter.XXXXXX.patch); list_out=$(mktemp /tmp/fosi-c3-mutlist.XXXXXX.txt)
+        NO_COLOR=1 CARGO_TERM_COLOR=never cargo mutants --list "${mut_args[@]}" >"$list_out"
+        filter_rc=0
+        PYTHONDONTWRITEBYTECODE=1 python3 -B - "$list_out" "$mutants_filter" "$filtered_diff" <<'PY' || filter_rc=$?
+import pathlib, re, sys
+lines = [l for l in pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines() if l.strip()]
+pat, out_patch = sys.argv[2], pathlib.Path(sys.argv[3])
+if not pat: sys.exit(10 if not lines else 0)
+rx = re.compile(pat)
+kept = [l for l in lines if rx.search(l)]
+if not kept: sys.exit(10)
+if len(kept) == len(lines): sys.exit(0)
+by_file = {}
+for l in kept:
+    if (m := re.match(r"^([^:]+):(\d+):", l)): by_file.setdefault(m.group(1), set()).add(int(m.group(2)))
+if not by_file: sys.exit(0)
+chunks = []
+for f, lns in sorted(by_file.items()):
+    src = pathlib.Path(f).read_text(encoding="utf-8", errors="replace").splitlines()
+    chunks.append(f"diff --git a/{f} b/{f}\n--- a/{f}\n+++ b/{f}\n")
+    chunks.extend(f"@@ -{ln},0 +{ln},1 @@\n+{src[ln - 1]}\n" for ln in sorted(lns) if 1 <= ln <= len(src))
+out_patch.write_text("".join(chunks), encoding="utf-8")
+pathlib.Path(sys.argv[1]).write_text("\n".join(kept) + "\n", encoding="utf-8")
+sys.exit(20)
+PY
+        if (( filter_rc == 10 )); then printf 'MUTANTS: SKIP (0 matching mutants)\n'
+        elif (( filter_rc == 20 )); then mut_args=(--in-diff "$filtered_diff" --re "$mutants_filter")
+        elif (( filter_rc != 0 )); then exit "$filter_rc"; fi
+        if (( filter_rc != 10 )); then
+            if (( mutants_list )); then cat "$list_out"
+            else
+                mut_dir=$(mktemp -d /var/tmp/fosi-c3-mutants.XXXXXX); mkdir -p -- "$target_dir"
+                if ! dirty_crates_for_diff "$local_diff" >"$dirty_stamp" 2>/dev/null || [[ ! -s "$dirty_stamp" ]]; then
+                    find "$repo_root/crates" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -u > "$dirty_stamp"
+                fi
+                run_step "mutants-diff" env TMPDIR="$mut_dir" CARGO_TARGET_DIR="$target_dir" CARGO_NET_OFFLINE=true \
+                    cargo mutants "${mut_args[@]}" --output "$mut_dir" --copy-target=false --copy-vcs=false --timeout 60
+                clean_dirty_pkgs
             fi
-            run_step "mutants-diff" env TMPDIR="$mut_dir" CARGO_TARGET_DIR="$target_dir" CARGO_NET_OFFLINE=true \
-                cargo mutants "${mut_args[@]}" --output "$mut_dir" --copy-target=false --copy-vcs=false --timeout 60
-            clean_dirty_pkgs
         fi
+        rm -f -- "$filtered_diff" "$list_out"; filtered_diff=""; list_out=""
     fi
     [[ -n "$diff_file" ]] && { rm -f -- "$diff_file"; diff_file=""; }
 fi
