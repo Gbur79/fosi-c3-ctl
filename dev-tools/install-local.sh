@@ -9,6 +9,7 @@ repo_root=$(cd -- "$script_dir/.." && pwd -P)
 skip_build=0
 desktop_shortcut=0
 restart_apps=0
+autostart_tray=0
 dry_run=0
 
 usage() {
@@ -22,6 +23,7 @@ and installs ~/.local/share/applications/fosi-c3-gui.desktop.
 Options:
   --skip-build        Use existing target/release/* binaries without rebuilding
   --desktop-shortcut  Also install an executable shortcut in the Desktop directory
+  --autostart         Install ~/.config/autostart/fosi-c3-tray.desktop
   --restart           Restart running fosi-c3-tray and fosi-c3-gui after install
   --dry-run           Print planned actions without modifying files
   -h, --help          Show this help message
@@ -32,6 +34,7 @@ while (( $# > 0 )); do
     case "$1" in
         --skip-build) skip_build=1; shift ;;
         --desktop-shortcut) desktop_shortcut=1; shift ;;
+        --autostart) autostart_tray=1; shift ;;
         --restart) restart_apps=1; shift ;;
         --dry-run) dry_run=1; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -148,6 +151,34 @@ else
     fi
     if command -v kbuildsycoca6 >/dev/null 2>&1; then
         kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
+    fi
+fi
+
+if (( autostart_tray )); then
+    autostart_dir="$HOME/.config/autostart"
+    autostart_file="$autostart_dir/fosi-c3-tray.desktop"
+    autostart_content=$(cat <<EOF
+[Desktop Entry]
+Type=Application
+Name=Fosi Audio C3 Tray
+Comment=SPIDER S System Tray Sentinel and Quick Controls
+Exec=$bin_dir/fosi-c3-tray
+Icon=fosi-c3-gui
+Terminal=false
+Categories=AudioVideo;Audio;Mixer;
+X-KDE-autostart-after=panel
+StartupNotify=false
+EOF
+)
+    if (( dry_run )); then
+        printf 'DRY-RUN: write %s\n' "$autostart_file"
+    else
+        mkdir -p "$autostart_dir"
+        printf '%s\n' "$autostart_content" > "$autostart_file"
+        chmod 644 "$autostart_file"
+        if command -v desktop-file-validate >/dev/null 2>&1; then
+            desktop-file-validate "$autostart_file"
+        fi
     fi
 fi
 
