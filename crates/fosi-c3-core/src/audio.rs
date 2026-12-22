@@ -1,0 +1,501 @@
+use crate::exec::run_capture;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io;
+use std::path::Path;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HwParamsSnapshot {
+    pub format: String,
+    pub rate_hz: u32,
+    pub channels: u32,
+    pub period_size: Option<u32>,
+    pub buffer_size: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlsaStreamInfo {
+    pub running: bool,
+    pub formats: Vec<String>,
+    pub supported_rates: Vec<u32>,
+    pub has_capture_stream: bool,
+    pub clock_valid: Option<bool>,
+    pub hw_params: Option<HwParamsSnapshot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SinkSummary {
+    pub id: u32,
+    pub name: String,
+    pub is_default: bool,
+    pub volume_linear: Option<f64>,
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PipeWireSnapshot {
+    pub clock_rate: Option<u32>,
+    pub allowed_rates: Vec<u32>,
+    pub quantum: Option<u32>,
+    pub sinks: Vec<SinkSummary>,
+    pub fosi_sink_id: Option<u32>,
+    pub default_sink_is_fosi: bool,
+    pub default_source_present: bool,
+    pub fosi_source_present: bool,
+    pub fosi_source_id: Option<u32>,
+    pub fosi_source_volume: Option<f64>,
+    pub fosi_source_muted: bool,
+    pub has_user_peq_conf: bool,
+    pub has_user_rates_conf: bool,
+}
+
+/// Parses `/proc/asound/C3/stream0` (pure file I/O, zero subprocesses).
+pub fn parse_alsa_stream0(text: &str) -> AlsaStreamInfo {
+    let mut running = false;
+    let mut formats = Vec::new();
+    let mut supported_rates = Vec::new();
+    let mut has_capture_stream = false;
+
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.starts_with("Capture:") {
+            has_capture_stream = true;
+        }
+        if let Some(status) = line.strip_prefix("Status:") {
+            if status.trim().eq_ignore_ascii_case("Running") {
+                running = true;
+            }
+        } else if let Some(fmt) = line.strip_prefix("Format:") {
+            let f = fmt.trim().to_string();
+            if !formats.contains(&f) {
+                formats.push(f);
+            }
+        } else if let Some(rates_str) = line.strip_prefix("Rates:") {
+            for tok in rates_str.split(',') {
+                if let Ok(r) = tok.trim().parse::<u32>()
+                    && !supported_rates.contains(&r)
+                {
+                    supported_rates.push(r);
+                }
+            }
+        }
+    }
+    supported_rates.sort_unstable();
+    AlsaStreamInfo {
+        running,
+        formats,
+        supported_rates,
+        has_capture_stream,
+        clock_valid: None,
+        hw_params: None,
+    }
+}
+
+/// Parses `/proc/asound/C3/pcm0p/sub0/hw_params` (returns `None` when stream is `"closed"`).
+pub fn parse_alsa_hw_params(text: &str) -> Option<HwParamsSnapshot> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("closed") {
+        return None;
+    }
+    let mut format = None;
+    let mut rate_hz = None;
+    let mut channels = None;
+    let mut period_size = None;
+    let mut buffer_size = None;
+    for raw in trimmed.lines() {
+        let Some((k, v)) = raw.split_once(':') else {
+            continue;
+        };
+        let val = v.trim();
+        match k.trim() {
+            "format" => format = Some(val.to_string()),
+            "rate" => {
+                rate_hz = val
+                    .split_whitespace()
+                    .next()
+                    .and_then(|t| t.parse::<u32>().ok());
+            }
+            "channels" => channels = val.parse::<u32>().ok(),
+            "period_size" => period_size = val.parse::<u32>().ok(),
+            "buffer_size" => buffer_size = val.parse::<u32>().ok(),
+            _ => {}
+        }
+    }
+    Some(HwParamsSnapshot {
+        format: format?,
+        rate_hz: rate_hz?,
+        channels: channels.unwrap_or(2),
+        period_size,
+        buffer_size,
+    })
+}
+
+/// Pure `/proc/asound/C3/pcm0p/sub0/hw_params` reader (zero subprocesses; safe for 1 Hz polling).
+pub fn probe_alsa_hw_params(asound_root: &Path) -> Option<HwParamsSnapshot> {
+    fs::read_to_string(asound_root.join("C3/pcm0p/sub0/hw_params"))
+        .ok()
+        .and_then(|t| parse_alsa_hw_params(&t))
+}
+
+pub fn probe_alsa_c3(asound_root: &Path) -> Option<AlsaStreamInfo> {
+    let stream_path = asound_root.join("C3/stream0");
+    let text = fs::read_to_string(stream_path).ok()?;
+    let mut info = parse_alsa_stream0(&text);
+    info.hw_params = probe_alsa_hw_params(asound_root);
+    if let Ok(out) = run_capture(
+        "/usr/bin/amixer",
+        &["-c", "C3", "cget", "name='Fosi Internal Clock Validity'"],
+    ) {
+        if out.contains("values=on") {
+            info.clock_valid = Some(true);
+        } else if out.contains("values=off") {
+            info.clock_valid = Some(false);
+        }
+    }
+    Some(info)
+}
+
+pub fn parse_pw_metadata_settings(text: &str) -> (Option<u32>, Vec<u32>, Option<u32>) {
+    let mut clock_rate = None;
+    let mut allowed_rates = Vec::new();
+    let mut quantum = None;
+    for line in text.lines() {
+        if line.contains("key:'clock.rate'") {
+            clock_rate = extract_quoted_value(line).and_then(|v| v.parse().ok());
+        } else if line.contains("key:'clock.allowed-rates'") {
+            if let Some(val) = extract_quoted_value(line) {
+                let inner = val.trim_matches(|c| c == '[' || c == ']');
+                for tok in inner.split(|c: char| c == ',' || c.is_whitespace()) {
+                    if let Ok(r) = tok.parse::<u32>() {
+                        allowed_rates.push(r);
+                    }
+                }
+            }
+        } else if line.contains("key:'clock.quantum'") {
+            quantum = extract_quoted_value(line).and_then(|v| v.parse().ok());
+        }
+    }
+    allowed_rates.sort_unstable();
+    (clock_rate, allowed_rates, quantum)
+}
+
+fn extract_quoted_value(line: &str) -> Option<&str> {
+    let (_, after) = line.split_once("value:'")?;
+    let (val, _) = after.split_once('\'')?;
+    Some(val)
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ParsedWpctlStatus {
+    pub sinks: Vec<SinkSummary>,
+    pub default_source_present: bool,
+    pub fosi_source_present: bool,
+    pub fosi_source_id: Option<u32>,
+    pub fosi_source_volume: Option<f64>,
+    pub fosi_source_muted: bool,
+}
+
+/// Parses `wpctl status` Audio Sinks/Sources blocks cleanly.
+pub fn parse_wpctl_status_full(text: &str) -> ParsedWpctlStatus {
+    let mut out = ParsedWpctlStatus::default();
+    let mut section = "";
+
+    for raw in text.lines() {
+        let line = raw.trim_start_matches(['│', '├', '└', '─', ' ']).trim();
+        if line.starts_with("Sinks:") {
+            section = "sinks";
+            continue;
+        } else if line.starts_with("Sources:") {
+            section = "sources";
+            continue;
+        } else if line.starts_with("Filters:") || line.starts_with("Video") {
+            section = "";
+            continue;
+        }
+        if section == "sinks" && !line.is_empty() {
+            let (is_default, rest) = if let Some(r) = line.strip_prefix('*') {
+                (true, r.trim())
+            } else {
+                (false, line)
+            };
+            if let Some((id_str, desc)) = rest.split_once('.')
+                && let Ok(id) = id_str.trim().parse::<u32>()
+            {
+                let (name, vol, muted) = parse_wpctl_entry(desc.trim());
+                out.sinks.push(SinkSummary {
+                    id,
+                    name,
+                    is_default,
+                    volume_linear: vol,
+                    muted,
+                });
+            }
+        } else if section == "sources" && !line.is_empty() {
+            let rest = if let Some(r) = line.strip_prefix('*') {
+                out.default_source_present = true;
+                r.trim()
+            } else {
+                line
+            };
+            if rest.to_ascii_lowercase().contains("fosi") {
+                out.fosi_source_present = true;
+                if out.fosi_source_id.is_none()
+                    && let Some((id_str, desc)) = rest.split_once('.')
+                    && let Ok(id) = id_str.trim().parse::<u32>()
+                {
+                    let (_name, vol, muted) = parse_wpctl_entry(desc.trim());
+                    out.fosi_source_id = Some(id);
+                    out.fosi_source_volume = vol;
+                    out.fosi_source_muted = muted;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Parses `wpctl status` Audio Sinks/Sources blocks cleanly.
+pub fn parse_wpctl_status(text: &str) -> (Vec<SinkSummary>, bool, bool) {
+    let parsed = parse_wpctl_status_full(text);
+    (
+        parsed.sinks,
+        parsed.default_source_present,
+        parsed.fosi_source_present,
+    )
+}
+
+/// Returns IDs of all unmuted non-Fosi sinks (`NO-HDMI-BLAST-001` guards ALL volumes, not just >= 0.95).
+pub fn non_fosi_unmuted_sink_ids(sinks: &[SinkSummary]) -> Vec<u32> {
+    sinks
+        .iter()
+        .filter(|s| !s.muted && !s.name.to_ascii_lowercase().contains("fosi"))
+        .map(|s| s.id)
+        .collect()
+}
+
+/// Extracts and validates the Fosi C3 PipeWire card name from `pactl list cards short`.
+/// Handles both UAC 1.0 (`alsa_card.usb-XMOS_Fosi_Audio_C3-00`) and UAC 2.0 (`alsa_card.usb-Fosi_Fosi_Audio_C3-00`).
+pub fn parse_fosi_pw_card_name(pactl_cards_short: &str) -> Option<String> {
+    for line in pactl_cards_short.lines() {
+        let Some(name) = line.split_whitespace().nth(1) else {
+            continue;
+        };
+        if name.starts_with("alsa_card.")
+            && !name.starts_with('-')
+            && name.to_ascii_lowercase().contains("fosi")
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+        {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+pub fn set_pw_sink_mute(id: u32, muted: bool) -> io::Result<()> {
+    let id_str = id.to_string();
+    let flag = if muted { "1" } else { "0" };
+    let _ = run_capture("/usr/bin/wpctl", &["set-mute", &id_str, flag])?;
+    Ok(())
+}
+
+pub fn format_pw_volume_arg(norm: f64) -> String {
+    let clamped = if norm.is_finite() {
+        norm.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    format!("{clamped:.2}")
+}
+
+pub fn set_pw_source_volume(id: u32, norm: f64) -> io::Result<()> {
+    let id_str = id.to_string();
+    let vol_str = format_pw_volume_arg(norm);
+    let _ = run_capture("/usr/bin/wpctl", &["set-volume", &id_str, &vol_str])?;
+    Ok(())
+}
+
+pub fn set_pw_default(id: u32) -> io::Result<()> {
+    let id_str = id.to_string();
+    let _ = run_capture("/usr/bin/wpctl", &["set-default", &id_str])?;
+    Ok(())
+}
+
+fn parse_wpctl_entry(desc: &str) -> (String, Option<f64>, bool) {
+    let muted = desc.contains("MUTED");
+    let Some(idx) = desc.rfind("[vol:") else {
+        return (desc.to_string(), None, muted);
+    };
+    let name = desc[..idx].trim().to_string();
+    let vol_part = desc[idx + 5..].trim_end_matches(']').trim();
+    let vol_token = vol_part.split_whitespace().next();
+    let vol = vol_token.and_then(|t| t.parse::<f64>().ok());
+    (name, vol, muted)
+}
+
+fn build_pipewire_snapshot(meta: &str, status: &str) -> PipeWireSnapshot {
+    let (clock_rate, allowed_rates, quantum) = parse_pw_metadata_settings(meta);
+    let parsed = parse_wpctl_status_full(status);
+    let fosi_sink = parsed
+        .sinks
+        .iter()
+        .find(|s| s.name.to_ascii_lowercase().contains("fosi"));
+    let fosi_sink_id = fosi_sink.map(|s| s.id);
+    let default_sink_is_fosi = fosi_sink.is_some_and(|s| s.is_default);
+
+    let cfg_dir = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")));
+    let (has_user_peq_conf, has_user_rates_conf) = cfg_dir
+        .map(|d| {
+            let pw = d.join("pipewire/pipewire.conf.d");
+            (
+                pw.join("60-fosi-c3-peq.conf").exists(),
+                pw.join("50-fosi-c3-rates.conf").exists(),
+            )
+        })
+        .unwrap_or((false, false));
+
+    PipeWireSnapshot {
+        clock_rate,
+        allowed_rates,
+        quantum,
+        sinks: parsed.sinks,
+        fosi_sink_id,
+        default_sink_is_fosi,
+        default_source_present: parsed.default_source_present,
+        fosi_source_present: parsed.fosi_source_present,
+        fosi_source_id: parsed.fosi_source_id,
+        fosi_source_volume: parsed.fosi_source_volume,
+        fosi_source_muted: parsed.fosi_source_muted,
+        has_user_peq_conf,
+        has_user_rates_conf,
+    }
+}
+
+/// Fail-closed PipeWire probe for safety-critical workflows (`NO-HDMI-BLAST-001`).
+pub fn probe_pipewire_checked() -> io::Result<PipeWireSnapshot> {
+    let meta = run_capture("/usr/bin/pw-metadata", &["-n", "settings"]).unwrap_or_default();
+    let status = run_capture("/usr/bin/wpctl", &["status"])?;
+    Ok(build_pipewire_snapshot(&meta, &status))
+}
+
+pub fn probe_pipewire() -> PipeWireSnapshot {
+    let meta = run_capture("/usr/bin/pw-metadata", &["-n", "settings"]).unwrap_or_default();
+    let status = run_capture("/usr/bin/wpctl", &["status"]).unwrap_or_default();
+    build_pipewire_snapshot(&meta, &status)
+}
+
+/// Converts `wpctl status` cubic perceptual volume (`v = linear^(1/3)`) to dB (`60 * log10(v)`).
+pub fn volume_wpctl_cubic_to_db(vol: f64) -> f64 {
+    if vol <= 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    60.0 * vol.log10()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_live_stream0_format() {
+        let sample = "\
+Playback:
+  Status: Stop
+    Format: S32_LE
+    Rates: 44100, 48000, 96000, 384000
+    Format: DSD_U32_BE
+    Rates: 44100, 384000
+";
+        let info = parse_alsa_stream0(sample);
+        assert!(!info.running);
+        assert!(!info.has_capture_stream);
+        assert_eq!(info.formats, vec!["S32_LE", "DSD_U32_BE"]);
+        assert_eq!(info.supported_rates, vec![44100, 48000, 96000, 384000]);
+        assert!(parse_alsa_hw_params("closed\n").is_none());
+        let hw = parse_alsa_hw_params(
+            "access: MMAP_INTERLEAVED\nformat: S32_LE\nchannels: 2\nrate: 192000 (192000/1)\nperiod_size: 1024\nbuffer_size: 4096\n",
+        )
+        .unwrap();
+        assert_eq!(hw.format, "S32_LE");
+        assert_eq!(hw.rate_hz, 192000);
+        assert_eq!(hw.channels, 2);
+        assert_eq!(hw.period_size, Some(1024));
+    }
+
+    #[test]
+    fn parses_pw_metadata_and_wpctl_status() {
+        let meta = "update: id:0 key:'clock.rate' value:'48000' type:''\n\
+                    update: id:0 key:'clock.allowed-rates' value:'[ 48000 ]' type:''\n\
+                    update: id:0 key:'clock.quantum' value:'1024' type:''\n";
+        let (rate, allowed, quantum) = parse_pw_metadata_settings(meta);
+        assert_eq!(rate, Some(48000));
+        assert_eq!(allowed, vec![48000]);
+        assert_eq!(quantum, Some(1024));
+
+        let wp = "\
+Audio
+ ├─ Sinks:
+ │      73. GM204 HDMI [DELL U2722DE] [vol: 1.00]
+ │  *   86. Fosi Audio C3 Digital Stereo (IEC958) [vol: 0.59]
+ ├─ Sources:
+ │      53. Built-in Audio Analog Stereo [vol: 1.00]
+ ├─ Filters:
+";
+        let (sinks, def_src, fosi_src) = parse_wpctl_status(wp);
+        assert_eq!(sinks.len(), 2);
+        assert!(sinks[1].is_default);
+        assert_eq!(sinks[1].volume_linear, Some(0.59));
+        assert!(!def_src);
+        assert!(!fosi_src);
+        assert!((volume_wpctl_cubic_to_db(0.59) - (-13.75)).abs() < 0.05);
+    }
+
+    #[test]
+    fn parses_fosi_source_card_name_and_unmuted_fallbacks() {
+        let wp = "\
+Audio
+ ├─ Sinks:
+ │  *   51. GM204 HDMI [DELL U2722DE] [vol: 0.80]
+ │      52. Built-in Audio IEC958 [vol: 0.40 MUTED]
+ │      85. Fosi Audio C3 Analog Stereo [vol: 1.00]
+ ├─ Sources:
+ │      53. Built-in Audio Analog Stereo [vol: 1.00]
+ │  *   86. Fosi Audio C3 Analog Stereo [vol: 0.72]
+ ├─ Filters:
+";
+        let full = parse_wpctl_status_full(wp);
+        assert_eq!(full.fosi_source_id, Some(86));
+        assert_eq!(full.fosi_source_volume, Some(0.72));
+        assert!(!full.fosi_source_muted);
+        assert!(full.default_source_present);
+        assert!(full.fosi_source_present);
+        // Includes HDMI at 0.80 (< 0.95!), excludes muted 52 and Fosi 85.
+        assert_eq!(non_fosi_unmuted_sink_ids(&full.sinks), vec![51]);
+
+        let cards_uac1 = "\
+43\talsa_card.pci-0000_01_00.1\talsa
+307\talsa_card.usb-XMOS_Fosi_Audio_C3-00\talsa
+";
+        assert_eq!(
+            parse_fosi_pw_card_name(cards_uac1).as_deref(),
+            Some("alsa_card.usb-XMOS_Fosi_Audio_C3-00")
+        );
+        let cards_uac2 = "308\talsa_card.usb-Fosi_Fosi_Audio_C3-00\talsa\n";
+        assert_eq!(
+            parse_fosi_pw_card_name(cards_uac2).as_deref(),
+            Some("alsa_card.usb-Fosi_Fosi_Audio_C3-00")
+        );
+        assert_eq!(
+            parse_fosi_pw_card_name("1\t-fosi-bad\talsa\n2\talsa_card.fosi;rm\talsa\n"),
+            None
+        );
+        assert_eq!(format_pw_volume_arg(f64::NAN), "0.00");
+        assert_eq!(format_pw_volume_arg(f64::INFINITY), "0.00");
+        assert_eq!(format_pw_volume_arg(1.8), "1.00");
+        assert_eq!(format_pw_volume_arg(-0.3), "0.00");
+        assert_eq!(format_pw_volume_arg(0.65), "0.65");
+    }
+}

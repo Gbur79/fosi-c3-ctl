@@ -1,0 +1,1184 @@
+import { ScrollView } from "std-widgets.slint";
+
+export struct DiagnosticRow {
+    id: string,
+    severity: string,
+    title: string,
+    detail: string,
+    fixable: bool,
+    fix-label: string,
+}
+
+export struct EqBandRow {
+    index: int,
+    freq: string,
+    gain: string,
+    q: string,
+    active: bool,
+}
+
+component LedDot inherits Rectangle {
+    in property <string> label;
+    in property <bool> lit: false;
+    in property <color> lit-color: #F59E0B;
+    in property <bool> label-right: true;
+    in property <bool> clickable: false;
+    in property <string> tooltip-text: "";
+    callback clicked();
+    height: 18px;
+    background: root.clickable && dot-touch.has-hover ? #1E293B.with-alpha(0.75) : transparent;
+    border-radius: 4px;
+
+    HorizontalLayout {
+        spacing: 6px;
+        alignment: start;
+
+        Rectangle {
+            width: 14px;
+            height: 14px;
+            y: 2px;
+            border-radius: 7px;
+            background: root.lit ? root.lit-color.with-alpha(0.24) : transparent;
+
+            Rectangle {
+                x: 3px;
+                y: 3px;
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: root.lit ? root.lit-color : #1E293B;
+                border-width: 1px;
+                border-color: root.lit ? root.lit-color : (root.clickable && dot-touch.has-hover ? #94A3B8 : #334155);
+            }
+        }
+
+        if root.label-right: Text {
+            text: root.label;
+            font-size: 11px;
+            color: root.lit ? #E2E8F0 : (root.clickable && dot-touch.has-hover ? #CBD5E1 : #64748B);
+            vertical-alignment: center;
+        }
+    }
+
+    dot-touch := TouchArea {
+        enabled: root.clickable;
+        mouse-cursor: root.clickable ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+    if root.tooltip-text != "": Tooltip {
+        Rectangle {
+            background: #11161E;
+            border-radius: 4px;
+            border-width: 1px;
+            border-color: #334155;
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                padding-top: 5px;
+                padding-bottom: 5px;
+                Text {
+                    text: root.tooltip-text;
+                    font-size: 10px;
+                    color: #E2E8F0;
+                    wrap: word-wrap;
+                    max-width: 240px;
+                }
+            }
+        }
+    }
+}
+
+component Chip inherits Rectangle {
+    in property <string> text;
+    in property <color> accent: #38BDF8;
+    height: 22px;
+    vertical-stretch: 0;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: root.accent.with-alpha(0.45);
+    background: root.accent.with-alpha(0.12);
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        Text {
+            text: root.text;
+            font-size: 11px;
+            color: root.accent;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component AppVersionChip inherits Rectangle {
+    in property <string> text;
+    in property <bool> clickable: false;
+    in property <bool> busy: false;
+    in property <string> tooltip-text: "";
+    callback clicked();
+
+    height: 22px;
+    vertical-stretch: 0;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: root.clickable ? #22C55E : #334155;
+    background: root.clickable
+        ? (ver-touch.pressed ? #22C55E.with-alpha(0.32) : (ver-touch.has-hover ? #22C55E.with-alpha(0.24) : #22C55E.with-alpha(0.14)))
+        : #1E293B.with-alpha(0.65);
+    opacity: root.busy ? 0.65 : 1.0;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        Text {
+            text: root.text;
+            font-size: 11px;
+            color: root.clickable ? #86EFAC : #94A3B8;
+            vertical-alignment: center;
+        }
+    }
+
+    ver-touch := TouchArea {
+        enabled: root.clickable && !root.busy;
+        mouse-cursor: root.clickable && !root.busy ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+    if root.tooltip-text != "": Tooltip {
+        Rectangle {
+            background: #11161E;
+            border-radius: 4px;
+            border-width: 1px;
+            border-color: #334155;
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                padding-top: 5px;
+                padding-bottom: 5px;
+                Text {
+                    text: root.tooltip-text;
+                    font-size: 10px;
+                    color: #E2E8F0;
+                    wrap: word-wrap;
+                    max-width: 280px;
+                }
+            }
+        }
+    }
+}
+
+component ActionBtn inherits Rectangle {
+    in property <string> text;
+    in property <bool> active: false;
+    in property <color> accent: #38BDF8;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    in property <string> tooltip-text: "";
+    callback clicked();
+
+    height: 28px;
+    border-radius: 5px;
+    border-width: 1px;
+    opacity: root.enabled ? 1.0 : 0.45;
+    border-color: root.danger ? #EF4444 : (root.active ? root.accent : #334155);
+    background: !root.enabled
+        ? #0D1117
+        : (touch.pressed
+            ? (root.danger ? #EF4444.with-alpha(0.32) : root.accent.with-alpha(0.28))
+            : (root.active ? root.accent.with-alpha(0.16) : (touch.has-hover ? #1E293B : #111827)));
+
+    Text {
+        text: root.text;
+        font-size: 11px;
+        color: root.danger ? #FCA5A5 : (root.active ? root.accent : #CBD5E1);
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+    if root.tooltip-text != "": Tooltip {
+        Rectangle {
+            background: #11161E;
+            border-radius: 4px;
+            border-width: 1px;
+            border-color: #334155;
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                padding-top: 5px;
+                padding-bottom: 5px;
+                Text {
+                    text: root.tooltip-text;
+                    font-size: 10px;
+                    color: #E2E8F0;
+                    wrap: word-wrap;
+                    max-width: 240px;
+                }
+            }
+        }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "Fosi Audio C3 — SPIDER S Controller";
+    in property <image> app-icon;
+    icon: root.app-icon;
+    preferred-width: 880px;
+    preferred-height: root.drawer-open ? 732px : 584px;
+    min-width: 840px;
+    min-height: root.drawer-open ? 716px : 568px;
+    background: #0D1117;
+
+    // Telemetry state
+    in-out property <int> active-tab: 0;
+    in-out property <bool> drawer-open: false;
+    in property <bool> connected: false;
+    in property <bool> is-uac1: false;
+    in property <bool> write-certified: false;
+    in property <string> uac-label: "OFFLINE";
+    in property <string> fw-label: "FW —";
+    in property <string> app-version-label: "v0.1.0 · LOCAL";
+    in property <bool> app-update-clickable: false;
+    in property <bool> app-update-busy: false;
+    in property <string> app-update-tooltip: "";
+    in property <string> preset-label: "Preset: —";
+    in property <string> hw-params-label: "stream closed";
+    in property <string> calls-grade: "—";
+    in property <string> music-grade: "—";
+    in property <color> accent-color: #64748B;
+    in property <int> warn-count: 0;
+    in property <string> status-banner: "";
+    in property <string> mic-test-short-label: "Test Default Mic (3s)";
+    in property <string> mic-test-full-label: "Test Default Mic (3s + Playback)";
+    in property <string> mic-test-hint: "Records 3s from default PipeWire mic into RAM & plays back";
+    in property <string> mode-work-label: "Work / Call: UAC 1.0 + Low Gain + Voice EQ";
+    in property <string> mode-music-label: "Music / Hi-Fi: UAC 2.0 + Low Gain + EQ Off";
+    in property <string> switch-uac1-label: "UAC 1.0 Only (Keep Gain/EQ)";
+    in property <string> switch-uac2-label: "UAC 2.0 Only (Keep Gain/EQ)";
+
+    // Live hardware controls
+    in-out property <float> vol-norm: 0.0; // 0.0 = -85 dB (bottom), 1.0 = 0.0 dB (top)
+    in-out property <string> vol-db-label: "—";
+    in property <bool> vol-cap-warning: false;
+    in property <bool> fosi-source-available: false;
+    in-out property <float> mic-norm: 0.0;
+    in-out property <string> mic-label: "No mic (UAC 2.0)";
+    in property <bool> switch-busy: false;
+    in property <bool> nr-available: false;
+    in property <bool> nr-enabled: false;
+    in property <bool> muted: false;
+    in property <bool> high-gain: false;
+    in property <bool> eq-enabled: false;
+    in property <bool> led-enabled: false;
+    in property <bool> fps-active: false;
+    in property <bool> spatial71-active: false;
+    in property <bool> uac-pcm-active: false;
+
+    // PEQ data
+    in property <image> peq-image;
+    in property <string> peq-peak-label: "Peak: 0.00 dB";
+    in property <bool> peq-clipping: false;
+    in property <int> peq-slot-index: 0;
+    in property <int> peq-preamp-db: 0;
+    in property <[EqBandRow]> peq-bands: [];
+
+    // Diagnostics
+    in property <[DiagnosticRow]> diagnostics: [];
+
+    // Callbacks
+    callback toggle-mute();
+    callback toggle-gain();
+    callback toggle-led();
+    callback toggle-eq();
+    callback toggle-fps();
+    callback toggle-spatial71();
+    callback panic-drop();
+    callback refresh-now();
+    callback vol-drag-start(float);
+    callback vol-drag-move(float);
+    callback vol-drag-end();
+    callback mic-drag-start(float);
+    callback mic-drag-move(float);
+    callback mic-drag-end();
+    callback switch-uac(bool);
+    callback work-call-mode();
+    callback music-hifi-mode();
+    callback toggle-nr();
+    callback copy-safe-eq();
+    callback disable-pw-peq();
+    callback mic-check-hear();
+    callback run-fix(string);
+    callback app-update-clicked();
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 10px;
+
+        // ── Top Telemetry Header ─────────────────────────────────────────
+        Rectangle {
+            height: 44px;
+            vertical-stretch: 0;
+            background: #11161E;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: #1F2937;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 10px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+
+                    Text {
+                        text: "FOSI AUDIO C3 · SPIDER S";
+                        font-size: 13px;
+                        font-weight: 700;
+                        color: #F1F5F9;
+                        vertical-alignment: center;
+                    }
+                    Chip {
+                        text: root.uac-label;
+                        accent: root.accent-color;
+                        y: 11px;
+                    }
+                    Chip {
+                        text: root.fw-label;
+                        accent: root.write-certified ? #22C55E : #F59E0B;
+                        y: 11px;
+                    }
+                    AppVersionChip {
+                        text: root.app-version-label;
+                        clickable: root.app-update-clickable;
+                        busy: root.app-update-busy;
+                        tooltip-text: root.app-update-tooltip;
+                        y: 11px;
+                        clicked => { root.app-update-clicked(); }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: end;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
+
+                    ActionBtn {
+                        width: 82px;
+                        text: "SPIDER S";
+                        active: root.active-tab == 0;
+                        accent: root.accent-color;
+                        clicked => { root.active-tab = 0; }
+                    }
+                    ActionBtn {
+                        width: 58px;
+                        text: "PEQ";
+                        active: root.active-tab == 1;
+                        accent: root.accent-color;
+                        clicked => { root.active-tab = 1; }
+                    }
+                    ActionBtn {
+                        width: 78px;
+                        text: "Loadouts";
+                        active: root.active-tab == 2;
+                        accent: root.accent-color;
+                        clicked => { root.active-tab = 2; }
+                    }
+                    ActionBtn {
+                        width: 68px;
+                        text: "Refresh";
+                        clicked => { root.refresh-now(); }
+                    }
+                }
+            }
+        }
+
+        // ── Main Content Area ────────────────────────────────────────────
+        Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+            background: #0F141B;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: #1E293B;
+
+            // TAB 0: SPIDER S Digital Twin
+            if root.active-tab == 0: tab0-scroll := ScrollView {
+                mouse-drag-pan-enabled: false;
+                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                content-width: self.visible-width;
+                content-height: max(self.visible-height, 424px);
+
+                HorizontalLayout {
+                    x: 0px;
+                    y: 0px;
+                    width: tab0-scroll.content-width;
+                    height: tab0-scroll.content-height;
+                    padding: 18px;
+                    spacing: 18px;
+
+                // Proportional CAD Top-View Chassis
+                Rectangle {
+                    horizontal-stretch: 1;
+                    min-height: 366px;
+                    background: #0B0F14;
+                    border-radius: 14px;
+                    border-width: 1.5px;
+                    border-color: root.connected ? root.accent-color.with-alpha(0.6) : #334155;
+
+                    // Corner blueprint ticks
+                    Text {
+                        x: 16px;
+                        y: 10px;
+                        text: "USB-C · DAC / AMP";
+                        font-size: 9px;
+                        color: #475569;
+                    }
+                    Text {
+                        x: parent.width - 110px;
+                        y: 10px;
+                        text: "SPIDER S";
+                        font-size: 13px;
+                        font-weight: 700;
+                        letter-spacing: 2px;
+                        color: #64748B;
+                    }
+
+                    HorizontalLayout {
+                        padding-top: 32px;
+                        padding-bottom: 20px;
+                        padding-left: 28px;
+                        padding-right: 28px;
+                        spacing: 28px;
+
+                        // Left column: LEDs + IN + Mute + UAC/EFFECT pill
+                        VerticalLayout {
+                            width: 190px;
+                            spacing: 12px;
+
+                            VerticalLayout {
+                                spacing: 4px;
+                                LedDot { label: "MUTE/ST"; lit: root.muted; lit-color: #EF4444; }
+                                LedDot { label: "USB"; lit: root.connected; lit-color: root.accent-color; }
+                                LedDot {
+                                    label: "OPT";
+                                    lit: false;
+                                    tooltip-text: "Optical input state is not reported by FW 1.6.1 over USB/HID.";
+                                }
+                                LedDot {
+                                    label: "COAX";
+                                    lit: false;
+                                    tooltip-text: "Coaxial input state is not reported by FW 1.6.1 over USB/HID.";
+                                }
+                                LedDot { label: "PCM/DSD"; lit: root.uac-pcm-active; lit-color: #38BDF8; }
+                            }
+
+                            // Main LED toggle button (replaces ambiguous IN label)
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Rectangle {
+                                    width: 44px;
+                                    height: 44px;
+                                    border-radius: 22px;
+                                    background: root.led-enabled && root.connected
+                                        ? #F59E0B.with-alpha(0.28)
+                                        : (led-touch.has-hover ? #273449 : #1E293B);
+                                    border-width: 1.5px;
+                                    border-color: root.led-enabled && root.connected ? #F59E0B : (led-touch.has-hover ? #94A3B8 : #475569);
+                                    Text {
+                                        text: "LED";
+                                        font-size: 11px;
+                                        font-weight: 700;
+                                        color: root.led-enabled && root.connected ? #FDE68A : #94A3B8;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    led-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.toggle-led(); }
+                                    }
+                                    Tooltip {
+                                        Rectangle {
+                                            background: #11161E;
+                                            border-radius: 4px;
+                                            border-width: 1px;
+                                            border-color: #334155;
+                                            HorizontalLayout {
+                                                padding-left: 8px;
+                                                padding-right: 8px;
+                                                padding-top: 5px;
+                                                padding-bottom: 5px;
+                                                Text {
+                                                    text: "Toggles the SPIDER S main chassis LED (input source USB/OPT/COAX is write-only on FW 1.6.1).";
+                                                    font-size: 10px;
+                                                    color: #E2E8F0;
+                                                    wrap: word-wrap;
+                                                    max-width: 240px;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Text {
+                                        text: root.led-enabled ? "Main LED: ON" : "Main LED: OFF";
+                                        font-size: 11px;
+                                        color: #CBD5E1;
+                                    }
+                                    Text {
+                                        text: "Click LED to toggle main LED";
+                                        font-size: 9px;
+                                        color: #64748B;
+                                    }
+                                }
+                            }
+
+                            // Physical Ω Mute button
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Rectangle {
+                                    width: 44px;
+                                    height: 44px;
+                                    border-radius: 22px;
+                                    background: root.muted ? #EF4444.with-alpha(0.26) : (mute-touch.has-hover ? #243041 : #161E29);
+                                    border-width: 1.5px;
+                                    border-color: root.muted ? #EF4444 : (mute-touch.has-hover ? #94A3B8 : #475569);
+                                    Text {
+                                        text: "Ω";
+                                        font-size: 16px;
+                                        color: root.muted ? #FCA5A5 : #E2E8F0;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    mute-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.toggle-mute(); }
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Text {
+                                        text: root.muted ? "Output: MUTED" : "Output: Active";
+                                        font-size: 11px;
+                                        color: root.muted ? #FCA5A5 : #CBD5E1;
+                                    }
+                                    Text {
+                                        text: "Click Ω to toggle mute";
+                                        font-size: 9px;
+                                        color: #64748B;
+                                    }
+                                }
+                            }
+
+                            // UAC / EFFECT pill (fixed-width columns, clickable dots for safe switching)
+                            Rectangle {
+                                height: 84px;
+                                vertical-stretch: 0;
+                                border-radius: 12px;
+                                border-width: 1px;
+                                border-color: #334155;
+                                background: #11161E;
+
+                                VerticalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    padding-top: 8px;
+                                    padding-bottom: 8px;
+                                    spacing: 6px;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Text { text: "UAC"; width: 46px; font-size: 11px; font-weight: 700; color: #E2E8F0; vertical-alignment: center; }
+                                        LedDot {
+                                            width: 54px;
+                                            label: "2.0";
+                                            lit: root.connected && !root.is-uac1;
+                                            lit-color: #38BDF8;
+                                            clickable: !root.switch-busy && root.connected && root.is-uac1;
+                                            clicked => { root.switch-uac(false); }
+                                        }
+                                        LedDot {
+                                            width: 54px;
+                                            label: "1.0";
+                                            lit: root.connected && root.is-uac1;
+                                            lit-color: #F59E0B;
+                                            clickable: !root.switch-busy && root.connected && !root.is-uac1;
+                                            clicked => { root.switch-uac(true); }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Text { text: "EFFECT"; width: 46px; font-size: 11px; font-weight: 700; color: #E2E8F0; vertical-alignment: center; }
+                                        LedDot {
+                                            width: 54px;
+                                            label: "FPS";
+                                            lit: root.fps-active;
+                                            lit-color: #F59E0B;
+                                            clickable: !root.switch-busy && root.connected;
+                                            clicked => { root.toggle-fps(); }
+                                        }
+                                        LedDot {
+                                            width: 54px;
+                                            label: "7.1";
+                                            lit: root.spatial71-active;
+                                            lit-color: #A855F7;
+                                            clickable: !root.switch-busy && root.connected;
+                                            clicked => { root.toggle-spatial71(); }
+                                        }
+                                    }
+                                    Text {
+                                        text: root.switch-busy ? "Switching safely…" : "Click dots to switch";
+                                        font-size: 8px;
+                                        color: root.switch-busy ? #F59E0B : #64748B;
+                                        horizontal-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Right column: Two vertical faders (VOL live + MIC ghost)
+                        HorizontalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 42px;
+                            alignment: center;
+
+                            // Live VOL slider
+                            VerticalLayout {
+                                width: 84px;
+                                spacing: 6px;
+                                Text {
+                                    text: "VOL";
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                    color: #E2E8F0;
+                                    horizontal-alignment: center;
+                                }
+                                vol-track := Rectangle {
+                                    vertical-stretch: 1;
+                                    min-height: 120px;
+                                    width: 56px;
+                                    x: 14px;
+                                    background: transparent;
+
+                                    // Slot groove
+                                    Rectangle {
+                                        x: 25px;
+                                        y: 6px;
+                                        width: 6px;
+                                        height: parent.height - 12px;
+                                        border-radius: 3px;
+                                        background: #1E293B;
+                                        border-width: 1px;
+                                        border-color: #334155;
+                                    }
+
+                                    // Active fill
+                                    Rectangle {
+                                        x: 26px;
+                                        width: 4px;
+                                        y: 12px + (1.0 - root.vol-norm) * (parent.height - 28px);
+                                        height: max(0px, root.vol-norm * (parent.height - 28px));
+                                        border-radius: 2px;
+                                        background: root.muted ? #EF4444 : root.accent-color;
+                                    }
+
+                                    // Fader cap
+                                    Rectangle {
+                                        x: 10px;
+                                        y: (1.0 - root.vol-norm) * (parent.height - 28px);
+                                        width: 36px;
+                                        height: 28px;
+                                        border-radius: 14px;
+                                        background: #182230;
+                                        border-width: 1.5px;
+                                        border-color: root.muted ? #EF4444 : root.accent-color;
+                                        Text {
+                                            text: "VOL";
+                                            font-size: 9px;
+                                            color: #E2E8F0;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    vol-touch := TouchArea {
+                                        pointer-event(ev) => {
+                                            if ev.kind == PointerEventKind.down {
+                                                let n = clamp(1.0 - (self.mouse-y / self.height), 0.0, 1.0);
+                                                root.vol-norm = n;
+                                                root.vol-db-label = Math.round(((n - 1.0) * 85.0) * 2.0) / 2.0 + " dB";
+                                                root.vol-drag-start(n);
+                                            } else if ev.kind == PointerEventKind.move && self.pressed {
+                                                let n = clamp(1.0 - (self.mouse-y / self.height), 0.0, 1.0);
+                                                root.vol-norm = n;
+                                                root.vol-db-label = Math.round(((n - 1.0) * 85.0) * 2.0) / 2.0 + " dB";
+                                                root.vol-drag-move(n);
+                                            } else if ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel {
+                                                root.vol-drag-end();
+                                            }
+                                        }
+                                    }
+                                }
+                                Text {
+                                    text: root.vol-db-label;
+                                    font-size: 11px;
+                                    color: root.vol-cap-warning ? #F59E0B : root.accent-color;
+                                    horizontal-alignment: center;
+                                }
+                                if root.vol-cap-warning: Text {
+                                    text: "Safe cap +5 dB";
+                                    font-size: 8px;
+                                    color: #F59E0B;
+                                    horizontal-alignment: center;
+                                }
+                            }
+
+                            // MIC (PW) software slider in UAC 1.0; honestly disabled in UAC 2.0
+                            VerticalLayout {
+                                width: 84px;
+                                spacing: 6px;
+                                Text {
+                                    text: (root.is-uac1 && root.fosi-source-available) ? "MIC (PW)" : "MIC";
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                    color: (root.is-uac1 && root.fosi-source-available) ? #E2E8F0 : #64748B;
+                                    horizontal-alignment: center;
+                                }
+                                Rectangle {
+                                    vertical-stretch: 1;
+                                    min-height: 120px;
+                                    width: 56px;
+                                    x: 14px;
+                                    background: transparent;
+
+                                    Rectangle {
+                                        x: 25px;
+                                        y: 6px;
+                                        width: 6px;
+                                        height: parent.height - 12px;
+                                        border-radius: 3px;
+                                        background: (root.is-uac1 && root.fosi-source-available) ? #1E293B : #0F172A;
+                                        border-width: 1px;
+                                        border-color: #334155;
+                                    }
+
+                                    if root.is-uac1 && root.fosi-source-available: Rectangle {
+                                        x: 26px;
+                                        width: 4px;
+                                        y: 12px + (1.0 - root.mic-norm) * (parent.height - 28px);
+                                        height: max(0px, root.mic-norm * (parent.height - 28px));
+                                        border-radius: 2px;
+                                        background: #22C55E;
+                                    }
+
+                                    Rectangle {
+                                        x: 10px;
+                                        y: (root.is-uac1 && root.fosi-source-available)
+                                            ? (1.0 - root.mic-norm) * (parent.height - 28px)
+                                            : (parent.height - 28px) * 0.5;
+                                        width: 36px;
+                                        height: 28px;
+                                        border-radius: 14px;
+                                        background: (root.is-uac1 && root.fosi-source-available) ? #182230 : #0D1117;
+                                        border-width: (root.is-uac1 && root.fosi-source-available) ? 1.5px : 1px;
+                                        border-color: (root.is-uac1 && root.fosi-source-available) ? #22C55E : #475569;
+                                        Text {
+                                            text: (root.is-uac1 && root.fosi-source-available) ? "PW" : "—";
+                                            font-size: (root.is-uac1 && root.fosi-source-available) ? 9px : 12px;
+                                            color: (root.is-uac1 && root.fosi-source-available) ? #E2E8F0 : #64748B;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    mic-touch := TouchArea {
+                                        enabled: root.is-uac1 && root.fosi-source-available;
+                                        pointer-event(ev) => {
+                                            if ev.kind == PointerEventKind.down {
+                                                let n = clamp(1.0 - (self.mouse-y / self.height), 0.0, 1.0);
+                                                root.mic-norm = n;
+                                                root.mic-label = Math.round(n * 100.0) + "% PW";
+                                                root.mic-drag-start(n);
+                                            } else if ev.kind == PointerEventKind.move && self.pressed {
+                                                let n = clamp(1.0 - (self.mouse-y / self.height), 0.0, 1.0);
+                                                root.mic-norm = n;
+                                                root.mic-label = Math.round(n * 100.0) + "% PW";
+                                                root.mic-drag-move(n);
+                                            } else if ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel {
+                                                root.mic-drag-end();
+                                            }
+                                        }
+                                    }
+                                }
+                                Text {
+                                    text: root.mic-label;
+                                    font-size: 9px;
+                                    color: (root.is-uac1 && root.fosi-source-available) ? #22C55E : #64748B;
+                                    horizontal-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Right sidebar: Quick controls & Grades
+                VerticalLayout {
+                    width: 210px;
+                    spacing: 10px;
+
+                    Rectangle {
+                        vertical-stretch: 0;
+                        background: #11161E;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: #1F2937;
+
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 6px;
+                            Text { text: "QUICK CONTROLS"; font-size: 10px; color: #64748B; font-weight: 700; }
+                            ActionBtn {
+                                text: root.high-gain ? "Gain: HIGH (150–300 Ω)" : "Gain: LOW (≤ 80 Ω)";
+                                active: root.high-gain;
+                                accent: #F59E0B;
+                                clicked => { root.toggle-gain(); }
+                            }
+                            ActionBtn {
+                                text: root.eq-enabled ? "HW EQ: ON" : "HW EQ: OFF";
+                                active: root.eq-enabled;
+                                accent: #38BDF8;
+                                clicked => { root.toggle-eq(); }
+                            }
+                            ActionBtn {
+                                text: root.fps-active ? "StepSense FPS: ON" : "StepSense FPS: OFF";
+                                active: root.fps-active;
+                                accent: #F59E0B;
+                                clicked => { root.toggle-fps(); }
+                            }
+                            ActionBtn {
+                                text: root.mic-test-short-label;
+                                tooltip-text: root.mic-test-hint;
+                                clicked => { root.mic-check-hear(); }
+                            }
+                            ActionBtn {
+                                text: "Safe Drop (-50 dB)";
+                                danger: true;
+                                clicked => { root.panic-drop(); }
+                            }
+                            Text {
+                                text: "One-shot: -50 dB + Low Gain; raise VOL to resume";
+                                font-size: 8px;
+                                color: #64748B;
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        vertical-stretch: 1;
+                        min-height: 124px;
+                        clip: true;
+                        background: #11161E;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: #1F2937;
+
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 6px;
+                            Text { text: "READINESS"; font-size: 10px; color: #64748B; font-weight: 700; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text { text: "Calls / Mic:"; font-size: 11px; color: #94A3B8; horizontal-stretch: 1; }
+                                Text { text: root.calls-grade; font-size: 13px; font-weight: 700; color: root.calls-grade == "A" ? #22C55E : (root.calls-grade == "D" ? #EF4444 : #F59E0B); }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text { text: "Music / Hi-Fi:"; font-size: 11px; color: #94A3B8; horizontal-stretch: 1; }
+                                Text { text: root.music-grade; font-size: 13px; font-weight: 700; color: root.music-grade == "A" ? #22C55E : (root.music-grade == "D" ? #EF4444 : #F59E0B); }
+                            }
+                            Text {
+                                text: root.preset-label;
+                                font-size: 10px;
+                                color: #CBD5E1;
+                                wrap: word-wrap;
+                            }
+                            if root.status-banner != "": Text {
+                                text: root.status-banner;
+                                font-size: 10px;
+                                color: #38BDF8;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+                }
+            }
+
+            // TAB 1: PEQ Visualizer
+            if root.active-tab == 1: VerticalLayout {
+                padding: 14px;
+                spacing: 10px;
+
+                HorizontalLayout {
+                    vertical-stretch: 0;
+                    spacing: 10px;
+                    alignment: space-between;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: root.preset-label; font-size: 13px; font-weight: 700; color: #F1F5F9; vertical-alignment: center; }
+                        Chip { text: "Preamp: " + root.peq-preamp-db + " dB"; accent: #94A3B8; y: 3px; }
+                        Chip {
+                            text: root.peq-peak-label;
+                            accent: root.peq-clipping ? #EF4444 : #22C55E;
+                            y: 3px;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        ActionBtn { width: 88px; text: root.eq-enabled ? "EQ: ON" : "EQ: OFF"; active: root.eq-enabled; clicked => { root.toggle-eq(); } }
+                        ActionBtn { width: 126px; text: "Copy Safe -> C1"; clicked => { root.copy-safe-eq(); } }
+                        ActionBtn { width: 112px; text: "Disable PW PEQ"; clicked => { root.disable-pw-peq(); } }
+                    }
+                }
+
+                Rectangle {
+                    height: 176px;
+                    vertical-stretch: 0;
+                    background: #0B0F14;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: root.peq-clipping ? #EF4444.with-alpha(0.6) : #1E293B;
+
+                    Image {
+                        x: (parent.width - 620px) / 2;
+                        y: 4px;
+                        width: 620px;
+                        height: 168px;
+                        source: root.peq-image;
+                    }
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    min-height: 110px;
+                    clip: true;
+                    background: #11161E;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: #1F2937;
+
+                    ScrollView {
+                        VerticalLayout {
+                            padding: 8px;
+                            spacing: 4px;
+                            for band in root.peq-bands: HorizontalLayout {
+                                height: 22px;
+                                spacing: 14px;
+                                Text { width: 52px; text: "B" + (band.index + 1); font-size: 11px; color: band.active ? #38BDF8 : #64748B; }
+                                Text { width: 110px; text: band.freq; font-size: 11px; color: band.active ? #E2E8F0 : #64748B; }
+                                Text { width: 110px; text: band.gain; font-size: 11px; color: band.active ? #F8FAFC : #64748B; }
+                                Text { horizontal-stretch: 1; text: band.q; font-size: 11px; color: #94A3B8; }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // TAB 2: Loadouts & Hardware Honesty
+            if root.active-tab == 2: tab2-scroll := ScrollView {
+                mouse-drag-pan-enabled: false;
+                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                content-width: self.visible-width;
+                content-height: max(self.visible-height, 412px);
+
+                VerticalLayout {
+                    x: 0px;
+                    y: 0px;
+                    width: tab2-scroll.content-width;
+                    height: tab2-scroll.content-height;
+                    padding: 16px;
+                    spacing: 12px;
+
+                    HorizontalLayout {
+                        vertical-stretch: 0;
+                        spacing: 12px;
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        background: #11161E;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: #1F2937;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 6px;
+                            Text { text: "Calls / Meetings (UAC 1.0)"; font-size: 12px; font-weight: 700; color: #F59E0B; }
+                            Text {
+                                text: "Set physical MIC slider ~70–80% without clipping, fine-tune MIC (PW) here. Work / Call Mode switches safely to UAC 1.0 and writes & selects Custom 1 Voice EQ (-4 dB preamp).";
+                                font-size: 10px;
+                                color: #94A3B8;
+                                wrap: word-wrap;
+                            }
+                            ActionBtn { text: root.mode-work-label; enabled: !root.switch-busy && root.connected; active: root.is-uac1; accent: #F59E0B; clicked => { root.work-call-mode(); } }
+                            ActionBtn { text: root.switch-uac1-label; enabled: !root.switch-busy && root.connected && !root.is-uac1; clicked => { root.switch-uac(true); } }
+                            ActionBtn { text: root.nr-enabled ? "AI NR (FW 193 · exp.): ON" : "AI NR (FW 193 · exp.): OFF"; enabled: !root.switch-busy && root.is-uac1 && root.nr-available; active: root.nr-enabled; accent: #22C55E; clicked => { root.toggle-nr(); } }
+                            ActionBtn {
+                                text: root.mic-test-full-label;
+                                tooltip-text: root.mic-test-hint;
+                                clicked => { root.mic-check-hear(); }
+                            }
+                            Text {
+                                text: root.mic-test-hint;
+                                font-size: 9px;
+                                color: #64748B;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        background: #11161E;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: #1F2937;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 6px;
+                            Text { text: "Music / Hi-Res (UAC 2.0)"; font-size: 12px; font-weight: 700; color: #38BDF8; }
+                            Text {
+                                text: "Best for most headphones & IEMs ≤ 80 Ω in Low Gain with UAC 2.0 (up to 32-bit/384 kHz). Music / Hi-Fi switches safely to UAC 2.0, sets Low Gain, and turns HW EQ OFF (preserving presets).";
+                                font-size: 10px;
+                                color: #94A3B8;
+                                wrap: word-wrap;
+                            }
+                            ActionBtn { text: root.mode-music-label; enabled: !root.switch-busy && root.connected; active: root.connected && !root.is-uac1; accent: #38BDF8; clicked => { root.music-hifi-mode(); } }
+                            ActionBtn { text: root.switch-uac2-label; enabled: !root.switch-busy && root.connected && root.is-uac1; clicked => { root.switch-uac(false); } }
+                            ActionBtn { text: "Safe Drop (-50 dB)"; danger: true; clicked => { root.panic-drop(); } }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    min-height: 120px;
+                    clip: true;
+                    background: #11161E;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: #1F2937;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 6px;
+                        Text { text: "HARDWARE HONESTY (NO-FAKE-TELEMETRY-001)"; font-size: 11px; font-weight: 700; color: #94A3B8; }
+                        Text {
+                            text: "These controls exist physically on SPIDER S but are NOT readable over USB/HID on FW 1.6.1, so this panel never fabricates their state:\n• MIC vertical slider position (analog/hardware only — MIC (PW) adjusts PipeWire software capture)\n• Rear MIC NC slider (does not change GET_NS_PROCESS 194 — AI NR toggle is experimental)\n• Front 3.5 mm headphone/mic jack insertion sense\n• Input source button (USB/OPT/COAX is write-only)\n• Safe software UAC 1.0 ↔ 2.0 switch uses Cmd 155 with NO-HDMI-BLAST-001 mute guard";
+                            font-size: 10px;
+                            color: #CBD5E1;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+                }
+            }
+        }
+
+        // ── Expandable CAD Health Check Drawer ───────────────────────────
+        if root.drawer-open: Rectangle {
+            height: 148px;
+            vertical-stretch: 0;
+            clip: true;
+            background: #11161E;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: #334155;
+
+            ScrollView {
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 6px;
+                    for row in root.diagnostics: Rectangle {
+                        background: #0D1117;
+                        border-radius: 4px;
+                        border-width: 1px;
+                        border-color: row.severity == "Critical" ? #EF4444.with-alpha(0.6) : (row.severity == "Warn" ? #F59E0B.with-alpha(0.5) : #1E293B);
+
+                        HorizontalLayout {
+                            padding: 8px;
+                            spacing: 10px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                Text {
+                                    text: "[" + row.severity + "] " + row.title;
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                    color: row.severity == "Critical" ? #FCA5A5 : (row.severity == "Warn" ? #FDE68A : (row.severity == "Ok" ? #86EFAC : #CBD5E1));
+                                }
+                                Text {
+                                    text: row.detail;
+                                    font-size: 10px;
+                                    color: #94A3B8;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            if row.fixable: ActionBtn {
+                                width: 110px;
+                                text: row.fix-label;
+                                active: true;
+                                accent: #22C55E;
+                                clicked => { root.run-fix(row.id); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── Bottom SIGNAL PATH Bar ───────────────────────────────────────
+        Rectangle {
+            height: 36px;
+            vertical-stretch: 0;
+            background: #11161E;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: #1F2937;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 10px;
+                alignment: space-between;
+
+                Text {
+                    text: "PC (PipeWire)  ──►  [" + root.hw-params-label + "]  ──►  Fosi C3 (" + root.uac-label + ")  ──►  Headphones";
+                    font-size: 11px;
+                    color: #CBD5E1;
+                    vertical-alignment: center;
+                }
+
+                ActionBtn {
+                    width: 170px;
+                    text: root.drawer-open
+                        ? "Hide Health Check"
+                        : ("Health Check (" + root.warn-count + " warn)");
+                    active: root.drawer-open || root.warn-count > 0;
+                    accent: root.warn-count > 0 ? #F59E0B : #22C55E;
+                    y: 4px;
+                    clicked => { root.drawer-open = !root.drawer-open; }
+                }
+            }
+        }
+    }
+}

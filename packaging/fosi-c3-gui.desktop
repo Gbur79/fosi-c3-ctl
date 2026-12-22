@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Fosi Audio C3 Controller
+Comment=SPIDER S DAC/Amp Controller and Diagnostics
+Exec=fosi-c3-gui
+Icon=fosi-c3-gui
+Terminal=false
+Categories=AudioVideo;Audio;Mixer;
+StartupWMClass=fosi-c3-gui

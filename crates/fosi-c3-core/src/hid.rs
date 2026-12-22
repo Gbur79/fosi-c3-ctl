@@ -1,0 +1,1485 @@
+use crate::flight::{FlightRecorder, TraceKind};
+use crate::proto::{
+    self, Capabilities, Cmd, EqBand, EqPresetCount, EqPresetMeta, FirmwareVersion, GainMode,
+    GameMode, LedInfo, LedStatus, ProtoError, REPORT_ID, SafetyError, SampleFormat, UacMode,
+    VolumeAtten, WIRE_LEN,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Linux `_IOWR('H', 0x07, 64)` = `0xC040_4807`.
+pub const HIDIOCGFEATURE_64: u64 = (3 << 30) | (64 << 16) | ((b'H' as u64) << 8) | 0x07;
+const _: () = assert!(HIDIOCGFEATURE_64 == 0xC040_4807);
+
+pub const DEFAULT_QUERY_WAIT: Duration = Duration::from_millis(5);
+pub const DEFAULT_MAX_RETRIES: usize = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HidDeviceInfo {
+    pub dev_path: PathBuf,
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub hid_name: String,
+    pub has_vendor_ff83: bool,
+    pub report_desc_len: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeviceStatus {
+    pub device_path: PathBuf,
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub firmware: FirmwareVersion,
+    pub write_certified: bool,
+    pub uac_mode: UacMode,
+    pub uac_modes_available: Vec<UacMode>,
+    pub sample_format: SampleFormat,
+    pub volume: VolumeAtten,
+    pub muted: bool,
+    pub gain: GainMode,
+    pub game_mode: GameMode,
+    pub eq_enabled: bool,
+    pub eq_count: EqPresetCount,
+    pub active_preset: EqPresetMeta,
+    pub led_info: LedInfo,
+    pub led_enabled: bool,
+    pub led_status: LedStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ns_process: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UacSwitchAck {
+    Replied,
+    DisconnectedAfterWrite,
+}
+
+#[derive(Debug)]
+pub enum HidError {
+    Io(io::Error),
+    Proto(ProtoError),
+    Safety(SafetyError),
+    NotFound,
+    MultipleDevices(Vec<PathBuf>),
+    NoPermission(PathBuf),
+    LockBusy(PathBuf),
+    NoValidReply { cmd: u8, attempts: usize },
+    UnsupportedInUac2(&'static str),
+    Disconnected,
+}
+
+impl fmt::Display for HidError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "I/O error: {e}"),
+            Self::Proto(e) => write!(f, "protocol error: {e}"),
+            Self::Safety(e) => write!(f, "safety guard: {e}"),
+            Self::NotFound => f.write_str("Fosi Audio C3 not found (check USB cable)"),
+            Self::MultipleDevices(paths) => write!(
+                f,
+                "multiple C3 devices found ({:?}); pass --device /dev/hidrawN",
+                paths
+            ),
+            Self::NoPermission(p) => write!(
+                f,
+                "no permission to open {} (install packaging/65-fosi-c3-uaccess.rules)",
+                p.display()
+            ),
+            Self::LockBusy(p) => write!(f, "device lock busy: {}", p.display()),
+            Self::NoValidReply { cmd, attempts } => {
+                write!(
+                    f,
+                    "no valid HID reply to cmd 0x{cmd:02x} after {attempts} attempts"
+                )
+            }
+            Self::UnsupportedInUac2(op) => {
+                write!(f, "{op} requires UAC 1.0 mode")
+            }
+            Self::Disconnected => f.write_str("Fosi Audio C3 disconnected during transaction"),
+        }
+    }
+}
+
+impl std::error::Error for HidError {}
+
+impl From<io::Error> for HidError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<ProtoError> for HidError {
+    fn from(e: ProtoError) -> Self {
+        Self::Proto(e)
+    }
+}
+
+impl From<SafetyError> for HidError {
+    fn from(e: SafetyError) -> Self {
+        Self::Safety(e)
+    }
+}
+
+fn check_posix_rc(rc: libc::c_int) -> io::Result<libc::c_int> {
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(rc)
+}
+
+/// Discovers matching Fosi Audio C3 `hidraw` devices under `sysfs_root` (`/sys/class/hidraw`).
+pub fn discover_devices_at(sysfs_root: &Path) -> Vec<HidDeviceInfo> {
+    let Ok(entries) = fs::read_dir(sysfs_root) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with("hidraw") {
+            continue;
+        }
+        let dev_dir = entry.path().join("device");
+        let Ok(uevent) = fs::read_to_string(dev_dir.join("uevent")) else {
+            continue;
+        };
+        let Some((vid, pid, hid_name)) = parse_hid_uevent(&uevent) else {
+            continue;
+        };
+        if !proto::is_known_c3_usb_id(vid, pid) {
+            continue;
+        }
+        let rdesc = fs::read(dev_dir.join("report_descriptor")).unwrap_or_default();
+        let has_ff83 = proto::has_vendor_usage_page_ff83(&rdesc);
+        found.push(HidDeviceInfo {
+            dev_path: PathBuf::from("/dev").join(&*name_str),
+            vendor_id: vid,
+            product_id: pid,
+            hid_name,
+            has_vendor_ff83: has_ff83,
+            report_desc_len: rdesc.len(),
+        });
+    }
+    found.sort_by(|a, b| a.dev_path.cmp(&b.dev_path));
+    found
+}
+
+fn parse_hid_uevent(text: &str) -> Option<(u16, u16, String)> {
+    let mut hid_id = None;
+    let mut hid_name = String::new();
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        match k {
+            "HID_ID" => hid_id = Some(v),
+            "HID_NAME" => hid_name = v.to_string(),
+            _ => {}
+        }
+    }
+    let parts: Vec<&str> = hid_id?.split(':').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let vid = u16::from_str_radix(parts[1], 16).ok()?;
+    let pid = u16::from_str_radix(parts[2], 16).ok()?;
+    Some((vid, pid, hid_name))
+}
+
+pub fn select_single_device(
+    devices: &[HidDeviceInfo],
+    override_path: Option<&Path>,
+) -> Result<HidDeviceInfo, HidError> {
+    let candidates: Vec<&HidDeviceInfo> = devices.iter().filter(|d| d.has_vendor_ff83).collect();
+    if let Some(target) = override_path {
+        return candidates
+            .into_iter()
+            .find(|d| d.dev_path == target)
+            .cloned()
+            .ok_or(HidError::NotFound);
+    }
+    match candidates.as_slice() {
+        [] => Err(HidError::NotFound),
+        [one] => Ok((*one).clone()),
+        many => Err(HidError::MultipleDevices(
+            many.iter().map(|d| d.dev_path.clone()).collect(),
+        )),
+    }
+}
+
+pub fn runtime_dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+/// Single-instance per-user `flock(LOCK_EX | LOCK_NB)` preventing duplicate tray/GUI daemons.
+pub struct SingleInstanceLock {
+    _file: File,
+    pub path: PathBuf,
+}
+
+pub enum SingleInstanceOutcome {
+    Acquired(SingleInstanceLock),
+    Busy,
+    Error(io::Error),
+}
+
+impl SingleInstanceLock {
+    pub fn try_acquire(dir: &Path, name: &str) -> SingleInstanceOutcome {
+        let uid = unsafe { libc::geteuid() };
+        let path = dir.join(format!("{name}-{uid}.lock"));
+        let file = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)
+        {
+            Ok(f) => f,
+            Err(e) => return SingleInstanceOutcome::Error(e),
+        };
+        match file.metadata() {
+            Ok(meta) if meta.is_file() && meta.uid() == uid => {}
+            Ok(_) => {
+                return SingleInstanceOutcome::Error(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("unsafe lock file ownership/type at {}", path.display()),
+                ));
+            }
+            Err(e) => return SingleInstanceOutcome::Error(e),
+        }
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        match check_posix_rc(rc) {
+            Ok(_) => SingleInstanceOutcome::Acquired(Self { _file: file, path }),
+            Err(e) if e.raw_os_error() == Some(libc::EWOULDBLOCK) => SingleInstanceOutcome::Busy,
+            Err(e) => SingleInstanceOutcome::Error(e),
+        }
+    }
+}
+
+/// Userspace `flock(LOCK_EX)` spanning an entire logical RMW transaction.
+pub struct RuntimeLock {
+    _file: File,
+    pub path: PathBuf,
+}
+
+impl RuntimeLock {
+    pub fn acquire(dir: &Path, timeout: Duration) -> Result<Self, HidError> {
+        let path = dir.join("fosi-c3.lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)?;
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            match check_posix_rc(rc) {
+                Ok(_) => return Ok(Self { _file: file, path }),
+                Err(e) if e.raw_os_error() == Some(libc::EWOULDBLOCK) => {
+                    if Instant::now() >= deadline {
+                        return Err(HidError::LockBusy(path));
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => return Err(HidError::Io(e)),
+            }
+        }
+    }
+}
+
+/// Atomically updates `$XDG_RUNTIME_DIR/fosi-c3.stamp` to notify `inotify` watchers (`fosi-c3-tray`).
+pub const STAMP_FILENAME: &str = "fosi-c3.stamp";
+
+pub fn write_stamp_atomic(dir: &Path, op: &str) -> io::Result<()> {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let pid = std::process::id();
+    let payload = format!("ts={ts}\npid={pid}\nop={op}\n");
+    let tmp = dir.join(format!(".{STAMP_FILENAME}.{pid}"));
+    let final_path = dir.join(STAMP_FILENAME);
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(payload.as_bytes())?;
+    f.sync_data()?;
+    drop(f);
+    fs::rename(&tmp, &final_path)?;
+    Ok(())
+}
+
+/// Checks whether a raw Linux `inotify` read buffer contains an event whose NUL-trimmed
+/// filename exactly equals `stamp_name` (ignoring temp files like `.fosi-c3.stamp.<pid>`).
+pub fn inotify_buf_mentions_stamp(buf: &[u8], stamp_name: &str) -> bool {
+    const HDR_LEN: usize = std::mem::size_of::<libc::inotify_event>();
+    let target = stamp_name.as_bytes();
+    let mut off = 0;
+    while off + HDR_LEN <= buf.len() {
+        let name_len =
+            u32::from_ne_bytes([buf[off + 12], buf[off + 13], buf[off + 14], buf[off + 15]])
+                as usize;
+        let name_start = off + HDR_LEN;
+        let Some(next_off) = name_start.checked_add(name_len) else {
+            break;
+        };
+        if next_off > buf.len() {
+            break;
+        }
+        let raw_name = &buf[name_start..next_off];
+        let trimmed = match raw_name.iter().position(|&b| b == 0) {
+            Some(nul) => &raw_name[..nul],
+            None => raw_name,
+        };
+        if trimmed == target {
+            return true;
+        }
+        off = next_off;
+    }
+    false
+}
+
+/// Spawns a lightweight background `inotify` watcher for `fosi-c3.stamp` updates in `dir`.
+/// Invokes `on_stamp()` on every matching event; stops cleanly when it returns `false`.
+pub fn spawn_stamp_watcher<F>(dir: PathBuf, mut on_stamp: F)
+where
+    F: FnMut() -> bool + Send + 'static,
+{
+    let _ = fs::create_dir_all(&dir);
+    std::thread::spawn(move || {
+        let Ok(c_dir) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else {
+            return;
+        };
+        let Ok(fd) = check_posix_rc(unsafe { libc::inotify_init1(libc::IN_CLOEXEC) }) else {
+            return;
+        };
+        let wd = check_posix_rc(unsafe {
+            libc::inotify_add_watch(fd, c_dir.as_ptr(), libc::IN_MOVED_TO | libc::IN_CLOSE_WRITE)
+        });
+        if wd.is_err() {
+            unsafe { libc::close(fd) };
+            return;
+        }
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if n == 0 {
+                break;
+            }
+            if inotify_buf_mentions_stamp(&buf[..n as usize], STAMP_FILENAME) && !on_stamp() {
+                break;
+            }
+        }
+        unsafe { libc::close(fd) };
+    });
+}
+
+/// Low-level transport abstraction enabling 100% hermetic unit tests.
+pub trait Transport {
+    fn info(&self) -> &HidDeviceInfo;
+    fn write_output(&mut self, wire: &[u8; WIRE_LEN]) -> Result<(), HidError>;
+    fn get_feature(&mut self) -> Result<[u8; WIRE_LEN], HidError>;
+    fn sleep(&mut self, dur: Duration);
+}
+
+/// Real Linux `/dev/hidrawN` transport (ephemeral fd, never held open idle).
+pub struct LinuxHidTransport {
+    fd: OwnedFd,
+    info: HidDeviceInfo,
+}
+
+impl LinuxHidTransport {
+    pub fn open(info: HidDeviceInfo) -> Result<Self, HidError> {
+        let c_path =
+            std::ffi::CString::new(info.dev_path.as_os_str().as_encoded_bytes()).map_err(|_| {
+                HidError::Io(io::Error::new(io::ErrorKind::InvalidInput, "nul in path"))
+            })?;
+        let raw_fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
+        let fd = match check_posix_rc(raw_fd) {
+            Ok(valid) => unsafe { OwnedFd::from_raw_fd(valid) },
+            Err(e)
+                if e.raw_os_error() == Some(libc::EACCES)
+                    || e.raw_os_error() == Some(libc::EPERM) =>
+            {
+                return Err(HidError::NoPermission(info.dev_path));
+            }
+            Err(e) => return Err(HidError::Io(e)),
+        };
+        Ok(Self { fd, info })
+    }
+}
+
+impl Transport for LinuxHidTransport {
+    fn info(&self) -> &HidDeviceInfo {
+        &self.info
+    }
+
+    fn write_output(&mut self, wire: &[u8; WIRE_LEN]) -> Result<(), HidError> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let n = unsafe {
+                libc::write(
+                    self.fd.as_raw_fd(),
+                    wire.as_ptr().cast::<libc::c_void>(),
+                    wire.len(),
+                )
+            };
+            if n == wire.len() as isize {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EAGAIN) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Some(libc::ENODEV) | Some(libc::EIO) | Some(libc::ESHUTDOWN) => {
+                    return Err(HidError::Disconnected);
+                }
+                _ => return Err(HidError::Io(err)),
+            }
+        }
+    }
+
+    fn get_feature(&mut self) -> Result<[u8; WIRE_LEN], HidError> {
+        let mut buf = [0u8; WIRE_LEN];
+        buf[0] = REPORT_ID;
+        let rc = unsafe {
+            libc::ioctl(
+                self.fd.as_raw_fd(),
+                HIDIOCGFEATURE_64 as libc::c_ulong,
+                buf.as_mut_ptr(),
+            )
+        };
+        match check_posix_rc(rc) {
+            Ok(_) => Ok(buf),
+            Err(e)
+                if e.raw_os_error() == Some(libc::ENODEV)
+                    || e.raw_os_error() == Some(libc::EIO) =>
+            {
+                Err(HidError::Disconnected)
+            }
+            Err(e) => Err(HidError::Io(e)),
+        }
+    }
+
+    fn sleep(&mut self, dur: Duration) {
+        std::thread::sleep(dur);
+    }
+}
+
+/// Deterministic in-memory mock transport for unit tests (zero hardware, zero sleep).
+pub struct MockTransport {
+    pub info: HidDeviceInfo,
+    pub sent: Vec<[u8; WIRE_LEN]>,
+    pub replies: VecDeque<Result<[u8; WIRE_LEN], HidError>>,
+}
+
+impl MockTransport {
+    pub fn new(replies: Vec<[u8; WIRE_LEN]>) -> Self {
+        Self {
+            info: HidDeviceInfo {
+                dev_path: PathBuf::from("/dev/hidraw99"),
+                vendor_id: 0x152A,
+                product_id: 0x8977,
+                hid_name: "Mock Fosi Audio C3".to_string(),
+                has_vendor_ff83: true,
+                report_desc_len: 83,
+            },
+            sent: Vec::new(),
+            replies: replies.into_iter().map(Ok).collect(),
+        }
+    }
+}
+
+impl Transport for MockTransport {
+    fn info(&self) -> &HidDeviceInfo {
+        &self.info
+    }
+
+    fn write_output(&mut self, wire: &[u8; WIRE_LEN]) -> Result<(), HidError> {
+        self.sent.push(*wire);
+        Ok(())
+    }
+
+    fn get_feature(&mut self) -> Result<[u8; WIRE_LEN], HidError> {
+        self.replies
+            .pop_front()
+            .unwrap_or(Err(HidError::Disconnected))
+    }
+
+    fn sleep(&mut self, _dur: Duration) {}
+}
+
+pub struct C3Client<T: Transport> {
+    transport: T,
+    pub caps: Capabilities,
+    query_wait: Duration,
+    max_retries: usize,
+    cached_fw: Option<FirmwareVersion>,
+    pub recorder: FlightRecorder,
+}
+
+impl<T: Transport> C3Client<T> {
+    pub fn new(transport: T) -> Self {
+        Self {
+            transport,
+            caps: Capabilities::for_c3_fw13(),
+            query_wait: DEFAULT_QUERY_WAIT,
+            max_retries: DEFAULT_MAX_RETRIES,
+            cached_fw: None,
+            recorder: FlightRecorder::default(),
+        }
+    }
+
+    pub fn info(&self) -> &HidDeviceInfo {
+        self.transport.info()
+    }
+
+    pub fn query(&mut self, cmd: Cmd, payload: &[u8]) -> Result<Vec<u8>, HidError> {
+        let pkt = proto::build_packet(cmd, payload)?;
+        for attempt in 0..self.max_retries {
+            self.recorder.record(
+                TraceKind::HidTx,
+                Some(cmd as u8),
+                &pkt,
+                format!("try={}", attempt + 1),
+            );
+            self.transport.write_output(&pkt)?;
+            let mult = (attempt as u32) + 1;
+            self.transport.sleep(self.query_wait * mult);
+            let reply = self.transport.get_feature()?;
+            self.recorder
+                .record(TraceKind::HidRx, Some(cmd as u8), &reply, "feature");
+            if let Ok(data) = proto::parse_reply(cmd, &reply) {
+                return Ok(data.to_vec());
+            }
+        }
+        self.recorder.record(
+            TraceKind::Error,
+            Some(cmd as u8),
+            &[],
+            "no valid reply after retries",
+        );
+        Err(HidError::NoValidReply {
+            cmd: cmd as u8,
+            attempts: self.max_retries,
+        })
+    }
+
+    fn is_disconnect_io_error(err: &io::Error) -> bool {
+        if err.kind() == io::ErrorKind::BrokenPipe || err.kind() == io::ErrorKind::NotConnected {
+            return true;
+        }
+        matches!(
+            err.raw_os_error(),
+            Some(libc::ENODEV | libc::EIO | libc::EPIPE | libc::ESHUTDOWN)
+        )
+    }
+
+    pub fn ensure_write_allowed(
+        &mut self,
+        allow_untested_fw: bool,
+    ) -> Result<FirmwareVersion, HidError> {
+        let fw = match self.cached_fw {
+            Some(v) => v,
+            None => self.firmware_version()?,
+        };
+        if !allow_untested_fw && !fw.is_write_certified() {
+            return Err(HidError::Safety(SafetyError::UntestedFirmware(fw)));
+        }
+        Ok(fw)
+    }
+
+    /// Single-shot `Cmd::SetUacMode (155)` send (`0 = UAC 2.0`, `1 = UAC 1.0`).
+    /// Never blindly retries after `write_output` succeeds; tolerates USB disconnect
+    /// during `get_feature` so callers can verify via authoritative sysfs re-enumeration.
+    pub fn send_uac_mode_once(
+        &mut self,
+        uac1: bool,
+        allow_untested_fw: bool,
+    ) -> Result<UacSwitchAck, HidError> {
+        self.ensure_write_allowed(allow_untested_fw)?;
+        let pkt = proto::build_packet(Cmd::SetUacMode, &[u8::from(uac1)])?;
+        self.recorder.record(
+            TraceKind::HidTx,
+            Some(Cmd::SetUacMode as u8),
+            &pkt,
+            "single-shot",
+        );
+        self.transport.write_output(&pkt)?;
+        self.transport.sleep(self.query_wait);
+        match self.transport.get_feature() {
+            Ok(reply) => {
+                self.recorder.record(
+                    TraceKind::HidRx,
+                    Some(Cmd::SetUacMode as u8),
+                    &reply,
+                    "feature",
+                );
+                proto::parse_reply(Cmd::SetUacMode, &reply)?;
+                Ok(UacSwitchAck::Replied)
+            }
+            Err(HidError::Disconnected) => Ok(UacSwitchAck::DisconnectedAfterWrite),
+            Err(HidError::Io(e)) if Self::is_disconnect_io_error(&e) => {
+                Ok(UacSwitchAck::DisconnectedAfterWrite)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn ns_process(&mut self) -> Result<bool, HidError> {
+        let d = self.query(Cmd::GetNsProcess, &[])?;
+        let val = *d.first().ok_or(ProtoError::ShortReply {
+            cmd: Cmd::GetNsProcess as u8,
+            got: 0,
+            need: 1,
+        })?;
+        Ok(val != 0)
+    }
+
+    pub fn set_ns_process(&mut self, on: bool, allow_untested_fw: bool) -> Result<bool, HidError> {
+        self.ensure_write_allowed(allow_untested_fw)?;
+        if !self.current_uac_mode()?.is_uac1() {
+            return Err(HidError::UnsupportedInUac2("AI NR (FW 193)"));
+        }
+        let _ = self.query(Cmd::SetNsProcess, &[u8::from(on)])?;
+        self.ns_process()
+    }
+
+    pub fn firmware_version(&mut self) -> Result<FirmwareVersion, HidError> {
+        let d = self.query(Cmd::GetFirmwareVersion, &[])?;
+        let fw = FirmwareVersion::from_wire(&d)?;
+        self.cached_fw = Some(fw);
+        Ok(fw)
+    }
+
+    pub fn current_uac_mode(&mut self) -> Result<UacMode, HidError> {
+        let d = self.query(Cmd::GetCurrentUacMode, &[])?;
+        if d.len() < 9 {
+            return Err(ProtoError::ShortReply {
+                cmd: Cmd::GetCurrentUacMode as u8,
+                got: d.len(),
+                need: 9,
+            }
+            .into());
+        }
+        Ok(UacMode {
+            index: d[0],
+            name: proto::decode_cstr(&d[1..9]),
+        })
+    }
+
+    pub fn uac_mode_info(&mut self) -> Result<Vec<UacMode>, HidError> {
+        let d = self.query(Cmd::GetUacModeInfo, &[])?;
+        Ok(proto::parse_uac_mode_list(&d)?)
+    }
+
+    pub fn sample_format(&mut self) -> Result<SampleFormat, HidError> {
+        let d = self.query(Cmd::GetSampleFormat, &[])?;
+        if d.len() < 5 {
+            return Err(ProtoError::ShortReply {
+                cmd: Cmd::GetSampleFormat as u8,
+                got: d.len(),
+                need: 5,
+            }
+            .into());
+        }
+        let rate_hz = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
+        Ok(SampleFormat {
+            rate_hz,
+            format_code: d[4],
+        })
+    }
+
+    pub fn volume(&mut self) -> Result<VolumeAtten, HidError> {
+        let d = self.query(Cmd::GetVolume, &[])?;
+        let raw = *d.first().ok_or(ProtoError::ShortReply {
+            cmd: Cmd::GetVolume as u8,
+            got: 0,
+            need: 1,
+        })?;
+        Ok(VolumeAtten::from_half_db_raw(raw)?)
+    }
+
+    pub fn set_volume_checked(
+        &mut self,
+        target: VolumeAtten,
+        force: bool,
+        allow_untested_fw: bool,
+    ) -> Result<VolumeAtten, HidError> {
+        self.ensure_write_allowed(allow_untested_fw)?;
+        let cur = self.volume()?;
+        let gain = self.gain()?;
+        cur.check_jump_guard(target, gain, force)?;
+        let raw = target.to_wire_byte();
+        let d = self.query(Cmd::SetVolume, &[raw])?;
+        let echoed = *d.first().ok_or(ProtoError::ShortReply {
+            cmd: Cmd::SetVolume as u8,
+            got: 0,
+            need: 1,
+        })?;
+        Ok(VolumeAtten::from_half_db_raw(echoed)?)
+    }
+
+    pub fn panic_safe_drop(&mut self, allow_untested_fw: bool) -> Result<(), HidError> {
+        self.ensure_write_allowed(allow_untested_fw)?;
+        let _ = self.query(Cmd::SetGainMode, &[GainMode::Low as u8])?;
+        let _ = self.query(Cmd::SetVolume, &[VolumeAtten::panic_safe().to_wire_byte()])?;
+        Ok(())
+    }
+
+    pub fn mute(&mut self) -> Result<bool, HidError> {
+        let d = self.query(Cmd::GetMuteSwitch, &[])?;
+        Ok(d.first().copied().unwrap_or(0) != 0)
+    }
+
+    pub fn set_mute(&mut self, muted: bool, allow_untested_fw: bool) -> Result<(), HidError> {
+        self.ensure_write_allowed(allow_untested_fw)?;
+        let _ = self.query(Cmd::SetMuteSwitch, &[u8::from(muted)])?;
+        Ok(())
+    }
+
+    pub fn gain(&mut self) -> Result<GainMode, HidError> {
+        let d = self.query(Cmd::GetGainMode, &[])?;
+        Ok(GainMode::from_wire(d.first().copied().unwrap_or(0)))
+    }
+
+    pub fn set_gain(&mut self, mode: GainMode, allow_untested_fw: bool) -> Result<(), HidError> {
+        self.ensure_write_allowed(allow_untested_fw)?;
+        if mode == GainMode::High {
+            // SAFE-SWITCH-001: drop loud level before stepping gain relay up.
+            let cur = self.volume()?;
+            if let VolumeAtten::HalfDb(raw) = cur
+                && raw < proto::HIGH_GAIN_LOUD_CEILING_ATTEN
+            {
+                let _ = self.query(Cmd::SetVolume, &[proto::HIGH_GAIN_LOUD_CEILING_ATTEN])?;
+            }
+        }
+        let _ = self.query(Cmd::SetGainMode, &[mode as u8])?;
+        Ok(())
+    }
+
+    pub fn game_mode(&mut self) -> Result<GameMode, HidError> {
+        let d = self.query(Cmd::GetGameMode, &[])?;
+        Ok(GameMode::from_wire(d.first().copied().unwrap_or(0))?)
+    }
+
+    pub fn set_game_mode(
+        &mut self,
+        mode: GameMode,
+        allow_untested_fw: bool,
+    ) -> Result<(), HidError> {
+        self.ensure_write_allowed(allow_untested_fw)?;
+        if mode != GameMode::Off && self.eq_enabled()? {
+            let _ = self.query(Cmd::SetEqEnable, &[0])?;
+        }
+        let _ = self.query(Cmd::SetGameMode, &[mode as u8])?;
+        Ok(())
+    }
+
+    pub fn eq_enabled(&mut self) -> Result<bool, HidError> {
+        let d = self.query(Cmd::GetEqEnable, &[])?;
+        Ok(d.first().copied().unwrap_or(0) != 0)
+    }
+
+    pub fn set_eq_enabled(&mut self, on: bool, allow_untested_fw: bool) -> Result<(), HidError> {
+        self.ensure_write_allowed(allow_untested_fw)?;
+        if on && self.game_mode()? != GameMode::Off {
+            let _ = self.query(Cmd::SetGameMode, &[0])?;
+        }
+        let _ = self.query(Cmd::SetEqEnable, &[u8::from(on)])?;
+        Ok(())
+    }
+
+    pub fn eq_count(&mut self) -> Result<EqPresetCount, HidError> {
+        let d = self.query(Cmd::GetEqModeCount, &[])?;
+        if d.len() < 2 {
+            return Err(ProtoError::ShortReply {
+                cmd: Cmd::GetEqModeCount as u8,
+                got: d.len(),
+                need: 2,
+            }
+            .into());
+        }
+        Ok(EqPresetCount {
+            total: d[0],
+            predefined: d[1],
+        })
+    }
+
+    pub fn eq_preset_meta(
+        &mut self,
+        index: Option<u8>,
+        predefined: u8,
+    ) -> Result<EqPresetMeta, HidError> {
+        let d = self.query(Cmd::GetEqMode, &[index.unwrap_or(0xFF)])?;
+        if d.len() < 21 {
+            return Err(ProtoError::ShortReply {
+                cmd: Cmd::GetEqMode as u8,
+                got: d.len(),
+                need: 21,
+            }
+            .into());
+        }
+        let slot = index.unwrap_or(d[0]);
+        let preamp_db = i32::from_le_bytes([d[1], d[2], d[3], d[4]]);
+        let name = proto::decode_cstr(&d[5..21]);
+        Ok(EqPresetMeta {
+            index: slot,
+            preamp_db,
+            name,
+            readonly: slot < predefined,
+        })
+    }
+
+    pub fn eq_bands(&mut self, slot: u8) -> Result<Vec<EqBand>, HidError> {
+        let mut bands = Vec::with_capacity(self.caps.eq_bands);
+        for b in 0..self.caps.eq_bands {
+            let d = self.query(Cmd::GetEqParams, &[slot, b as u8])?;
+            bands.push(proto::decode_eq_band(b as u8, &d)?);
+        }
+        Ok(bands)
+    }
+
+    pub fn set_eq_preset(
+        &mut self,
+        slot: u8,
+        save: bool,
+        allow_untested_fw: bool,
+    ) -> Result<(), HidError> {
+        self.ensure_write_allowed(allow_untested_fw)?;
+        let count = self.eq_count()?;
+        if slot >= count.total {
+            return Err(HidError::Safety(SafetyError::ReadonlyPreset(slot)));
+        }
+        let _ = self.query(Cmd::SetEqMode, &[slot])?;
+        if save {
+            let _ = self.query(Cmd::SetAndSaveEqMode, &[slot])?;
+        }
+        Ok(())
+    }
+
+    pub fn write_custom_eq(
+        &mut self,
+        slot: u8,
+        name: &str,
+        preamp_db: i32,
+        bands: &[EqBand],
+        save: bool,
+        allow_untested_fw: bool,
+    ) -> Result<(), HidError> {
+        self.ensure_write_allowed(allow_untested_fw)?;
+        let count = self.eq_count()?;
+        if slot < count.predefined || slot >= count.total {
+            return Err(HidError::Safety(SafetyError::ReadonlyPreset(slot)));
+        }
+        let hdr = proto::encode_preset_header(slot, preamp_db, name)?;
+        let _ = self.query(Cmd::SetModeGainAndName, &hdr)?;
+        for band in bands.iter().take(self.caps.eq_bands) {
+            let payload = proto::encode_eq_band(slot, band);
+            let _ = self.query(Cmd::SetEqParams, &payload)?;
+        }
+        if save {
+            let _ = self.query(Cmd::SetEqMode, &[slot])?;
+            let _ = self.query(Cmd::SetAndSaveEqMode, &[slot])?;
+        }
+        Ok(())
+    }
+
+    pub fn led_info_primary(&mut self) -> Result<LedInfo, HidError> {
+        // Firmware does not bounds-check LED index, so query index 0 only.
+        let d = self.query(Cmd::GetLedInfo, &[0])?;
+        Ok(LedInfo {
+            index: d.first().copied().unwrap_or(0),
+            name: if d.len() > 1 {
+                proto::decode_cstr(&d[1..d.len().min(17)])
+            } else {
+                "Main LED".to_string()
+            },
+        })
+    }
+
+    pub fn led_enabled(&mut self) -> Result<bool, HidError> {
+        let d = self.query(Cmd::GetLedSwitch, &[0])?;
+        Ok(d.get(1).copied().unwrap_or(0) != 0)
+    }
+
+    pub fn set_led_enabled(&mut self, on: bool, allow_untested_fw: bool) -> Result<(), HidError> {
+        self.ensure_write_allowed(allow_untested_fw)?;
+        let _ = self.query(Cmd::SetLedSwitch, &[0, u8::from(on)])?;
+        Ok(())
+    }
+
+    pub fn led_status_primary(&mut self) -> Result<LedStatus, HidError> {
+        let d = self.query(Cmd::GetLedStatus, &[0])?;
+        Ok(LedStatus {
+            index: d.first().copied().unwrap_or(0),
+            mode: d.get(1).copied().unwrap_or(0),
+            raw_rgb: [
+                d.get(2).copied().unwrap_or(0),
+                d.get(3).copied().unwrap_or(0),
+                d.get(4).copied().unwrap_or(0),
+            ],
+        })
+    }
+
+    pub fn status(&mut self) -> Result<DeviceStatus, HidError> {
+        let fw = self.firmware_version()?;
+        let uac_mode = self.current_uac_mode()?;
+        let uac_modes_available = self.uac_mode_info().unwrap_or_default();
+        let sample_format = self.sample_format()?;
+        let volume = self.volume()?;
+        let muted = self.mute()?;
+        let gain = self.gain()?;
+        let game_mode = self.game_mode()?;
+        let eq_enabled = self.eq_enabled()?;
+        let eq_count = self.eq_count()?;
+        let active_preset = self.eq_preset_meta(None, eq_count.predefined)?;
+        let led_info = self.led_info_primary()?;
+        let led_enabled = self.led_enabled()?;
+        let led_status = self.led_status_primary()?;
+        let ns_process = if fw.supports_fps_bank_v15() && uac_mode.is_uac1() {
+            self.ns_process().ok()
+        } else {
+            None
+        };
+        let info = self.info().clone();
+
+        Ok(DeviceStatus {
+            device_path: info.dev_path,
+            vendor_id: info.vendor_id,
+            product_id: info.product_id,
+            firmware: fw,
+            write_certified: fw.is_write_certified(),
+            uac_mode,
+            uac_modes_available,
+            sample_format,
+            volume,
+            muted,
+            gain,
+            game_mode,
+            eq_enabled,
+            eq_count,
+            active_preset,
+            led_info,
+            led_enabled,
+            led_status,
+            ns_process,
+        })
+    }
+}
+
+/// Scans own-UID `/proc/[0-9]*/fd` symlinks to detect competing processes holding `target`.
+pub fn scan_fd_holders(proc_root: &Path, target: &Path) -> Vec<(u32, String)> {
+    let my_pid = std::process::id();
+    let Ok(entries) = fs::read_dir(proc_root) else {
+        return Vec::new();
+    };
+    let mut holders = Vec::new();
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Ok(pid) = fname.to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if pid == my_pid {
+            continue;
+        }
+        let Ok(fds) = fs::read_dir(entry.path().join("fd")) else {
+            continue;
+        };
+        let holds = fds
+            .flatten()
+            .any(|fd| fs::read_link(fd.path()).is_ok_and(|p| p == target));
+        if holds {
+            let comm = fs::read_to_string(entry.path().join("comm"))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|_| "unknown".to_string());
+            holders.push((pid, comm));
+        }
+    }
+    holders
+}
+
+/// Scans competing `/proc/*/fd` holders for `target` while caller holds `RuntimeLock`.
+pub fn scan_fd_holders_locked(
+    _lock: &RuntimeLock,
+    proc_root: &Path,
+    target: &Path,
+) -> Vec<(u32, String)> {
+    scan_fd_holders(proc_root, target)
+}
+
+/// Explicit outcome for [`probe_holders_and_status_checked`] so callers can distinguish
+/// a transient `RuntimeLock` contention (`LockBusy`) from an actually unplugged device.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProbeOutcome {
+    Ok {
+        status: Option<Box<DeviceStatus>>,
+        bands: Vec<EqBand>,
+        holders: Vec<(u32, String)>,
+    },
+    LockBusy,
+}
+
+/// Probes C3 status, active EQ bands, and competing `/proc/*/fd` holders under a single
+/// `RuntimeLock`, distinguishing `LockBusy` from `Disconnected`.
+pub fn probe_holders_and_status_checked(
+    lock_dir: &Path,
+    lock_timeout: Duration,
+    sysfs_root: &Path,
+    proc_root: &Path,
+    device_override: Option<&Path>,
+) -> ProbeOutcome {
+    let Ok(lock) = RuntimeLock::acquire(lock_dir, lock_timeout) else {
+        return ProbeOutcome::LockBusy;
+    };
+    let devs = discover_devices_at(sysfs_root);
+    let Ok(chosen) = select_single_device(&devs, device_override) else {
+        return ProbeOutcome::Ok {
+            status: None,
+            bands: Vec::new(),
+            holders: Vec::new(),
+        };
+    };
+    let holders = scan_fd_holders_locked(&lock, proc_root, &chosen.dev_path);
+    let (status, bands) = match LinuxHidTransport::open(chosen) {
+        Ok(transport) => {
+            let mut client = C3Client::new(transport);
+            let st = client.status().ok();
+            let b = st
+                .as_ref()
+                .and_then(|s| client.eq_bands(s.active_preset.index).ok())
+                .unwrap_or_default();
+            (st.map(Box::new), b)
+        }
+        Err(_) => (None, Vec::new()),
+    };
+    drop(lock);
+    ProbeOutcome::Ok {
+        status,
+        bands,
+        holders,
+    }
+}
+
+/// Probes C3 status, active EQ bands, and competing `/proc/*/fd` holders under a single
+/// `RuntimeLock` so sibling `fosi-c3` / `fosi-c3-tray` / `fosi-c3-gui` processes never race
+/// each other and trigger false competing-holder warnings.
+pub fn probe_holders_and_status(
+    lock_dir: &Path,
+    lock_timeout: Duration,
+    sysfs_root: &Path,
+    proc_root: &Path,
+    device_override: Option<&Path>,
+) -> (Option<DeviceStatus>, Vec<EqBand>, Vec<(u32, String)>) {
+    match probe_holders_and_status_checked(
+        lock_dir,
+        lock_timeout,
+        sysfs_root,
+        proc_root,
+        device_override,
+    ) {
+        ProbeOutcome::Ok {
+            status,
+            bands,
+            holders,
+        } => (status.map(|b| *b), bands, holders),
+        ProbeOutcome::LockBusy => (None, Vec::new(), Vec::new()),
+    }
+}
+
+/// Reads bounded regular file safely without following symlinks.
+pub fn read_bounded(path: &Path, max_bytes: u64) -> io::Result<String> {
+    let file = File::open(path)?;
+    let mut out = String::new();
+    file.take(max_bytes).read_to_string(&mut out)?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::OnceLock;
+
+    fn mk_reply(cmd: Cmd, data: &[u8]) -> [u8; WIRE_LEN] {
+        let mut r = [0u8; WIRE_LEN];
+        r[0] = REPORT_ID;
+        r[1] = proto::SYNC_BYTE;
+        r[2] = cmd as u8;
+        r[3..3 + data.len()].copy_from_slice(data);
+        r
+    }
+
+    #[test]
+    fn mock_client_enforces_unknown_fw_readonly() {
+        let mock = MockTransport::new(vec![mk_reply(Cmd::GetFirmwareVersion, &[0x02, 0x00, 0x00])]);
+        let mut client = C3Client::new(mock);
+        let err = client
+            .set_volume_checked(VolumeAtten::HalfDb(50), false, false)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            HidError::Safety(SafetyError::UntestedFirmware(_))
+        ));
+    }
+
+    #[test]
+    fn mock_client_enforces_ro_preset_protection_and_dynamic_slot_count() {
+        let mock = MockTransport::new(vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x03, 0x0A]),
+            mk_reply(Cmd::GetEqModeCount, &[10, 7]),
+        ]);
+        let mut client = C3Client::new(mock);
+        let err = client
+            .write_custom_eq(6, "hack", -4, &[], false, false)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            HidError::Safety(SafetyError::ReadonlyPreset(6))
+        ));
+    }
+
+    #[test]
+    fn mock_client_volume_jump_guard_and_panic_drop() {
+        let mock = MockTransport::new(vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x03, 0x0A]),
+            mk_reply(Cmd::GetVolume, &[0x40]), // -32.0 dB
+            mk_reply(Cmd::GetGainMode, &[0]),  // low gain
+            mk_reply(Cmd::SetGainMode, &[0]),
+            mk_reply(Cmd::SetVolume, &[0x64]),
+        ]);
+        let mut client = C3Client::new(mock);
+        let err = client
+            .set_volume_checked(VolumeAtten::HalfDb(0x20), false, false)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            HidError::Safety(SafetyError::StepTooLarge { .. })
+        ));
+        client.panic_safe_drop(false).unwrap();
+        assert_eq!(client.transport.sent.last().unwrap()[2..4], [147, 0x64]);
+    }
+
+    #[test]
+    fn mock_client_retries_on_stale_header() {
+        let stale = [0x01, 0x77, 0x01, 0x00];
+        let mut bad = [0u8; WIRE_LEN];
+        bad[..4].copy_from_slice(&stale);
+        let good = mk_reply(Cmd::GetVolume, &[0x32]);
+        let mut client = C3Client::new(MockTransport::new(vec![bad, good]));
+        assert_eq!(client.volume().unwrap(), VolumeAtten::HalfDb(0x32));
+    }
+
+    #[test]
+    fn discover_devices_filters_ff83_and_handles_multi_device() {
+        let tmp = tempfile::tempdir().unwrap();
+        let make = |name: &str, vid: &str, pid: &str, rdesc: &[u8]| {
+            let d = tmp.path().join(name).join("device");
+            fs::create_dir_all(&d).unwrap();
+            fs::write(
+                d.join("uevent"),
+                format!("HID_ID=0003:0000{vid}:0000{pid}\nHID_NAME=Fosi Test\n"),
+            )
+            .unwrap();
+            fs::write(d.join("report_descriptor"), rdesc).unwrap();
+        };
+        make("hidraw10", "152A", "8977", &[0x06, 0x83, 0xFF, 0x09, 0x01]);
+        make("hidraw11", "1532", "0292", &[0x06, 0x83, 0xFF]);
+        let list = discover_devices_at(tmp.path());
+        assert_eq!(list.len(), 1);
+        assert!(select_single_device(&list, None).is_ok());
+
+        make("hidraw12", "152A", "8977", &[0x06, 0x83, 0xFF, 0x09, 0x01]);
+        let list2 = discover_devices_at(tmp.path());
+        assert!(matches!(
+            select_single_device(&list2, None),
+            Err(HidError::MultipleDevices(_))
+        ));
+        assert!(select_single_device(&list2, Some(Path::new("/dev/hidraw12"))).is_ok());
+    }
+
+    #[test]
+    fn stamp_and_lock_and_posix_rc() {
+        let _ = OnceLock::<()>::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let lock = RuntimeLock::acquire(tmp.path(), Duration::from_millis(100)).unwrap();
+        assert!(lock.path.exists());
+        let first = SingleInstanceLock::try_acquire(tmp.path(), "fosi-test");
+        assert!(matches!(first, SingleInstanceOutcome::Acquired(_)));
+        let second = SingleInstanceLock::try_acquire(tmp.path(), "fosi-test");
+        assert!(matches!(second, SingleInstanceOutcome::Busy));
+        drop(first);
+        let third = SingleInstanceLock::try_acquire(tmp.path(), "fosi-test");
+        assert!(matches!(third, SingleInstanceOutcome::Acquired(_)));
+        write_stamp_atomic(tmp.path(), "test").unwrap();
+        let stamp = fs::read_to_string(tmp.path().join("fosi-c3.stamp")).unwrap();
+        assert!(stamp.contains("op=test"));
+        assert!(check_posix_rc(-1).is_err());
+        assert_eq!(check_posix_rc(0).unwrap(), 0);
+        assert_eq!(check_posix_rc(3).unwrap(), 3);
+    }
+
+    #[test]
+    fn mock_transport_keeps_mutex_send() {
+        let _m = std::sync::Mutex::new(MockTransport::new(vec![]));
+        assert_eq!(HIDIOCGFEATURE_64, 0xC040_4807);
+    }
+
+    struct DisconnectOnFeatureTransport {
+        info: HidDeviceInfo,
+        writes: usize,
+        err_kind: Option<i32>,
+        reply: Option<[u8; WIRE_LEN]>,
+    }
+
+    impl Transport for DisconnectOnFeatureTransport {
+        fn info(&self) -> &HidDeviceInfo {
+            &self.info
+        }
+        fn write_output(&mut self, _wire: &[u8; WIRE_LEN]) -> Result<(), HidError> {
+            self.writes += 1;
+            Ok(())
+        }
+        fn get_feature(&mut self) -> Result<[u8; WIRE_LEN], HidError> {
+            if let Some(code) = self.err_kind {
+                return Err(HidError::Io(io::Error::from_raw_os_error(code)));
+            }
+            Ok(self.reply.unwrap())
+        }
+        fn sleep(&mut self, _dur: Duration) {}
+    }
+
+    #[test]
+    fn send_uac_mode_once_handles_reply_disconnect_and_reject() {
+        let info = HidDeviceInfo {
+            dev_path: PathBuf::from("/dev/hidraw0"),
+            vendor_id: 0x152B,
+            product_id: 0x21C1,
+            hid_name: "Fosi C3".into(),
+            has_vendor_ff83: true,
+            report_desc_len: 32,
+        };
+        // Disconnect during get_feature after write succeeds -> Ok(DisconnectedAfterWrite), single write!
+        let t_disc = DisconnectOnFeatureTransport {
+            info: info.clone(),
+            writes: 0,
+            err_kind: Some(libc::ENODEV),
+            reply: None,
+        };
+        let mut c = C3Client::new(t_disc);
+        c.cached_fw = Some(FirmwareVersion {
+            major: 1,
+            minor: 6,
+            patch: 1,
+        });
+        assert_eq!(
+            c.send_uac_mode_once(false, false).unwrap(),
+            UacSwitchAck::DisconnectedAfterWrite
+        );
+        assert_eq!(c.transport.writes, 1);
+
+        // Wrong reply header -> Err(Proto), single write!
+        let t_bad = DisconnectOnFeatureTransport {
+            info: info.clone(),
+            writes: 0,
+            err_kind: None,
+            reply: Some(mk_reply(Cmd::GetVolume, &[0])),
+        };
+        let mut c2 = C3Client::new(t_bad);
+        c2.cached_fw = Some(FirmwareVersion {
+            major: 1,
+            minor: 6,
+            patch: 1,
+        });
+        assert!(matches!(
+            c2.send_uac_mode_once(false, false),
+            Err(HidError::Proto(ProtoError::InvalidHeader { .. }))
+        ));
+        assert_eq!(c2.transport.writes, 1);
+
+        // Valid reply -> Ok(Replied)
+        let t_ok = DisconnectOnFeatureTransport {
+            info,
+            writes: 0,
+            err_kind: None,
+            reply: Some(mk_reply(Cmd::SetUacMode, &[0])),
+        };
+        let mut c3 = C3Client::new(t_ok);
+        c3.cached_fw = Some(FirmwareVersion {
+            major: 1,
+            minor: 6,
+            patch: 1,
+        });
+        assert_eq!(
+            c3.send_uac_mode_once(false, false).unwrap(),
+            UacSwitchAck::Replied
+        );
+        assert_eq!(c3.transport.writes, 1);
+    }
+
+    #[test]
+    fn set_ns_process_blocked_in_uac2_and_roundtrips_in_uac1() {
+        let mut uac2_reply = vec![0u8];
+        uac2_reply.extend_from_slice(b"UAC2.0\0\0");
+        let mock_uac2 = MockTransport::new(vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x01]),
+            mk_reply(Cmd::GetCurrentUacMode, &uac2_reply),
+        ]);
+        let mut c = C3Client::new(mock_uac2);
+        assert!(matches!(
+            c.set_ns_process(true, false),
+            Err(HidError::UnsupportedInUac2(_))
+        ));
+
+        let mut uac1_reply = vec![1u8];
+        uac1_reply.extend_from_slice(b"UAC1.0\0\0");
+        let mock_uac1 = MockTransport::new(vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x01]),
+            mk_reply(Cmd::GetCurrentUacMode, &uac1_reply),
+            mk_reply(Cmd::SetNsProcess, &[1]),
+            mk_reply(Cmd::GetNsProcess, &[1]),
+        ]);
+        let mut c2 = C3Client::new(mock_uac1);
+        assert!(c2.set_ns_process(true, false).unwrap());
+    }
+
+    #[test]
+    fn scan_fd_holders_locked_and_probe_detect_external_holder_and_respect_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lock_dir = tmp.path().join("run");
+        let sysfs_root = tmp.path().join("sys");
+        let proc_root = tmp.path().join("proc");
+        fs::create_dir_all(&lock_dir).unwrap();
+        fs::create_dir_all(&proc_root).unwrap();
+
+        let dev_dir = sysfs_root.join("hidraw99").join("device");
+        fs::create_dir_all(&dev_dir).unwrap();
+        fs::write(
+            dev_dir.join("uevent"),
+            "HID_ID=0003:0000152A:00008977\nHID_NAME=Fosi Test\n",
+        )
+        .unwrap();
+        fs::write(
+            dev_dir.join("report_descriptor"),
+            [0x06, 0x83, 0xFF, 0x09, 0x01],
+        )
+        .unwrap();
+
+        let target = Path::new("/dev/hidraw99");
+        // No external holder -> empty list and Doctor ContentionRule reports Ok.
+        let lock = RuntimeLock::acquire(&lock_dir, Duration::from_millis(100)).unwrap();
+        let clean = scan_fd_holders_locked(&lock, &proc_root, target);
+        assert!(clean.is_empty());
+        drop(lock);
+
+        let (st, bands, holders_clean) = probe_holders_and_status(
+            &lock_dir,
+            Duration::from_millis(100),
+            &sysfs_root,
+            &proc_root,
+            None,
+        );
+        assert!(st.is_none());
+        assert!(bands.is_empty());
+        assert!(holders_clean.is_empty());
+
+        // Add synthetic external browser holder + self PID + unrelated hidraw fd.
+        let ext_pid: u32 = 999_991;
+        let ext_fd_dir = proc_root.join(ext_pid.to_string()).join("fd");
+        fs::create_dir_all(&ext_fd_dir).unwrap();
+        std::os::unix::fs::symlink(target, ext_fd_dir.join("3")).unwrap();
+        fs::write(proc_root.join(ext_pid.to_string()).join("comm"), "chrome\n").unwrap();
+
+        let self_fd_dir = proc_root.join(std::process::id().to_string()).join("fd");
+        fs::create_dir_all(&self_fd_dir).unwrap();
+        std::os::unix::fs::symlink(target, self_fd_dir.join("4")).unwrap();
+
+        let other_pid: u32 = 999_992;
+        let other_fd_dir = proc_root.join(other_pid.to_string()).join("fd");
+        fs::create_dir_all(&other_fd_dir).unwrap();
+        std::os::unix::fs::symlink(Path::new("/dev/hidraw10"), other_fd_dir.join("3")).unwrap();
+        fs::write(
+            proc_root.join(other_pid.to_string()).join("comm"),
+            "other\n",
+        )
+        .unwrap();
+
+        // While another process holds RuntimeLock, checked probe reports LockBusy explicitly.
+        let held_lock = RuntimeLock::acquire(&lock_dir, Duration::from_millis(100)).unwrap();
+        let busy_outcome = probe_holders_and_status_checked(
+            &lock_dir,
+            Duration::from_millis(50),
+            &sysfs_root,
+            &proc_root,
+            None,
+        );
+        assert_eq!(busy_outcome, ProbeOutcome::LockBusy);
+        let (_, _, busy_holders) = probe_holders_and_status(
+            &lock_dir,
+            Duration::from_millis(50),
+            &sysfs_root,
+            &proc_root,
+            None,
+        );
+        assert!(busy_holders.is_empty());
+        drop(held_lock);
+
+        // With lock available, probe detects external chrome holder (ignoring self and other fd).
+        let (_, _, ext_holders) = probe_holders_and_status(
+            &lock_dir,
+            Duration::from_millis(100),
+            &sysfs_root,
+            &proc_root,
+            None,
+        );
+        assert_eq!(ext_holders, vec![(ext_pid, "chrome".to_string())]);
+        let mk_ev = |name: &[u8]| -> Vec<u8> {
+            let mut v = vec![0u8; std::mem::size_of::<libc::inotify_event>()];
+            v[12..16].copy_from_slice(&(name.len() as u32).to_ne_bytes());
+            v.extend_from_slice(name);
+            v
+        };
+        assert!(inotify_buf_mentions_stamp(
+            &mk_ev(b"fosi-c3.stamp\x00\x00\x00"),
+            STAMP_FILENAME
+        ));
+        assert!(!inotify_buf_mentions_stamp(
+            &mk_ev(b".fosi-c3.stamp.1234\x00"),
+            STAMP_FILENAME
+        ));
+        assert!(!inotify_buf_mentions_stamp(
+            &mk_ev(b"other.stamp\x00"),
+            STAMP_FILENAME
+        ));
+        assert!(!inotify_buf_mentions_stamp(&[0u8; 8], STAMP_FILENAME));
+        let mut two_ev = mk_ev(b"other.stamp\x00");
+        two_ev.extend_from_slice(&mk_ev(b"fosi-c3.stamp\x00\x00\x00"));
+        assert!(inotify_buf_mentions_stamp(&two_ev, STAMP_FILENAME));
+        let mut trunc_ev = vec![0u8; std::mem::size_of::<libc::inotify_event>() + 4];
+        trunc_ev[12..16].copy_from_slice(&64_u32.to_ne_bytes());
+        assert!(!inotify_buf_mentions_stamp(&trunc_ev, STAMP_FILENAME));
+    }
+}

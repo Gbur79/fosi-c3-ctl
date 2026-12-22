@@ -1,0 +1,838 @@
+use fosi_c3_core::audio::{probe_alsa_c3, probe_pipewire};
+use fosi_c3_core::doctor::{DoctorInput, Severity, evaluate_doctor, udev_rule_exists};
+use fosi_c3_core::hid::{
+    C3Client, HidError, LinuxHidTransport, ProbeOutcome, RuntimeLock, discover_devices_at,
+    probe_holders_and_status_checked, runtime_dir, select_single_device, write_stamp_atomic,
+};
+use fosi_c3_core::mic::{
+    analyze_pcm_s16le_stereo, playback_s16le_stereo_ram, record_s16le_stereo_ram,
+};
+use fosi_c3_core::peq::{
+    format_apo, parse_apo_full, parse_apo_hw, safe_hardware_preamp_db, safe_import_preamp_db,
+    worst_case_peak_boost_db,
+};
+use fosi_c3_core::pipewire_hygiene::{
+    apply_music_hifi_mode, apply_work_call_mode, enable_fosi_duplex_profile, preview_uac_switch,
+    remove_pw_hybrid_peq_conf, stage_pipewire_unity, switch_uac_mode_safe, tune_pw_allowed_rates,
+    write_pw_hybrid_peq_conf,
+};
+use fosi_c3_core::proto::{GainMode, GameMode, VolumeAtten};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const UDEV_RULE_PATH: &str = "/etc/udev/rules.d/65-fosi-c3-uaccess.rules";
+
+struct GlobalFlags {
+    json: bool,
+    force: bool,
+    dry_run: bool,
+    allow_untested_fw: bool,
+    device: Option<PathBuf>,
+    record_hid: Option<PathBuf>,
+    target: Option<String>,
+    rest: Vec<String>,
+}
+
+fn parse_globals(args: &[String]) -> Result<GlobalFlags, String> {
+    let mut json = false;
+    let mut force = false;
+    let mut dry_run = false;
+    let mut allow_untested_fw = false;
+    let mut device = None;
+    let mut record_hid = None;
+    let mut target = None;
+    let mut rest = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json = true,
+            "--force" => force = true,
+            "--dry-run" => dry_run = true,
+            "--allow-untested-fw" => allow_untested_fw = true,
+            "--device" => {
+                let next = args.get(i + 1).ok_or("missing path after --device")?;
+                device = Some(PathBuf::from(next));
+                i += 1;
+            }
+            "--record-hid" => {
+                let next = args.get(i + 1).ok_or("missing path after --record-hid")?;
+                record_hid = Some(PathBuf::from(next));
+                i += 1;
+            }
+            "--target" => {
+                let next = args.get(i + 1).ok_or("missing value after --target")?;
+                target = Some(next.to_string());
+                i += 1;
+            }
+            other => rest.push(other.to_string()),
+        }
+        i += 1;
+    }
+    Ok(GlobalFlags {
+        json,
+        force,
+        dry_run,
+        allow_untested_fw,
+        device,
+        record_hid,
+        target,
+        rest,
+    })
+}
+
+fn open_client(
+    override_dev: Option<&Path>,
+) -> Result<(RuntimeLock, C3Client<LinuxHidTransport>), HidError> {
+    let lock = RuntimeLock::acquire(&runtime_dir(), LOCK_TIMEOUT)?;
+    let devs = discover_devices_at(Path::new("/sys/class/hidraw"));
+    let chosen = select_single_device(&devs, override_dev)?;
+    let transport = LinuxHidTransport::open(chosen)?;
+    Ok((lock, C3Client::new(transport)))
+}
+
+fn print_help() {
+    println!(
+        "fosi-c3 {} — Offline Rust controller & Audio Quality Advisor for Fosi Audio C3\n\
+         \n\
+         USAGE:\n\
+         \x20 fosi-c3 [--json] [--device /dev/hidrawN] [--record-hid trace.jsonl] [--force] [--dry-run] [--allow-untested-fw] <COMMAND>\n\
+         \n\
+         COMMANDS:\n\
+         \x20 status                         Show full hardware status\n\
+         \x20 doctor                         Calls/Mic + Music/Hi-Fi Audio Quality Advisor\n\
+         \x20 mic-check [--secs N] [--hear]  Record to RAM (no disk!) & diagnose mic quality\n\
+         \x20 pipewire tune-rates            Generate 50-fosi-c3-rates.conf (44.1..384 kHz)\n\
+         \x20 pipewire enable-duplex         Unhide UAC 1.0 mic via Analog Stereo Duplex profile\n\
+         \x20 pipewire stage-unity           Safe unity staging (lowers HW first + readback)\n\
+         \x20 vol [raw|XdB|mute|+N|-N]       Get or set CS43131 0.5 dB attenuation (0x00..0xAA, mute)\n\
+         \x20 panic                          Instant safe drop: Low Gain + -50.0 dB\n\
+         \x20 gain [low|high|toggle]         Get or set amplifier gain stage\n\
+         \x20 mute [on|off|toggle]           Get or set hardware mute switch\n\
+         \x20 led [on|off|toggle]            Get or set main LED\n\
+         \x20 game [off|fps|spatial]         Get or set gaming DSP mode (mutually exclusive with EQ)\n\
+         \x20 uac                            Show current UAC mode & mic availability\n\
+         \x20 uac set <1|2> [--dry-run]      Safe UAC 1.0/2.0 switch (NO-HDMI-BLAST-001 guard)\n\
+         \x20 mode <work|music>              1-click Work/Call (Custom 1 EQ) or Music/Hi-Fi mode\n\
+         \x20 nr [on|off|toggle]             Experimental AI NR toggle (FW 193/194, UAC 1.0 only)\n\
+         \x20 eq list                        List all presets + exact f64 clipping headroom audit\n\
+         \x20 eq show [slot]                 Show all 8 bands of a preset (default: current)\n\
+         \x20 eq enable [on|off|toggle]      Enable/disable hardware EQ\n\
+         \x20 eq use <slot>                  Select & save active EQ preset slot\n\
+         \x20 eq copy-safe <src> <dst>       Copy preset to RW slot with non-clipping preamp\n\
+         \x20 eq import <dst> <file.txt>     Fail-closed AutoEQ/APO PK-only import into RW slot\n\
+         \x20 eq import --target pw-hybrid <file.txt>  Export 10-band LSC/HSC/PK to PipeWire filter-chain\n\
+         \x20 eq pw-disable                  Remove PipeWire 60-fosi-c3-peq.conf\n\
+         \x20 eq export [slot]               Export preset in Equalizer APO format\n\
+         \x20 dump-trace <file.jsonl>        Inspect a recorded HID Flight Recorder trace",
+        fosi_c3_core::VERSION
+    );
+}
+
+fn parse_vol_arg(arg: &str, cur: VolumeAtten) -> Result<VolumeAtten, String> {
+    let lower = arg.trim().to_ascii_lowercase();
+    if lower == "mute" || lower == "off" {
+        return Ok(VolumeAtten::Mute);
+    }
+    if let Some(hex) = lower.strip_prefix("0x") {
+        let raw = u8::from_str_radix(hex, 16).map_err(|_| format!("invalid hex volume '{arg}'"))?;
+        return VolumeAtten::from_half_db_raw(raw).map_err(|e| e.to_string());
+    }
+    if let Some(db_str) = lower.strip_suffix("db") {
+        let db = db_str
+            .parse::<f64>()
+            .map_err(|_| format!("invalid dB value '{arg}'"))?;
+        return VolumeAtten::from_db(db).map_err(|e| e.to_string());
+    }
+    if let Some(step) = lower.strip_prefix('+') {
+        let n = step
+            .parse::<i16>()
+            .map_err(|_| format!("invalid step '{arg}'"))?;
+        return Ok(cur.step_louder(n));
+    }
+    if let Some(step) = lower.strip_prefix('-') {
+        let n = step
+            .parse::<i16>()
+            .map_err(|_| format!("invalid step '{arg}'"))?;
+        return Ok(cur.step_louder(-n));
+    }
+    let raw = lower
+        .parse::<u8>()
+        .map_err(|_| format!("invalid volume '{arg}'"))?;
+    VolumeAtten::from_half_db_raw(raw).map_err(|e| e.to_string())
+}
+
+fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let flags = parse_globals(args)?;
+    let Some(cmd) = flags.rest.first().map(String::as_str) else {
+        print_help();
+        return Ok(());
+    };
+
+    match cmd {
+        "-h" | "--help" | "help" => {
+            print_help();
+            Ok(())
+        }
+        "status" => {
+            let (_lock, mut client) = open_client(flags.device.as_deref())?;
+            let st = client.status()?;
+            if let Some(p) = &flags.record_hid {
+                client.recorder.dump_jsonl(p)?;
+            }
+            let hw = probe_alsa_c3(Path::new("/proc/asound")).and_then(|a| a.hw_params);
+            if flags.json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                println!(
+                    "Fosi Audio C3  {}  ({:04x}:{:04x}, FW {}{})",
+                    st.device_path.display(),
+                    st.vendor_id,
+                    st.product_id,
+                    st.firmware,
+                    if st.write_certified {
+                        ""
+                    } else {
+                        " [RO-UNTESTED]"
+                    }
+                );
+                println!(
+                    "  UAC Mode    : {} (idx {})",
+                    st.uac_mode.display_name(),
+                    st.uac_mode.index
+                );
+                println!(
+                    "  Sample Rate : {} Hz (fmt={}) | Live ALSA: {}",
+                    st.sample_format.rate_hz,
+                    st.sample_format.format_code,
+                    hw.map(|h| format!("{} {} Hz", h.format, h.rate_hz))
+                        .unwrap_or_else(|| "idle".into())
+                );
+                println!("  Volume      : {}", st.volume);
+                println!(
+                    "  Mute / Gain : {} / {}",
+                    if st.muted { "MUTED" } else { "unmuted" },
+                    st.gain.label()
+                );
+                println!("  Game Mode   : {}", st.game_mode.label());
+                println!(
+                    "  EQ          : {} | slot {} '{}' (preamp {} dB) | {} RO + {} RW",
+                    if st.eq_enabled { "ON" } else { "OFF" },
+                    st.active_preset.index,
+                    st.active_preset.display_name(),
+                    st.active_preset.preamp_db,
+                    st.eq_count.predefined,
+                    st.eq_count.custom_count()
+                );
+                println!(
+                    "  LED         : {} ({}) rgb={:02x?}",
+                    if st.led_enabled { "ON" } else { "OFF" },
+                    st.led_info.name,
+                    st.led_status.raw_rgb
+                );
+            }
+            Ok(())
+        }
+        "doctor" => {
+            let udev_ok = udev_rule_exists(Path::new(UDEV_RULE_PATH));
+            let alsa = probe_alsa_c3(Path::new("/proc/asound"));
+            let pw = probe_pipewire();
+            let (st, bands, holders) = match probe_holders_and_status_checked(
+                &runtime_dir(),
+                LOCK_TIMEOUT,
+                Path::new("/sys/class/hidraw"),
+                Path::new("/proc"),
+                flags.device.as_deref(),
+            ) {
+                ProbeOutcome::Ok {
+                    status,
+                    bands,
+                    holders,
+                } => (status.map(|b| *b), bands, holders),
+                ProbeOutcome::LockBusy => {
+                    return Err(
+                        "device lock busy — retry after the active fosi-c3 operation completes"
+                            .into(),
+                    );
+                }
+            };
+            let report = evaluate_doctor(&DoctorInput {
+                udev_rule_present: udev_ok,
+                device_status: st.as_ref(),
+                active_preset_bands: if bands.is_empty() { None } else { Some(&bands) },
+                holders: &holders,
+                alsa: alsa.as_ref(),
+                pipewire: &pw,
+            });
+            if flags.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "=== Fosi Audio C3 Advisor — Calls/Mic: {} | Music/Hi-Fi: {} | Overall: {} ===",
+                    report.calls_grade, report.music_grade, report.grade
+                );
+                for item in &report.items {
+                    let tag = match item.severity {
+                        Severity::Ok => "[OK]      ",
+                        Severity::Notice => "[INFO]    ",
+                        Severity::Warn => "[WARN]    ",
+                        Severity::Critical => "[CRIT]    ",
+                    };
+                    println!("{tag} {}: {}", item.title, item.detail);
+                    if let Some(hint) = &item.fix_hint {
+                        println!("           -> {hint}");
+                    }
+                }
+            }
+            Ok(())
+        }
+        "panic" => {
+            let (_lock, mut client) = open_client(flags.device.as_deref())?;
+            client.panic_safe_drop(flags.allow_untested_fw)?;
+            let _ = write_stamp_atomic(&runtime_dir(), "panic");
+            println!("PANIC DROP: Low Gain + -50.0 dB (0x64)");
+            Ok(())
+        }
+        "vol" => {
+            let (_lock, mut client) = open_client(flags.device.as_deref())?;
+            let cur = client.volume()?;
+            if let Some(arg) = flags.rest.get(1) {
+                let target = parse_vol_arg(arg, cur)?;
+                let applied =
+                    client.set_volume_checked(target, flags.force, flags.allow_untested_fw)?;
+                let _ = write_stamp_atomic(&runtime_dir(), "vol");
+                println!("{applied}");
+            } else {
+                println!("{cur}");
+            }
+            Ok(())
+        }
+        "gain" => {
+            let (_lock, mut client) = open_client(flags.device.as_deref())?;
+            let cur = client.gain()?;
+            if let Some(arg) = flags.rest.get(1) {
+                let next = match arg.as_str() {
+                    "low" => GainMode::Low,
+                    "high" => GainMode::High,
+                    "toggle" => {
+                        if cur == GainMode::Low {
+                            GainMode::High
+                        } else {
+                            GainMode::Low
+                        }
+                    }
+                    other => return Err(format!("invalid gain '{other}' (low|high|toggle)").into()),
+                };
+                client.set_gain(next, flags.allow_untested_fw)?;
+                let _ = write_stamp_atomic(&runtime_dir(), "gain");
+                println!("{}", next.label());
+            } else {
+                println!("{}", cur.label());
+            }
+            Ok(())
+        }
+        "mute" => {
+            let (_lock, mut client) = open_client(flags.device.as_deref())?;
+            let cur = client.mute()?;
+            if let Some(arg) = flags.rest.get(1) {
+                let next = match arg.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    "toggle" => !cur,
+                    other => return Err(format!("invalid mute '{other}' (on|off|toggle)").into()),
+                };
+                client.set_mute(next, flags.allow_untested_fw)?;
+                let _ = write_stamp_atomic(&runtime_dir(), "mute");
+                println!("{}", if next { "on" } else { "off" });
+            } else {
+                println!("{}", if cur { "on" } else { "off" });
+            }
+            Ok(())
+        }
+        "led" => {
+            let (_lock, mut client) = open_client(flags.device.as_deref())?;
+            let cur = client.led_enabled()?;
+            if let Some(arg) = flags.rest.get(1) {
+                let next = match arg.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    "toggle" => !cur,
+                    other => return Err(format!("invalid led '{other}' (on|off|toggle)").into()),
+                };
+                client.set_led_enabled(next, flags.allow_untested_fw)?;
+                let _ = write_stamp_atomic(&runtime_dir(), "led");
+                println!("{}", if next { "on" } else { "off" });
+            } else {
+                println!("{}", if cur { "on" } else { "off" });
+            }
+            Ok(())
+        }
+        "game" => {
+            let (_lock, mut client) = open_client(flags.device.as_deref())?;
+            let cur = client.game_mode()?;
+            if let Some(arg) = flags.rest.get(1) {
+                let next = match arg.as_str() {
+                    "off" => GameMode::Off,
+                    "fps" => GameMode::FpsStepSense,
+                    "spatial" | "7.1" => GameMode::Spatial71,
+                    other => {
+                        return Err(format!("invalid game mode '{other}' (off|fps|spatial)").into());
+                    }
+                };
+                if next.reenumerates_usb() && !flags.force {
+                    return Err("switching to 7.1 Spatial re-enumerates USB (pass --force)".into());
+                }
+                client.set_game_mode(next, flags.allow_untested_fw)?;
+                let _ = write_stamp_atomic(&runtime_dir(), "game");
+                println!("{}", next.label());
+            } else {
+                println!("{}", cur.label());
+            }
+            Ok(())
+        }
+        "uac" => {
+            if flags.rest.get(1).map(String::as_str) == Some("set") {
+                let target_uac1 = match flags.rest.get(2).map(String::as_str) {
+                    Some("1" | "uac1" | "1.0") => true,
+                    Some("2" | "uac2" | "2.0") => false,
+                    _ => return Err("usage: fosi-c3 uac set <1|2> [--dry-run]".into()),
+                };
+                if flags.dry_run {
+                    let p = preview_uac_switch(target_uac1)?;
+                    println!(
+                        "DRY-RUN: UAC {} -> UAC {}",
+                        if p.current_uac1 { "1.0" } else { "2.0" },
+                        if p.target_uac1 { "1.0" } else { "2.0" }
+                    );
+                    println!(
+                        "PipeWire card: {}",
+                        p.pw_card_name.as_deref().unwrap_or("(not detected)")
+                    );
+                    if p.sinks_to_mute.is_empty() {
+                        println!("Sinks to mute temporarily: (none unmuted)");
+                    } else {
+                        for (id, name, vol) in &p.sinks_to_mute {
+                            let v = vol
+                                .map(|x| format!("{:.0}%", x * 100.0))
+                                .unwrap_or_else(|| "?".into());
+                            println!("Would mute sink {id}: {name} (vol {v})");
+                        }
+                    }
+                    return Ok(());
+                }
+                let out = switch_uac_mode_safe(target_uac1, flags.allow_untested_fw)?;
+                println!("{}", out.message);
+                return Ok(());
+            }
+            let (_lock, mut client) = open_client(flags.device.as_deref())?;
+            let fw = client.firmware_version()?;
+            let cur = client.current_uac_mode()?;
+            let modes = client.uac_mode_info().unwrap_or_default();
+            println!("Active: {} (idx {})", cur.display_name(), cur.index);
+            if cur.is_uac1() {
+                let cap = if fw.supports_uac1_24bit() {
+                    "24-bit/48 kHz"
+                } else {
+                    "16-bit/48 kHz"
+                };
+                println!("Mic/Effects: ENABLED | Playback: capped {cap} | OTA: OFF");
+            } else {
+                println!(
+                    "Mic/Effects: DISABLED in UAC 2.0 | Playback: up to 32-bit/384 kHz + DSD | OTA: ON"
+                );
+            }
+            if !modes.is_empty() {
+                println!(
+                    "Available: {}",
+                    modes
+                        .iter()
+                        .map(|m| format!("{}={}", m.index, m.display_name()))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            Ok(())
+        }
+        "mode" => match flags.rest.get(1).map(String::as_str) {
+            Some("work" | "call" | "calls") => {
+                let out = apply_work_call_mode(flags.allow_untested_fw)?;
+                println!("{}", out.message);
+                Ok(())
+            }
+            Some("music" | "hifi" | "hi-fi") => {
+                let out = apply_music_hifi_mode(flags.allow_untested_fw)?;
+                println!("{}", out.message);
+                Ok(())
+            }
+            _ => Err("usage: fosi-c3 mode <work|music>".into()),
+        },
+        "nr" => {
+            let (_lock, mut client) = open_client(flags.device.as_deref())?;
+            if let Some(arg) = flags.rest.get(1) {
+                let next = match arg.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    "toggle" => !client.ns_process()?,
+                    _ => return Err("usage: fosi-c3 nr [on|off|toggle]".into()),
+                };
+                let applied = client.set_ns_process(next, flags.allow_untested_fw)?;
+                let _ = write_stamp_atomic(&runtime_dir(), "nr");
+                println!("{}", if applied { "on" } else { "off" });
+            } else {
+                let cur = client.ns_process()?;
+                println!("{}", if cur { "on" } else { "off" });
+            }
+            Ok(())
+        }
+        "eq" => handle_eq(&flags),
+        "mic-check" => handle_mic_check(&flags),
+        "pipewire" => handle_pipewire(&flags),
+        "dump-trace" => {
+            use std::io::Write as _;
+            let path = flags.rest.get(1).ok_or("missing <file.jsonl> path")?;
+            let events = fosi_c3_core::flight::load_trace_jsonl(Path::new(path))?;
+            let mut out = std::io::stdout().lock();
+            if flags.json {
+                let json = serde_json::to_string_pretty(&events)?;
+                if let Err(e) = writeln!(out, "{json}")
+                    && e.kind() != std::io::ErrorKind::BrokenPipe
+                {
+                    return Err(e.into());
+                }
+            } else {
+                for ev in &events {
+                    if let Err(e) = writeln!(
+                        out,
+                        "#{:04} {:?} cmd={:?} [{}] {}",
+                        ev.seq, ev.kind, ev.cmd, ev.hex, ev.note
+                    ) {
+                        if e.kind() == std::io::ErrorKind::BrokenPipe {
+                            break;
+                        }
+                        return Err(e.into());
+                    }
+                }
+            }
+            Ok(())
+        }
+        other => Err(format!("unknown command '{other}' (try `fosi-c3 --help`)").into()),
+    }
+}
+
+fn handle_mic_check(flags: &GlobalFlags) -> Result<(), Box<dyn std::error::Error>> {
+    let mut secs = 3u64;
+    let mut hear = false;
+    let mut i = 1usize;
+    while i < flags.rest.len() {
+        match flags.rest[i].as_str() {
+            "--hear" => hear = true,
+            "--secs" => {
+                let v = flags
+                    .rest
+                    .get(i + 1)
+                    .ok_or("missing seconds after --secs")?;
+                secs = v.parse::<u64>()?;
+                i += 1;
+            }
+            other => return Err(format!("unknown mic-check arg '{other}'").into()),
+        }
+        i += 1;
+    }
+    if !flags.json {
+        eprintln!("Recording {secs}s from default PipeWire mic into RAM (speak normally)...");
+    }
+    let samples = record_s16le_stereo_ram(secs, 48_000)?;
+    let report = analyze_pcm_s16le_stereo(&samples, 48_000);
+    if flags.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Mic Check Verdict: {:?} — {}",
+            report.verdict, report.summary
+        );
+        println!(
+            "  Left  : peak {:5.1} dBFS | rms {:5.1} dBFS",
+            report.peak_dbfs_left, report.rms_dbfs_left
+        );
+        println!(
+            "  Right : peak {:5.1} dBFS | rms {:5.1} dBFS | imbalance {:.1} dB | clips {}",
+            report.peak_dbfs_right,
+            report.rms_dbfs_right,
+            report.channel_imbalance_db,
+            report.clip_samples
+        );
+        if let Some(adv) = &report.advice {
+            println!("  -> {adv}");
+        }
+    }
+    if hear && !samples.is_empty() {
+        if !flags.json {
+            eprintln!("Playing back recording so you hear what meeting participants hear...");
+        }
+        playback_s16le_stereo_ram(&samples, 48_000)?;
+    }
+    Ok(())
+}
+
+fn handle_pipewire(flags: &GlobalFlags) -> Result<(), Box<dyn std::error::Error>> {
+    let sub = flags.rest.get(1).map(String::as_str).unwrap_or("");
+    match sub {
+        "tune-rates" => {
+            let (path, applied_live) = tune_pw_allowed_rates(flags.dry_run)?;
+            if flags.dry_run {
+                println!(
+                    "DRY-RUN: would write {} and apply clock.allowed-rates live via pw-metadata",
+                    path.display()
+                );
+            } else if applied_live {
+                println!(
+                    "Wrote {} and applied clock.allowed-rates live via pw-metadata (no restart needed).",
+                    path.display()
+                );
+            } else {
+                println!(
+                    "Wrote {} (live pw-metadata update failed — restart PipeWire with `systemctl --user restart pipewire wireplumber`).",
+                    path.display()
+                );
+            }
+            Ok(())
+        }
+        "enable-duplex" => {
+            if flags.dry_run {
+                println!("DRY-RUN: would switch C3 to output:analog-stereo+input:analog-stereo");
+                return Ok(());
+            }
+            enable_fosi_duplex_profile()?;
+            let _ = write_stamp_atomic(&runtime_dir(), "pw_duplex");
+            println!("Switched C3 PipeWire profile to Analog Stereo Duplex (UAC 1.0 mic enabled).");
+            Ok(())
+        }
+        "stage-unity" => {
+            let (_lock, mut client) = open_client(flags.device.as_deref())?;
+            let (safe_vol, sink_id) =
+                stage_pipewire_unity(&mut client, flags.dry_run, flags.allow_untested_fw)?;
+            if flags.dry_run {
+                println!(
+                    "DRY-RUN: would lower C3 to {safe_vol} and set PipeWire sink {sink_id:?} to 100%"
+                );
+            } else {
+                let _ = write_stamp_atomic(&runtime_dir(), "stage_unity");
+                println!(
+                    "Safe unity staged: C3 lowered & verified at {safe_vol}, PipeWire sink {sink_id:?} set to 100%."
+                );
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown pipewire subcommand '{other}' (tune-rates|enable-duplex|stage-unity)"
+        )
+        .into()),
+    }
+}
+
+fn handle_eq(flags: &GlobalFlags) -> Result<(), Box<dyn std::error::Error>> {
+    let sub = flags.rest.get(1).map(String::as_str).unwrap_or("list");
+    let (_lock, mut client) = open_client(flags.device.as_deref())?;
+    let count = client.eq_count()?;
+
+    match sub {
+        "list" => {
+            let active = client.eq_preset_meta(None, count.predefined)?.index;
+            let enabled = client.eq_enabled()?;
+            println!(
+                "EQ: {} | Slots: {} ({} RO + {} RW)",
+                if enabled { "ON" } else { "OFF" },
+                count.total,
+                count.predefined,
+                count.custom_count()
+            );
+            for slot in 0..count.total {
+                let meta = client.eq_preset_meta(Some(slot), count.predefined)?;
+                let bands = client.eq_bands(slot)?;
+                let peak = worst_case_peak_boost_db(&bands, &[48_000.0]);
+                let net = f64::from(meta.preamp_db) + peak;
+                let mark = if slot == active { "*" } else { " " };
+                let kind = if meta.readonly { "RO" } else { "RW" };
+                let flag = if net > 0.05 { " [CLIP!]" } else { "" };
+                println!(
+                    "{mark}[{slot:2}] ({kind}) {:18} preamp={:3} dB  peak={:+5.2} dB  net={:+5.2} dB{flag}",
+                    meta.display_name(),
+                    meta.preamp_db,
+                    peak,
+                    net
+                );
+            }
+            Ok(())
+        }
+        "show" => {
+            let slot = match flags.rest.get(2) {
+                Some(s) => s.parse::<u8>()?,
+                None => client.eq_preset_meta(None, count.predefined)?.index,
+            };
+            let meta = client.eq_preset_meta(Some(slot), count.predefined)?;
+            let bands = client.eq_bands(slot)?;
+            println!(
+                "Slot {} '{}' ({}) preamp={} dB",
+                slot,
+                meta.name,
+                if meta.readonly { "RO" } else { "RW" },
+                meta.preamp_db
+            );
+            for b in &bands {
+                println!(
+                    "  b{}: {:?}  {:8.2} Hz  Q={:4.2}  gain={:+6.2} dB",
+                    b.index, b.filter_type, b.freq_hz, b.q, b.gain_db
+                );
+            }
+            Ok(())
+        }
+        "enable" => {
+            let cur = client.eq_enabled()?;
+            if let Some(arg) = flags.rest.get(2) {
+                let next = match arg.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    "toggle" => !cur,
+                    other => {
+                        return Err(format!("invalid eq enable '{other}' (on|off|toggle)").into());
+                    }
+                };
+                client.set_eq_enabled(next, flags.allow_untested_fw)?;
+                let _ = write_stamp_atomic(&runtime_dir(), "eq_enable");
+                println!("{}", if next { "on" } else { "off" });
+            } else {
+                println!("{}", if cur { "on" } else { "off" });
+            }
+            Ok(())
+        }
+        "use" => {
+            let slot = flags
+                .rest
+                .get(2)
+                .ok_or("missing slot index")?
+                .parse::<u8>()?;
+            client.set_eq_preset(slot, true, flags.allow_untested_fw)?;
+            let _ = write_stamp_atomic(&runtime_dir(), "eq_use");
+            println!("selected slot {slot}");
+            Ok(())
+        }
+        "copy-safe" => {
+            let src = flags
+                .rest
+                .get(2)
+                .ok_or("missing <src> slot")?
+                .parse::<u8>()?;
+            let dst = flags
+                .rest
+                .get(3)
+                .ok_or("missing <dst> slot")?
+                .parse::<u8>()?;
+            let meta = client.eq_preset_meta(Some(src), count.predefined)?;
+            let bands = client.eq_bands(src)?;
+            let peak = worst_case_peak_boost_db(&bands, &[44_100.0, 48_000.0, 96_000.0]);
+            let safe_pre = safe_hardware_preamp_db(peak).min(meta.preamp_db);
+            let name = format!("{} Safe", meta.name);
+            if flags.dry_run {
+                println!(
+                    "DRY-RUN: copy slot {src} ('{}') -> slot {dst} ('{name}') with safe preamp {safe_pre} dB (peak +{peak:.2} dB)",
+                    meta.name
+                );
+                return Ok(());
+            }
+            client.write_custom_eq(dst, &name, safe_pre, &bands, true, flags.allow_untested_fw)?;
+            let _ = write_stamp_atomic(&runtime_dir(), "eq_copy_safe");
+            println!("Copied slot {src} -> slot {dst} with safe preamp {safe_pre} dB");
+            Ok(())
+        }
+        "import" if flags.target.as_deref() == Some("pw-hybrid") => {
+            let path = flags.rest.get(2).ok_or("missing AutoEQ file path")?;
+            let text = std::fs::read_to_string(path)?;
+            let prof = parse_apo_full(&text)?;
+            let stem = Path::new(path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("AutoEQ");
+            let out_path = write_pw_hybrid_peq_conf(&prof, stem, flags.dry_run)?;
+            if flags.dry_run {
+                println!(
+                    "DRY-RUN: would write {} ({} parameterized bq_* filters) and disable C3 HW EQ",
+                    out_path.display(),
+                    prof.filters.len()
+                );
+                return Ok(());
+            }
+            // NO-DOUBLE-EQ-001: disable hardware EQ when enabling PipeWire filter-chain.
+            let _ = client.set_eq_enabled(false, flags.allow_untested_fw);
+            let _ = write_stamp_atomic(&runtime_dir(), "pw_hybrid");
+            println!(
+                "Wrote {} ({} bq_* filters) and disabled C3 HW EQ (NO-DOUBLE-EQ-001). Restart PipeWire to apply.",
+                out_path.display(),
+                prof.filters.len()
+            );
+            Ok(())
+        }
+        "pw-disable" => {
+            match remove_pw_hybrid_peq_conf(flags.dry_run)? {
+                Some(p) if flags.dry_run => println!("DRY-RUN: would remove {}", p.display()),
+                Some(p) => {
+                    let _ = write_stamp_atomic(&runtime_dir(), "pw_disable");
+                    println!("Removed {}. Restart PipeWire to apply.", p.display());
+                }
+                None => println!("No 60-fosi-c3-peq.conf present."),
+            }
+            Ok(())
+        }
+        "import" => {
+            let dst = flags
+                .rest
+                .get(2)
+                .ok_or("missing <dst> slot")?
+                .parse::<u8>()?;
+            let path = flags.rest.get(3).ok_or("missing AutoEQ file path")?;
+            let text = std::fs::read_to_string(path)?;
+            let prof = parse_apo_hw(&text)?;
+            let safe_pre = safe_import_preamp_db(prof.preamp_db, &prof.bands);
+            let stem = Path::new(path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("AutoEQ");
+            if flags.dry_run {
+                println!(
+                    "DRY-RUN: import '{stem}' -> slot {dst} with safe preamp {safe_pre} dB ({} active bands)",
+                    prof.bands.iter().filter(|b| b.is_active()).count()
+                );
+                return Ok(());
+            }
+            client.write_custom_eq(
+                dst,
+                stem,
+                safe_pre,
+                &prof.bands,
+                true,
+                flags.allow_untested_fw,
+            )?;
+            let _ = write_stamp_atomic(&runtime_dir(), "eq_import");
+            println!("Imported '{stem}' -> slot {dst} (preamp {safe_pre} dB)");
+            Ok(())
+        }
+        "export" => {
+            let slot = match flags.rest.get(2) {
+                Some(s) => s.parse::<u8>()?,
+                None => client.eq_preset_meta(None, count.predefined)?.index,
+            };
+            let meta = client.eq_preset_meta(Some(slot), count.predefined)?;
+            let bands = client.eq_bands(slot)?;
+            print!("{}", format_apo(meta.preamp_db, &bands, Some(&meta.name)));
+            Ok(())
+        }
+        other => Err(format!("unknown eq subcommand '{other}'").into()),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Err(err) = run(&args) {
+        eprintln!("error: {err}");
+        std::process::exit(1);
+    }
+}

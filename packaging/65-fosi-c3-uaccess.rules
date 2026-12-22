@@ -1,0 +1,3 @@
+# Fosi Audio C3 (all known VID/PID variants): grant active desktop session access
+# to hidraw nodes. Application MUST verify Vendor Usage Page 0xFF83 in report_descriptor.
+ACTION!="remove", SUBSYSTEM=="hidraw", IMPORT{builtin}="usb_id", ENV{ID_USB_VENDOR_ID}=="152a|152b", ENV{ID_USB_MODEL_ID}=="8977|889c|26c3|20c1|21c1|8d77|27c3", TAG+="uaccess"

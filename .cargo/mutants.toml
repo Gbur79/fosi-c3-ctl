@@ -1,0 +1,4 @@
+exclude_re = [
+    "^crates/fosi-c3-core/src/bin/fosi-c3\\.rs:\\d+:\\d+: replace main ",
+    "^crates/fosi-c3-tray/src/main\\.rs:\\d+:\\d+: replace main ",
+]

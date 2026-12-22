@@ -1,0 +1,11 @@
+/target
+**/*.rs.bk
+*.orig
+*.rej
+.tmp/
+# Local-only planning, RFC, and raw capture docs (OPSEC)
+/architektura_*.md
+/specyfikacja_*.md
+/docs/BLUEPRINT_*.md
+/docs/DESIGN_MASTER.md
+/docs/captures/
