@@ -162,6 +162,31 @@ fn resolve_snapshot_from_probe(
                 stale_busy: true,
             }
         }
+        ProbeOutcome::Error(msg) => {
+            let report = evaluate_doctor(&DoctorInput {
+                udev_rule_present: udev_ok,
+                device_status: None,
+                active_preset_bands: None,
+                holders: &[],
+                alsa,
+                pipewire: pw,
+            });
+            Snapshot {
+                status: None,
+                bands: Vec::new(),
+                hw_params_text,
+                fosi_source_available: pw.fosi_source_id.is_some(),
+                fosi_source_volume: pw.fosi_source_volume,
+                report,
+                banner: if banner.is_empty() {
+                    format!("Device probe error: {msg}")
+                } else {
+                    banner
+                },
+                vol_cap_warning: false,
+                stale_busy: false,
+            }
+        }
         ProbeOutcome::Ok {
             status,
             bands,
@@ -1463,6 +1488,19 @@ mod tests {
         assert!(busy_cold.stale_busy);
         assert!(busy_cold.status.is_none());
         assert!(busy_cold.banner.contains("retrying"));
+
+        let err_snap = resolve_snapshot_from_probe(
+            Some(&init),
+            ProbeOutcome::Error("permission denied".into()),
+            "stream closed".into(),
+            true,
+            None,
+            &pw,
+            String::new(),
+        );
+        assert!(!err_snap.stale_busy);
+        assert!(err_snap.status.is_none());
+        assert!(err_snap.banner.contains("permission denied"));
     }
 
     #[test]

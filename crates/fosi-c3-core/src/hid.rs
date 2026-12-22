@@ -10,7 +10,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -157,7 +157,8 @@ pub fn discover_devices_at(sysfs_root: &Path) -> Vec<HidDeviceInfo> {
         if !proto::is_known_c3_usb_id(vid, pid) {
             continue;
         }
-        let rdesc = fs::read(dev_dir.join("report_descriptor")).unwrap_or_default();
+        let rdesc =
+            read_bounded_bytes(&dev_dir.join("report_descriptor"), 65_536).unwrap_or_default();
         let has_ff83 = proto::has_vendor_usage_page_ff83(&rdesc);
         found.push(HidDeviceInfo {
             dev_path: PathBuf::from("/dev").join(&*name_str),
@@ -578,7 +579,7 @@ impl LinuxHidTransport {
         let raw_fd = unsafe {
             libc::open(
                 c_path.as_ptr(),
-                libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW,
             )
         };
         let fd = match check_posix_rc(raw_fd) {
@@ -592,7 +593,58 @@ impl LinuxHidTransport {
             }
             Err(e) => return Err(HidError::Io(e)),
         };
-        Ok(Self { fd, info })
+        let file = File::from(fd);
+        let meta = file.metadata()?;
+        if !meta.file_type().is_char_device() {
+            return Err(HidError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "hidraw path is not a char device: {}",
+                    info.dev_path.display()
+                ),
+            )));
+        }
+        Ok(Self {
+            fd: file.into(),
+            info,
+        })
+    }
+}
+
+fn is_disconnect_raw_os_error(code: i32) -> bool {
+    matches!(
+        code,
+        libc::ENODEV | libc::EIO | libc::EPIPE | libc::ESHUTDOWN
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteStep {
+    Done,
+    RetryImmediate,
+    RetryDelayed,
+    Disconnect,
+    ShortWrite(isize),
+    IoErr,
+}
+
+fn classify_hid_write(
+    n: isize,
+    expected: usize,
+    raw_errno: Option<i32>,
+    before_deadline: bool,
+) -> WriteStep {
+    if n == expected as isize {
+        return WriteStep::Done;
+    }
+    if n >= 0 {
+        return WriteStep::ShortWrite(n);
+    }
+    match raw_errno {
+        Some(libc::EINTR) if before_deadline => WriteStep::RetryImmediate,
+        Some(libc::EAGAIN) if before_deadline => WriteStep::RetryDelayed,
+        Some(code) if is_disconnect_raw_os_error(code) => WriteStep::Disconnect,
+        _ => WriteStep::IoErr,
     }
 }
 
@@ -612,43 +664,58 @@ impl Transport for LinuxHidTransport {
                     wire.len(),
                 )
             };
-            if n == wire.len() as isize {
-                return Ok(());
-            }
-            let err = io::Error::last_os_error();
-            match err.raw_os_error() {
-                Some(libc::EAGAIN) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(2));
+            let err = if n < 0 {
+                Some(io::Error::last_os_error())
+            } else {
+                None
+            };
+            match classify_hid_write(
+                n,
+                wire.len(),
+                err.as_ref().and_then(io::Error::raw_os_error),
+                Instant::now() < deadline,
+            ) {
+                WriteStep::Done => return Ok(()),
+                WriteStep::RetryImmediate => continue,
+                WriteStep::RetryDelayed => std::thread::sleep(Duration::from_millis(2)),
+                WriteStep::Disconnect => return Err(HidError::Disconnected),
+                WriteStep::ShortWrite(got) => {
+                    return Err(HidError::Io(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        format!("short HID write: {got}/{} bytes", wire.len()),
+                    )));
                 }
-                Some(libc::ENODEV) | Some(libc::EIO) | Some(libc::ESHUTDOWN) => {
-                    return Err(HidError::Disconnected);
+                WriteStep::IoErr => {
+                    return Err(HidError::Io(
+                        err.unwrap_or_else(|| io::Error::other("HID write failed")),
+                    ));
                 }
-                _ => return Err(HidError::Io(err)),
             }
         }
     }
 
     fn get_feature(&mut self) -> Result<[u8; WIRE_LEN], HidError> {
         let mut buf = [0u8; WIRE_LEN];
-        buf[0] = REPORT_ID;
-        // SAFETY: `self.fd` is a valid open hidraw fd and `buf` is a live writable `WIRE_LEN`-byte array matching `HIDIOCGFEATURE_64`.
-        let rc = unsafe {
-            libc::ioctl(
-                self.fd.as_raw_fd(),
-                HIDIOCGFEATURE_64 as libc::c_ulong,
-                buf.as_mut_ptr(),
-            )
-        };
-        match check_posix_rc(rc) {
-            Ok(_) => Ok(buf),
-            Err(e)
-                if e.raw_os_error() == Some(libc::ENODEV)
-                    || e.raw_os_error() == Some(libc::EIO) =>
-            {
-                Err(HidError::Disconnected)
+        for attempt in 0..4 {
+            buf[0] = REPORT_ID;
+            // SAFETY: `self.fd` is a valid open hidraw fd and `buf` is a live writable `WIRE_LEN`-byte array matching `HIDIOCGFEATURE_64`.
+            let rc = unsafe {
+                libc::ioctl(
+                    self.fd.as_raw_fd(),
+                    HIDIOCGFEATURE_64 as libc::c_ulong,
+                    buf.as_mut_ptr(),
+                )
+            };
+            match check_posix_rc(rc) {
+                Ok(_) => return Ok(buf),
+                Err(e) if e.raw_os_error() == Some(libc::EINTR) && attempt < 3 => continue,
+                Err(e) if e.raw_os_error().is_some_and(is_disconnect_raw_os_error) => {
+                    return Err(HidError::Disconnected);
+                }
+                Err(e) => return Err(HidError::Io(e)),
             }
-            Err(e) => Err(HidError::Io(e)),
         }
+        Err(HidError::Io(io::Error::from_raw_os_error(libc::EINTR)))
     }
 
     fn sleep(&mut self, dur: Duration) {
@@ -724,45 +791,61 @@ impl<T: Transport> C3Client<T> {
         self.transport.info()
     }
 
-    pub fn query(&mut self, cmd: Cmd, payload: &[u8]) -> Result<Vec<u8>, HidError> {
+    fn query_inner(
+        &mut self,
+        cmd: Cmd,
+        payload: &[u8],
+        resend_on_stale: bool,
+    ) -> Result<Vec<u8>, HidError> {
         let pkt = proto::build_packet(cmd, payload)?;
+        let mut last_proto_err: Option<ProtoError> = None;
         for attempt in 0..self.max_retries {
-            self.recorder.record(
-                TraceKind::HidTx,
-                Some(cmd as u8),
-                &pkt,
-                format!("try={}", attempt + 1),
-            );
-            self.transport.write_output(&pkt)?;
+            if attempt == 0 || resend_on_stale {
+                self.recorder.record(
+                    TraceKind::HidTx,
+                    Some(cmd as u8),
+                    &pkt,
+                    format!("try={}", attempt + 1),
+                );
+                self.transport.write_output(&pkt)?;
+            }
             let mult = (attempt as u32) + 1;
             self.transport.sleep(self.query_wait * mult);
             let reply = self.transport.get_feature()?;
             self.recorder
                 .record(TraceKind::HidRx, Some(cmd as u8), &reply, "feature");
-            if let Ok(data) = proto::parse_reply(cmd, &reply) {
-                return Ok(data.to_vec());
+            match proto::parse_reply(cmd, &reply) {
+                Ok(data) => return Ok(data.to_vec()),
+                Err(e) => last_proto_err = Some(e),
             }
         }
-        self.recorder.record(
-            TraceKind::Error,
-            Some(cmd as u8),
-            &[],
-            "no valid reply after retries",
-        );
+        let detail = match last_proto_err {
+            Some(e) => format!("no valid reply after retries: {e}"),
+            None => "no valid reply after retries".to_string(),
+        };
+        self.recorder
+            .record(TraceKind::Error, Some(cmd as u8), &[], detail);
         Err(HidError::NoValidReply {
             cmd: cmd as u8,
             attempts: self.max_retries,
         })
     }
 
+    pub fn query(&mut self, cmd: Cmd, payload: &[u8]) -> Result<Vec<u8>, HidError> {
+        self.query_inner(cmd, payload, true)
+    }
+
+    /// Single-write query for non-idempotent `Set*` commands: writes once, then polls
+    /// `get_feature` up to `max_retries` on stale/mismatched headers without re-sending.
+    pub fn query_write(&mut self, cmd: Cmd, payload: &[u8]) -> Result<Vec<u8>, HidError> {
+        self.query_inner(cmd, payload, false)
+    }
+
     fn is_disconnect_io_error(err: &io::Error) -> bool {
         if err.kind() == io::ErrorKind::BrokenPipe || err.kind() == io::ErrorKind::NotConnected {
             return true;
         }
-        matches!(
-            err.raw_os_error(),
-            Some(libc::ENODEV | libc::EIO | libc::EPIPE | libc::ESHUTDOWN)
-        )
+        err.raw_os_error().is_some_and(is_disconnect_raw_os_error)
     }
 
     pub fn ensure_write_allowed(
@@ -827,11 +910,14 @@ impl<T: Transport> C3Client<T> {
     }
 
     pub fn set_ns_process(&mut self, on: bool, allow_untested_fw: bool) -> Result<bool, HidError> {
-        self.ensure_write_allowed(allow_untested_fw)?;
+        let fw = self.ensure_write_allowed(allow_untested_fw)?;
+        if !fw.supports_fps_bank_v15() {
+            return Err(HidError::Safety(SafetyError::UntestedFirmware(fw)));
+        }
         if !self.current_uac_mode()?.is_uac1() {
             return Err(HidError::UnsupportedInUac2("AI NR (FW 193)"));
         }
-        let _ = self.query(Cmd::SetNsProcess, &[u8::from(on)])?;
+        let _ = self.query_write(Cmd::SetNsProcess, &[u8::from(on)])?;
         self.ns_process()
     }
 
@@ -901,7 +987,7 @@ impl<T: Transport> C3Client<T> {
         let gain = self.gain()?;
         cur.check_jump_guard(target, gain, force)?;
         let raw = target.to_wire_byte();
-        let d = self.query(Cmd::SetVolume, &[raw])?;
+        let d = self.query_write(Cmd::SetVolume, &[raw])?;
         let echoed = *d.first().ok_or(ProtoError::ShortReply {
             cmd: Cmd::SetVolume as u8,
             got: 0,
@@ -912,9 +998,10 @@ impl<T: Transport> C3Client<T> {
 
     pub fn panic_safe_drop(&mut self, allow_untested_fw: bool) -> Result<(), HidError> {
         self.ensure_write_allowed(allow_untested_fw)?;
-        let _ = self.query(Cmd::SetGainMode, &[GainMode::Low as u8])?;
-        let _ = self.query(Cmd::SetVolume, &[VolumeAtten::panic_safe().to_wire_byte()])?;
-        Ok(())
+        // Drop volume FIRST and always attempt gain drop even if volume command fails.
+        let vol_res = self.query_write(Cmd::SetVolume, &[VolumeAtten::panic_safe().to_wire_byte()]);
+        let gain_res = self.query_write(Cmd::SetGainMode, &[GainMode::Low as u8]);
+        vol_res.and(gain_res).map(|_| ())
     }
 
     pub fn mute(&mut self) -> Result<bool, HidError> {
@@ -924,7 +1011,7 @@ impl<T: Transport> C3Client<T> {
 
     pub fn set_mute(&mut self, muted: bool, allow_untested_fw: bool) -> Result<(), HidError> {
         self.ensure_write_allowed(allow_untested_fw)?;
-        let _ = self.query(Cmd::SetMuteSwitch, &[u8::from(muted)])?;
+        let _ = self.query_write(Cmd::SetMuteSwitch, &[u8::from(muted)])?;
         Ok(())
     }
 
@@ -936,15 +1023,24 @@ impl<T: Transport> C3Client<T> {
     pub fn set_gain(&mut self, mode: GainMode, allow_untested_fw: bool) -> Result<(), HidError> {
         self.ensure_write_allowed(allow_untested_fw)?;
         if mode == GainMode::High {
-            // SAFE-SWITCH-001: drop loud level before stepping gain relay up.
+            // SAFE-SWITCH-001: drop loud level and verify readback before stepping gain relay up.
             let cur = self.volume()?;
             if let VolumeAtten::HalfDb(raw) = cur
                 && raw < proto::HIGH_GAIN_LOUD_CEILING_ATTEN
             {
-                let _ = self.query(Cmd::SetVolume, &[proto::HIGH_GAIN_LOUD_CEILING_ATTEN])?;
+                let _ = self.query_write(Cmd::SetVolume, &[proto::HIGH_GAIN_LOUD_CEILING_ATTEN])?;
+                let verified = self.volume()?;
+                if let VolumeAtten::HalfDb(after_raw) = verified
+                    && after_raw < proto::HIGH_GAIN_LOUD_CEILING_ATTEN
+                {
+                    return Err(HidError::Safety(SafetyError::HighGainCeiling {
+                        target_db: -(f64::from(after_raw) * 0.5),
+                        ceiling_db: -(f64::from(proto::HIGH_GAIN_LOUD_CEILING_ATTEN) * 0.5),
+                    }));
+                }
             }
         }
-        let _ = self.query(Cmd::SetGainMode, &[mode as u8])?;
+        let _ = self.query_write(Cmd::SetGainMode, &[mode as u8])?;
         Ok(())
     }
 
@@ -960,9 +1056,9 @@ impl<T: Transport> C3Client<T> {
     ) -> Result<(), HidError> {
         self.ensure_write_allowed(allow_untested_fw)?;
         if mode != GameMode::Off && self.eq_enabled()? {
-            let _ = self.query(Cmd::SetEqEnable, &[0])?;
+            let _ = self.query_write(Cmd::SetEqEnable, &[0])?;
         }
-        let _ = self.query(Cmd::SetGameMode, &[mode as u8])?;
+        let _ = self.query_write(Cmd::SetGameMode, &[mode as u8])?;
         Ok(())
     }
 
@@ -974,9 +1070,9 @@ impl<T: Transport> C3Client<T> {
     pub fn set_eq_enabled(&mut self, on: bool, allow_untested_fw: bool) -> Result<(), HidError> {
         self.ensure_write_allowed(allow_untested_fw)?;
         if on && self.game_mode()? != GameMode::Off {
-            let _ = self.query(Cmd::SetGameMode, &[0])?;
+            let _ = self.query_write(Cmd::SetGameMode, &[0])?;
         }
-        let _ = self.query(Cmd::SetEqEnable, &[u8::from(on)])?;
+        let _ = self.query_write(Cmd::SetEqEnable, &[u8::from(on)])?;
         Ok(())
     }
 
@@ -1041,9 +1137,9 @@ impl<T: Transport> C3Client<T> {
         if slot >= count.total {
             return Err(HidError::Safety(SafetyError::ReadonlyPreset(slot)));
         }
-        let _ = self.query(Cmd::SetEqMode, &[slot])?;
+        let _ = self.query_write(Cmd::SetEqMode, &[slot])?;
         if save {
-            let _ = self.query(Cmd::SetAndSaveEqMode, &[slot])?;
+            let _ = self.query_write(Cmd::SetAndSaveEqMode, &[slot])?;
         }
         Ok(())
     }
@@ -1058,19 +1154,33 @@ impl<T: Transport> C3Client<T> {
         allow_untested_fw: bool,
     ) -> Result<(), HidError> {
         self.ensure_write_allowed(allow_untested_fw)?;
+        if bands.len() > self.caps.eq_bands {
+            return Err(HidError::Proto(ProtoError::InvalidBandCount {
+                got: bands.len(),
+                max: self.caps.eq_bands,
+            }));
+        }
+        for band in bands {
+            proto::validate_eq_band_finite(band)?;
+        }
         let count = self.eq_count()?;
         if slot < count.predefined || slot >= count.total {
             return Err(HidError::Safety(SafetyError::ReadonlyPreset(slot)));
         }
         let hdr = proto::encode_preset_header(slot, preamp_db, name)?;
-        let _ = self.query(Cmd::SetModeGainAndName, &hdr)?;
-        for band in bands.iter().take(self.caps.eq_bands) {
+        let _ = self.query_write(Cmd::SetModeGainAndName, &hdr)?;
+        for band in bands {
             let payload = proto::encode_eq_band(slot, band);
-            let _ = self.query(Cmd::SetEqParams, &payload)?;
+            let _ = self.query_write(Cmd::SetEqParams, &payload)?;
+        }
+        for idx in bands.len()..self.caps.eq_bands {
+            let unused = EqBand::unused(idx as u8);
+            let payload = proto::encode_eq_band(slot, &unused);
+            let _ = self.query_write(Cmd::SetEqParams, &payload)?;
         }
         if save {
-            let _ = self.query(Cmd::SetEqMode, &[slot])?;
-            let _ = self.query(Cmd::SetAndSaveEqMode, &[slot])?;
+            let _ = self.query_write(Cmd::SetEqMode, &[slot])?;
+            let _ = self.query_write(Cmd::SetAndSaveEqMode, &[slot])?;
         }
         Ok(())
     }
@@ -1095,7 +1205,7 @@ impl<T: Transport> C3Client<T> {
 
     pub fn set_led_enabled(&mut self, on: bool, allow_untested_fw: bool) -> Result<(), HidError> {
         self.ensure_write_allowed(allow_untested_fw)?;
-        let _ = self.query(Cmd::SetLedSwitch, &[0, u8::from(on)])?;
+        let _ = self.query_write(Cmd::SetLedSwitch, &[0, u8::from(on)])?;
         Ok(())
     }
 
@@ -1158,6 +1268,20 @@ impl<T: Transport> C3Client<T> {
     }
 }
 
+fn fd_link_matches_target(link: &Path, target: &Path) -> bool {
+    if link == target {
+        return true;
+    }
+    let Some(link_bytes) = link
+        .as_os_str()
+        .as_encoded_bytes()
+        .strip_suffix(b" (deleted)")
+    else {
+        return false;
+    };
+    link_bytes == target.as_os_str().as_encoded_bytes()
+}
+
 /// Scans own-UID `/proc/[0-9]*/fd` symlinks to detect competing processes holding `target`.
 pub fn scan_fd_holders(proc_root: &Path, target: &Path) -> Vec<(u32, String)> {
     let my_pid = std::process::id();
@@ -1178,7 +1302,7 @@ pub fn scan_fd_holders(proc_root: &Path, target: &Path) -> Vec<(u32, String)> {
         };
         let holds = fds
             .flatten()
-            .any(|fd| fs::read_link(fd.path()).is_ok_and(|p| p == target));
+            .any(|fd| fs::read_link(fd.path()).is_ok_and(|p| fd_link_matches_target(&p, target)));
         if holds {
             let comm = fs::read_to_string(entry.path().join("comm"))
                 .map(|s| s.trim().to_string())
@@ -1208,10 +1332,11 @@ pub enum ProbeOutcome {
         holders: Vec<(u32, String)>,
     },
     LockBusy,
+    Error(String),
 }
 
 /// Probes C3 status, active EQ bands, and competing `/proc/*/fd` holders under a single
-/// `RuntimeLock`, distinguishing `LockBusy` from `Disconnected`.
+/// `RuntimeLock`, distinguishing `LockBusy` and lock/device errors from `Disconnected`.
 pub fn probe_holders_and_status_checked(
     lock_dir: &Path,
     lock_timeout: Duration,
@@ -1219,16 +1344,22 @@ pub fn probe_holders_and_status_checked(
     proc_root: &Path,
     device_override: Option<&Path>,
 ) -> ProbeOutcome {
-    let Ok(lock) = RuntimeLock::acquire(lock_dir, lock_timeout) else {
-        return ProbeOutcome::LockBusy;
+    let lock = match RuntimeLock::acquire(lock_dir, lock_timeout) {
+        Ok(l) => l,
+        Err(HidError::LockBusy(_)) => return ProbeOutcome::LockBusy,
+        Err(e) => return ProbeOutcome::Error(e.to_string()),
     };
     let devs = discover_devices_at(sysfs_root);
-    let Ok(chosen) = select_single_device(&devs, device_override) else {
-        return ProbeOutcome::Ok {
-            status: None,
-            bands: Vec::new(),
-            holders: Vec::new(),
-        };
+    let chosen = match select_single_device(&devs, device_override) {
+        Ok(c) => c,
+        Err(HidError::NotFound) => {
+            return ProbeOutcome::Ok {
+                status: None,
+                bands: Vec::new(),
+                holders: Vec::new(),
+            };
+        }
+        Err(e) => return ProbeOutcome::Error(e.to_string()),
     };
     let holders = scan_fd_holders_locked(&lock, proc_root, &chosen.dev_path);
     let (status, bands) = match LinuxHidTransport::open(chosen) {
@@ -1241,6 +1372,7 @@ pub fn probe_holders_and_status_checked(
                 .unwrap_or_default();
             (st.map(Box::new), b)
         }
+        Err(e @ HidError::NoPermission(_)) => return ProbeOutcome::Error(e.to_string()),
         Err(_) => (None, Vec::new()),
     };
     drop(lock);
@@ -1273,13 +1405,34 @@ pub fn probe_holders_and_status(
             bands,
             holders,
         } => (status.map(|b| *b), bands, holders),
-        ProbeOutcome::LockBusy => (None, Vec::new(), Vec::new()),
+        ProbeOutcome::LockBusy | ProbeOutcome::Error(_) => (None, Vec::new(), Vec::new()),
     }
+}
+
+fn open_regular_nofollow(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("not a regular file: {}", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
+fn read_bounded_bytes(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let file = open_regular_nofollow(path)?;
+    let mut out = Vec::new();
+    file.take(max_bytes).read_to_end(&mut out)?;
+    Ok(out)
 }
 
 /// Reads bounded regular file safely without following symlinks.
 pub fn read_bounded(path: &Path, max_bytes: u64) -> io::Result<String> {
-    let file = File::open(path)?;
+    let file = open_regular_nofollow(path)?;
     let mut out = String::new();
     file.take(max_bytes).read_to_string(&mut out)?;
     Ok(out)
@@ -1334,8 +1487,8 @@ mod tests {
             mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x03, 0x0A]),
             mk_reply(Cmd::GetVolume, &[0x40]), // -32.0 dB
             mk_reply(Cmd::GetGainMode, &[0]),  // low gain
-            mk_reply(Cmd::SetGainMode, &[0]),
             mk_reply(Cmd::SetVolume, &[0x64]),
+            mk_reply(Cmd::SetGainMode, &[0]),
         ]);
         let mut client = C3Client::new(mock);
         let err = client
@@ -1346,7 +1499,11 @@ mod tests {
             HidError::Safety(SafetyError::StepTooLarge { .. })
         ));
         client.panic_safe_drop(false).unwrap();
-        assert_eq!(client.transport.sent.last().unwrap()[2..4], [147, 0x64]);
+        assert_eq!(
+            client.transport.sent[client.transport.sent.len() - 2][2..4],
+            [147, 0x64]
+        );
+        assert_eq!(client.transport.sent.last().unwrap()[2..4], [160, 0]);
     }
 
     #[test]
@@ -1767,5 +1924,350 @@ mod tests {
         check_posix_rc(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }).unwrap();
         let err_fifo = open_lock_file_nofollow(&fifo, uid).unwrap_err();
         assert_eq!(err_fifo.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn write_classifier_disconnect_and_fd_deleted_match() {
+        assert_eq!(classify_hid_write(64, 64, None, true), WriteStep::Done);
+        assert_eq!(
+            classify_hid_write(12, 64, Some(libc::EAGAIN), true),
+            WriteStep::ShortWrite(12)
+        );
+        assert_eq!(
+            classify_hid_write(0, 64, None, true),
+            WriteStep::ShortWrite(0)
+        );
+        assert_eq!(
+            classify_hid_write(-1, 64, Some(libc::EINTR), true),
+            WriteStep::RetryImmediate
+        );
+        assert_eq!(
+            classify_hid_write(-1, 64, Some(libc::EINTR), false),
+            WriteStep::IoErr
+        );
+        assert_eq!(
+            classify_hid_write(-1, 64, Some(libc::EAGAIN), true),
+            WriteStep::RetryDelayed
+        );
+        assert_eq!(
+            classify_hid_write(-1, 64, Some(libc::EAGAIN), false),
+            WriteStep::IoErr
+        );
+        for code in [libc::ENODEV, libc::EIO, libc::EPIPE, libc::ESHUTDOWN] {
+            assert!(is_disconnect_raw_os_error(code));
+            assert_eq!(
+                classify_hid_write(-1, 64, Some(code), true),
+                WriteStep::Disconnect
+            );
+        }
+        assert!(!is_disconnect_raw_os_error(libc::EINVAL));
+        assert!(!C3Client::<MockTransport>::is_disconnect_io_error(
+            &io::Error::new(io::ErrorKind::InvalidInput, "bad")
+        ));
+        assert!(C3Client::<MockTransport>::is_disconnect_io_error(
+            &io::Error::new(io::ErrorKind::BrokenPipe, "pipe")
+        ));
+        assert_eq!(
+            classify_hid_write(-1, 64, Some(libc::EINVAL), true),
+            WriteStep::IoErr
+        );
+
+        let target = Path::new("/dev/hidraw3");
+        assert!(fd_link_matches_target(Path::new("/dev/hidraw3"), target));
+        assert!(fd_link_matches_target(
+            Path::new("/dev/hidraw3 (deleted)"),
+            target
+        ));
+        assert!(!fd_link_matches_target(
+            Path::new("/dev/hidraw30 (deleted)"),
+            target
+        ));
+        assert!(!fd_link_matches_target(Path::new("/dev/hidraw4"), target));
+    }
+
+    #[test]
+    fn query_write_sends_once_and_panic_drop_attempts_both() {
+        let stale = mk_reply(Cmd::GetVolume, &[0x20]);
+        let ok = mk_reply(Cmd::SetMuteSwitch, &[1]);
+        let mut c = C3Client::new(MockTransport::new(vec![stale, ok]));
+        assert!(c.query_write(Cmd::SetMuteSwitch, &[1]).is_ok());
+        assert_eq!(c.transport.sent.len(), 1);
+
+        // panic_safe_drop must still send SetGainMode(Low) even if SetVolume errors.
+        let mut mock_vol_fail =
+            MockTransport::new(vec![mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x03, 0x0A])]);
+        mock_vol_fail.replies.push_back(Err(HidError::Disconnected));
+        mock_vol_fail
+            .replies
+            .push_back(Ok(mk_reply(Cmd::SetGainMode, &[0])));
+        let mut c_fail = C3Client::new(mock_vol_fail);
+        assert!(c_fail.panic_safe_drop(false).is_err());
+        assert_eq!(c_fail.transport.sent.len(), 3);
+        assert_eq!(c_fail.transport.sent[1][2], Cmd::SetVolume as u8);
+        assert_eq!(c_fail.transport.sent[2][2], Cmd::SetGainMode as u8);
+    }
+
+    #[test]
+    fn set_ns_process_rejects_fw13_and_set_gain_verifies_readback() {
+        let mut c_old = C3Client::new(MockTransport::new(vec![mk_reply(
+            Cmd::GetFirmwareVersion,
+            &[0x01, 0x03, 0x0A],
+        )]));
+        assert!(matches!(
+            c_old.set_ns_process(true, false),
+            Err(HidError::Safety(SafetyError::UntestedFirmware(_)))
+        ));
+
+        // High gain must refuse if volume readback stays louder than ceiling.
+        let mut c_gain = C3Client::new(MockTransport::new(vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x01]),
+            mk_reply(Cmd::GetVolume, &[0x10]), // -8 dB (louder than -16 dB ceiling)
+            mk_reply(Cmd::SetVolume, &[0x20]),
+            mk_reply(Cmd::GetVolume, &[0x10]), // firmware ignored attenuation!
+        ]));
+        match c_gain.set_gain(GainMode::High, false) {
+            Err(HidError::Safety(SafetyError::HighGainCeiling {
+                target_db,
+                ceiling_db,
+            })) => {
+                assert_eq!(target_db, -8.0);
+                assert_eq!(ceiling_db, -16.0);
+            }
+            other => panic!("expected HighGainCeiling, got {other:?}"),
+        }
+        assert!(
+            !c_gain
+                .transport
+                .sent
+                .iter()
+                .any(|p| p[2] == Cmd::SetGainMode as u8)
+        );
+
+        // Exactly at ceiling (0x20 = -16.0 dB) must proceed directly to SetGainMode(High).
+        let mut c_at_ceil = C3Client::new(MockTransport::new(vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x01]),
+            mk_reply(Cmd::GetVolume, &[0x20]),
+            mk_reply(Cmd::SetGainMode, &[1]),
+        ]));
+        c_at_ceil.set_gain(GainMode::High, false).unwrap();
+        assert_eq!(c_at_ceil.transport.sent.len(), 3);
+        assert_eq!(
+            c_at_ceil.transport.sent[2][2..4],
+            [Cmd::SetGainMode as u8, 1]
+        );
+
+        // Loud start lowered to exact ceiling (0x20) readback must proceed to SetGainMode(High).
+        let mut c_lowered = C3Client::new(MockTransport::new(vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x01]),
+            mk_reply(Cmd::GetVolume, &[0x10]),
+            mk_reply(Cmd::SetVolume, &[0x20]),
+            mk_reply(Cmd::GetVolume, &[0x20]),
+            mk_reply(Cmd::SetGainMode, &[1]),
+        ]));
+        c_lowered.set_gain(GainMode::High, false).unwrap();
+        assert_eq!(
+            c_lowered.transport.sent.last().unwrap()[2..4],
+            [Cmd::SetGainMode as u8, 1]
+        );
+
+        // Direct setters: mute, game_mode (disabling active EQ & Off no-op), eq_enabled (disabling active game & false no-op), eq_preset, led.
+        let mut c_setters = C3Client::new(MockTransport::new(vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x01]),
+            mk_reply(Cmd::SetMuteSwitch, &[1]),
+            mk_reply(Cmd::GetEqEnable, &[1]),
+            mk_reply(Cmd::SetEqEnable, &[0]),
+            mk_reply(Cmd::SetGameMode, &[1]),
+            mk_reply(Cmd::SetGameMode, &[0]),
+            mk_reply(Cmd::GetGameMode, &[1]),
+            mk_reply(Cmd::SetGameMode, &[0]),
+            mk_reply(Cmd::SetEqEnable, &[1]),
+            mk_reply(Cmd::SetEqEnable, &[0]),
+            mk_reply(Cmd::GetEqModeCount, &[10, 7]),
+            mk_reply(Cmd::SetEqMode, &[8]),
+            mk_reply(Cmd::SetAndSaveEqMode, &[8]),
+            mk_reply(Cmd::SetLedSwitch, &[0, 0]),
+        ]));
+        c_setters.set_mute(true, false).unwrap();
+        c_setters
+            .set_game_mode(GameMode::FpsStepSense, false)
+            .unwrap();
+        c_setters.set_game_mode(GameMode::Off, false).unwrap();
+        c_setters.set_eq_enabled(true, false).unwrap();
+        c_setters.set_eq_enabled(false, false).unwrap();
+        c_setters.set_eq_preset(8, true, false).unwrap();
+        c_setters.set_led_enabled(false, false).unwrap();
+        assert!(
+            c_setters
+                .transport
+                .sent
+                .iter()
+                .any(|p| p[2] == Cmd::SetMuteSwitch as u8 && p[3] == 1)
+        );
+        assert!(
+            c_setters
+                .transport
+                .sent
+                .iter()
+                .any(|p| p[2] == Cmd::SetEqEnable as u8 && p[3] == 0)
+        );
+        assert_eq!(
+            c_setters
+                .transport
+                .sent
+                .iter()
+                .filter(|p| p[2] == Cmd::SetGameMode as u8 && p[3] == 0)
+                .count(),
+            2
+        );
+        assert!(
+            c_setters
+                .transport
+                .sent
+                .iter()
+                .any(|p| p[2] == Cmd::SetAndSaveEqMode as u8 && p[3] == 8)
+        );
+        assert!(
+            c_setters
+                .transport
+                .sent
+                .iter()
+                .any(|p| p[2] == Cmd::SetLedSwitch as u8 && p[4] == 0)
+        );
+    }
+
+    #[test]
+    fn write_custom_eq_validates_bounds_and_zero_fills_remaining() {
+        let mut c_too_many = C3Client::new(MockTransport::new(vec![mk_reply(
+            Cmd::GetFirmwareVersion,
+            &[0x01, 0x06, 0x01],
+        )]));
+        let nine: Vec<EqBand> = (0..9).map(EqBand::unused).collect();
+        assert!(matches!(
+            c_too_many.write_custom_eq(7, "many", -2, &nine, false, false),
+            Err(HidError::Proto(ProtoError::InvalidBandCount {
+                got: 9,
+                max: 8
+            }))
+        ));
+
+        let mut c_nan = C3Client::new(MockTransport::new(vec![mk_reply(
+            Cmd::GetFirmwareVersion,
+            &[0x01, 0x06, 0x01],
+        )]));
+        let mut bad = EqBand::unused(0);
+        bad.gain_db = f64::NAN;
+        assert!(matches!(
+            c_nan.write_custom_eq(7, "nan", -2, &[bad], false, false),
+            Err(HidError::Proto(ProtoError::InvalidEqBand(_)))
+        ));
+
+        // 1 supplied band must zero-fill slots 1..8 (8 total SetEqParams writes).
+        let mut replies = vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x01]),
+            mk_reply(Cmd::GetEqModeCount, &[10, 7]),
+            mk_reply(Cmd::SetModeGainAndName, &[0]),
+        ];
+        for _ in 0..8 {
+            replies.push(mk_reply(Cmd::SetEqParams, &[0]));
+        }
+        let mut c_fill = C3Client::new(MockTransport::new(replies));
+        let b0 = EqBand {
+            index: 0,
+            filter_type: proto::FilterType::Peak,
+            freq_hz: 1000.0,
+            q: 1.0,
+            bandwidth: 1.0,
+            gain_db: -2.0,
+        };
+        c_fill
+            .write_custom_eq(7, "one", -3, &[b0], false, false)
+            .unwrap();
+        let eq_writes: Vec<_> = c_fill
+            .transport
+            .sent
+            .iter()
+            .filter(|p| p[2] == Cmd::SetEqParams as u8)
+            .collect();
+        assert_eq!(eq_writes.len(), 8);
+        assert_eq!(eq_writes[0][5], proto::FilterType::Peak as u8);
+        assert_eq!(eq_writes[7][4], 7);
+        assert_eq!(eq_writes[7][5], proto::FilterType::Off as u8);
+
+        // Exactly 8 bands must be accepted (catches > vs >= mutant).
+        let mut eight_replies = vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x01]),
+            mk_reply(Cmd::GetEqModeCount, &[10, 7]),
+            mk_reply(Cmd::SetModeGainAndName, &[0]),
+        ];
+        for _ in 0..8 {
+            eight_replies.push(mk_reply(Cmd::SetEqParams, &[0]));
+        }
+        let eight: Vec<EqBand> = (0..8).map(EqBand::unused).collect();
+        let mut c_eight = C3Client::new(MockTransport::new(eight_replies));
+        assert!(
+            c_eight
+                .write_custom_eq(7, "eight", 0, &eight, false, false)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn probe_reports_lock_and_multidevice_errors_and_read_bounded_hardened() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lock_dir = tmp.path().join("run");
+        let sysfs_root = tmp.path().join("sys");
+        let proc_root = tmp.path().join("proc");
+        fs::create_dir_all(&lock_dir).unwrap();
+        fs::create_dir_all(&sysfs_root).unwrap();
+        fs::create_dir_all(&proc_root).unwrap();
+
+        // Symlinked lock file must produce ProbeOutcome::Error, NOT LockBusy.
+        let target = tmp.path().join("real.txt");
+        fs::write(&target, b"hello world").unwrap();
+        std::os::unix::fs::symlink(&target, lock_dir.join("fosi-c3.lock")).unwrap();
+        let sym_out = probe_holders_and_status_checked(
+            &lock_dir,
+            Duration::from_millis(50),
+            &sysfs_root,
+            &proc_root,
+            None,
+        );
+        assert!(matches!(sym_out, ProbeOutcome::Error(_)));
+
+        // read_bounded rejects symlink and FIFO, reads regular file bounded.
+        let sym = tmp.path().join("sym.txt");
+        std::os::unix::fs::symlink(&target, &sym).unwrap();
+        assert!(read_bounded(&sym, 16).is_err());
+
+        let fifo = tmp.path().join("p.fifo");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path in a private tempdir.
+        check_posix_rc(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }).unwrap();
+        assert!(read_bounded(&fifo, 16).is_err());
+
+        assert_eq!(read_bounded(&target, 5).unwrap(), "hello");
+        assert_eq!(read_bounded_bytes(&target, 5).unwrap(), b"hello");
+
+        // MultipleDevices surfaces ProbeOutcome::Error rather than Ok(None).
+        let clean_lock = tmp.path().join("run2");
+        fs::create_dir_all(&clean_lock).unwrap();
+        for name in ["hidraw1", "hidraw2"] {
+            let d = sysfs_root.join(name).join("device");
+            fs::create_dir_all(&d).unwrap();
+            fs::write(
+                d.join("uevent"),
+                "HID_ID=0003:0000152A:00008977\nHID_NAME=Fosi Test\n",
+            )
+            .unwrap();
+            fs::write(d.join("report_descriptor"), [0x06, 0x83, 0xFF]).unwrap();
+        }
+        let multi_out = probe_holders_and_status_checked(
+            &clean_lock,
+            Duration::from_millis(50),
+            &sysfs_root,
+            &proc_root,
+            None,
+        );
+        assert!(matches!(multi_out, ProbeOutcome::Error(_)));
     }
 }

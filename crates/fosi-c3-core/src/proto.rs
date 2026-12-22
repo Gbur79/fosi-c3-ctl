@@ -477,6 +477,8 @@ pub enum ProtoError {
     InvalidGameMode(u8),
     InvalidPreamp(i32),
     InvalidFilterType(u8),
+    InvalidBandCount { got: usize, max: usize },
+    InvalidEqBand(String),
 }
 
 impl fmt::Display for ProtoError {
@@ -504,6 +506,10 @@ impl fmt::Display for ProtoError {
             Self::InvalidGameMode(m) => write!(f, "unknown game mode byte: {m}"),
             Self::InvalidPreamp(p) => write!(f, "invalid preamp {p} dB (allowed -50..=0 dB)"),
             Self::InvalidFilterType(t) => write!(f, "unsupported device filter type byte: {t}"),
+            Self::InvalidBandCount { got, max } => {
+                write!(f, "too many EQ bands: got {got}, max {max}")
+            }
+            Self::InvalidEqBand(detail) => write!(f, "invalid EQ band: {detail}"),
         }
     }
 }
@@ -616,6 +622,44 @@ pub fn decode_eq_band(band_idx: u8, data: &[u8]) -> Result<EqBand, ProtoError> {
     })
 }
 
+pub fn validate_eq_band_finite(band: &EqBand) -> Result<(), ProtoError> {
+    if !band.freq_hz.is_finite() || !(0.0..=48_000.0).contains(&band.freq_hz) {
+        return Err(ProtoError::InvalidEqBand(format!(
+            "band {} freq {} Hz out of range",
+            band.index, band.freq_hz
+        )));
+    }
+    if !band.q.is_finite() || !(0.0..=100.0).contains(&band.q) {
+        return Err(ProtoError::InvalidEqBand(format!(
+            "band {} Q {} out of range",
+            band.index, band.q
+        )));
+    }
+    if !band.bandwidth.is_finite() || !(0.0..=100.0).contains(&band.bandwidth) {
+        return Err(ProtoError::InvalidEqBand(format!(
+            "band {} bandwidth {} out of range",
+            band.index, band.bandwidth
+        )));
+    }
+    if !band.gain_db.is_finite() || !(-24.0..=24.0).contains(&band.gain_db) {
+        return Err(ProtoError::InvalidEqBand(format!(
+            "band {} gain {} dB out of range",
+            band.index, band.gain_db
+        )));
+    }
+    Ok(())
+}
+
+pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &[u8] {
+    let end = s
+        .char_indices()
+        .map(|(i, c)| i + c.len_utf8())
+        .take_while(|&n| n <= max_bytes)
+        .last()
+        .unwrap_or(0);
+    &s.as_bytes()[..end]
+}
+
 pub fn encode_preset_header(
     preset: u8,
     preamp_db: i32,
@@ -627,9 +671,8 @@ pub fn encode_preset_header(
     let mut out = [0u8; 21];
     out[0] = preset;
     out[1..5].copy_from_slice(&preamp_db.to_le_bytes());
-    let trimmed = name.trim().as_bytes();
-    let copy_len = trimmed.len().min(MAX_PRESET_NAME_BYTES);
-    out[5..5 + copy_len].copy_from_slice(&trimmed[..copy_len]);
+    let truncated = truncate_utf8_bytes(name.trim(), MAX_PRESET_NAME_BYTES);
+    out[5..5 + truncated.len()].copy_from_slice(truncated);
     Ok(out)
 }
 
@@ -850,5 +893,164 @@ mod tests {
         assert!(!has_vendor_usage_page_ff83(&[0x06, 0x82, 0xFF, 0x09]));
         assert!(is_known_c3_usb_id(0x152A, 0x8977));
         assert!(!is_known_c3_usb_id(0x1532, 0x0292));
+    }
+
+    #[test]
+    fn truncate_utf8_and_validate_eq_band_enforce_bounds() {
+        // 15 ASCII bytes + 2-byte 'é' (17B) must truncate cleanly to 15B, not split UTF-8.
+        let hdr = encode_preset_header(7, -3, "abcdefghijklmnoé").unwrap();
+        assert_eq!(&hdr[5..20], b"abcdefghijklmno");
+        assert_eq!(hdr[20], 0);
+        assert_eq!(truncate_utf8_bytes("abcd", 16), b"abcd");
+        assert_eq!(truncate_utf8_bytes("abcd", 4), b"abcd");
+        assert_eq!(truncate_utf8_bytes("ąęćżźńółś", 5), "ąę".as_bytes());
+        assert_eq!(truncate_utf8_bytes("", 4), b"");
+
+        let good = EqBand {
+            index: 0,
+            filter_type: FilterType::Peak,
+            freq_hz: 1000.0,
+            q: 1.0,
+            bandwidth: 1.0,
+            gain_db: -2.0,
+        };
+        assert!(validate_eq_band_finite(&good).is_ok());
+        assert!(
+            validate_eq_band_finite(&EqBand {
+                freq_hz: 0.0,
+                ..good.clone()
+            })
+            .is_ok()
+        );
+        assert!(
+            validate_eq_band_finite(&EqBand {
+                freq_hz: 48_000.0,
+                ..good.clone()
+            })
+            .is_ok()
+        );
+        assert!(
+            validate_eq_band_finite(&EqBand {
+                freq_hz: -0.1,
+                ..good.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_eq_band_finite(&EqBand {
+                freq_hz: f64::NAN,
+                ..good.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_eq_band_finite(&EqBand {
+                freq_hz: 48_001.0,
+                ..good.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_eq_band_finite(&EqBand {
+                q: 0.0,
+                ..good.clone()
+            })
+            .is_ok()
+        );
+        assert!(
+            validate_eq_band_finite(&EqBand {
+                q: 100.0,
+                ..good.clone()
+            })
+            .is_ok()
+        );
+        assert!(
+            validate_eq_band_finite(&EqBand {
+                q: -0.1,
+                ..good.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_eq_band_finite(&EqBand {
+                q: 100.1,
+                ..good.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_eq_band_finite(&EqBand {
+                bandwidth: 0.0,
+                ..good.clone()
+            })
+            .is_ok()
+        );
+        assert!(
+            validate_eq_band_finite(&EqBand {
+                bandwidth: 100.0,
+                ..good.clone()
+            })
+            .is_ok()
+        );
+        assert!(
+            validate_eq_band_finite(&EqBand {
+                bandwidth: -0.1,
+                ..good.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_eq_band_finite(&EqBand {
+                bandwidth: f64::INFINITY,
+                ..good.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_eq_band_finite(&EqBand {
+                bandwidth: 100.1,
+                ..good.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_eq_band_finite(&EqBand {
+                gain_db: -24.0,
+                ..good.clone()
+            })
+            .is_ok()
+        );
+        assert!(
+            validate_eq_band_finite(&EqBand {
+                gain_db: 24.0,
+                ..good.clone()
+            })
+            .is_ok()
+        );
+        assert!(
+            validate_eq_band_finite(&EqBand {
+                gain_db: -24.1,
+                ..good.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_eq_band_finite(&EqBand {
+                gain_db: 24.5,
+                ..good
+            })
+            .is_err()
+        );
+
+        assert!(
+            ProtoError::InvalidBandCount { got: 9, max: 8 }
+                .to_string()
+                .contains("9")
+        );
+        assert!(
+            ProtoError::InvalidEqBand("bad".into())
+                .to_string()
+                .contains("bad")
+        );
     }
 }

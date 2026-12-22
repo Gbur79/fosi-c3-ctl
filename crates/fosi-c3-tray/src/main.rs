@@ -221,6 +221,25 @@ fn resolve_tray_state_from_probe(
                 app_release_url: prev.and_then(|p| p.app_release_url.clone()),
             }
         }
+        ProbeOutcome::Error(msg) => {
+            eprintln!("fosi-c3-tray: device probe error: {msg}");
+            let report = evaluate_doctor(&DoctorInput {
+                udev_rule_present: udev_ok,
+                device_status: None,
+                active_preset_bands: None,
+                holders: &[],
+                alsa,
+                pipewire: pw,
+            });
+            TrayState {
+                status: None,
+                hw_params_label,
+                report,
+                stale_busy: false,
+                app_latest_tag: prev.and_then(|p| p.app_latest_tag.clone()),
+                app_release_url: prev.and_then(|p| p.app_release_url.clone()),
+            }
+        }
         ProbeOutcome::Ok {
             status,
             bands,
@@ -1238,6 +1257,17 @@ mod tests {
         );
         assert!(busy_cold.stale_busy);
         assert!(busy_cold.status.is_none());
+
+        let err_state = resolve_tray_state_from_probe(
+            Some(&initial),
+            ProbeOutcome::Error("symlink rejected".into()),
+            "idle".into(),
+            true,
+            None,
+            &pw,
+        );
+        assert!(!err_state.stale_busy);
+        assert!(err_state.status.is_none());
         let (title, _) = format_tooltip(&busy_cold);
         assert!(title.contains("Busy"));
     }

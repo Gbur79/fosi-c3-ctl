@@ -256,6 +256,9 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                             .into(),
                     );
                 }
+                ProbeOutcome::Error(msg) => {
+                    return Err(format!("device probe error: {msg}").into());
+                }
             };
             let report = evaluate_doctor(&DoctorInput {
                 udev_rule_present: udev_ok,
