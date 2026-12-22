@@ -30,6 +30,11 @@ fosi-c3 status
 fosi-c3 doctor
 fosi-c3 panic
 ```
+<img width="885" height="620" alt="image" src="https://github.com/user-attachments/assets/22caab3b-eb7b-43fc-bde1-ba6d731e8b9d" />
+
+<img width="411" height="556" alt="image" src="https://github.com/user-attachments/assets/fcf55ac6-ec9b-4b8e-a644-74334831c533" />
+
+<img width="432" height="88" alt="image" src="https://github.com/user-attachments/assets/12fcf11b-d789-4476-87b9-9d8cc84588b0" />
 
 ## Audit Status (`v0.1.1`)
 - **Audited & Hardened:**
