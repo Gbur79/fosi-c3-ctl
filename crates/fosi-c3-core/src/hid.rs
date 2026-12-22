@@ -232,9 +232,25 @@ pub enum SingleInstanceOutcome {
     Error(io::Error),
 }
 
+/// Returns the process effective UID.
+pub fn current_euid() -> u32 {
+    // SAFETY: geteuid takes no arguments, cannot fail, and has no memory-safety preconditions.
+    unsafe { libc::geteuid() }
+}
+
+/// Validates that the process is not running as root (`euid == 0`).
+pub fn check_not_root(euid: u32) -> Result<(), &'static str> {
+    if euid == 0 {
+        return Err(
+            "refusing to run as root (euid=0); install packaging/65-fosi-c3-uaccess.rules for non-root access",
+        );
+    }
+    Ok(())
+}
+
 impl SingleInstanceLock {
     pub fn try_acquire(dir: &Path, name: &str) -> SingleInstanceOutcome {
-        let uid = unsafe { libc::geteuid() };
+        let uid = current_euid();
         let path = dir.join(format!("{name}-{uid}.lock"));
         let file = match OpenOptions::new()
             .read(true)
@@ -258,6 +274,7 @@ impl SingleInstanceLock {
             }
             Err(e) => return SingleInstanceOutcome::Error(e),
         }
+        // SAFETY: `file` owns a valid open fd for the duration of this call; flock takes an integer fd and flags.
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         match check_posix_rc(rc) {
             Ok(_) => SingleInstanceOutcome::Acquired(Self { _file: file, path }),
@@ -286,6 +303,7 @@ impl RuntimeLock {
 
         let deadline = Instant::now() + timeout;
         loop {
+            // SAFETY: `file` owns a valid open fd for the duration of this call; flock takes an integer fd and flags.
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
             match check_posix_rc(rc) {
                 Ok(_) => return Ok(Self { _file: file, path }),
@@ -367,18 +385,22 @@ where
         let Ok(c_dir) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else {
             return;
         };
+        // SAFETY: inotify_init1 takes a bitmask flag and returns a new fd or -1.
         let Ok(fd) = check_posix_rc(unsafe { libc::inotify_init1(libc::IN_CLOEXEC) }) else {
             return;
         };
+        // SAFETY: `fd` is a valid open inotify fd and `c_dir` is a valid NUL-terminated CString alive during the call.
         let wd = check_posix_rc(unsafe {
             libc::inotify_add_watch(fd, c_dir.as_ptr(), libc::IN_MOVED_TO | libc::IN_CLOSE_WRITE)
         });
         if wd.is_err() {
+            // SAFETY: `fd` is exclusively owned by this thread and closed once on this error path.
             unsafe { libc::close(fd) };
             return;
         }
         let mut buf = [0u8; 4096];
         loop {
+            // SAFETY: `fd` is valid and `buf` is a live writable buffer of length `buf.len()`.
             let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
             if n < 0 {
                 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
@@ -393,6 +415,7 @@ where
                 break;
             }
         }
+        // SAFETY: `fd` is exclusively owned by this thread and closed once on exit.
         unsafe { libc::close(fd) };
     });
 }
@@ -417,8 +440,10 @@ impl LinuxHidTransport {
             std::ffi::CString::new(info.dev_path.as_os_str().as_encoded_bytes()).map_err(|_| {
                 HidError::Io(io::Error::new(io::ErrorKind::InvalidInput, "nul in path"))
             })?;
+        // SAFETY: `c_path` is a valid NUL-terminated CString alive during the call; flags do not include O_CREAT.
         let raw_fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
         let fd = match check_posix_rc(raw_fd) {
+            // SAFETY: `check_posix_rc` verified `valid >= 0`, and ownership transfers exclusively to `OwnedFd`.
             Ok(valid) => unsafe { OwnedFd::from_raw_fd(valid) },
             Err(e)
                 if e.raw_os_error() == Some(libc::EACCES)
@@ -440,6 +465,7 @@ impl Transport for LinuxHidTransport {
     fn write_output(&mut self, wire: &[u8; WIRE_LEN]) -> Result<(), HidError> {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
+            // SAFETY: `self.fd` is a valid open `OwnedFd` and `wire` is a live readable 64-byte slice.
             let n = unsafe {
                 libc::write(
                     self.fd.as_raw_fd(),
@@ -466,6 +492,7 @@ impl Transport for LinuxHidTransport {
     fn get_feature(&mut self) -> Result<[u8; WIRE_LEN], HidError> {
         let mut buf = [0u8; WIRE_LEN];
         buf[0] = REPORT_ID;
+        // SAFETY: `self.fd` is a valid open hidraw fd and `buf` is a live writable `WIRE_LEN`-byte array matching `HIDIOCGFEATURE_64`.
         let rc = unsafe {
             libc::ioctl(
                 self.fd.as_raw_fd(),
@@ -1481,5 +1508,15 @@ mod tests {
         let mut trunc_ev = vec![0u8; std::mem::size_of::<libc::inotify_event>() + 4];
         trunc_ev[12..16].copy_from_slice(&64_u32.to_ne_bytes());
         assert!(!inotify_buf_mentions_stamp(&trunc_ev, STAMP_FILENAME));
+    }
+
+    #[test]
+    fn check_not_root_rejects_zero_and_allows_non_root() {
+        let err = check_not_root(0).unwrap_err();
+        assert!(err.contains("65-fosi-c3-uaccess.rules"));
+        assert!(check_not_root(1).is_ok());
+        assert!(check_not_root(1000).is_ok());
+        assert!(check_not_root(65534).is_ok());
+        assert_eq!(current_euid(), unsafe { libc::geteuid() });
     }
 }

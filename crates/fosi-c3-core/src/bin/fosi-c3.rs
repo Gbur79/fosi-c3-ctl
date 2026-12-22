@@ -1,8 +1,9 @@
 use fosi_c3_core::audio::{probe_alsa_c3, probe_pipewire};
 use fosi_c3_core::doctor::{DoctorInput, Severity, evaluate_doctor, udev_rule_exists};
 use fosi_c3_core::hid::{
-    C3Client, HidError, LinuxHidTransport, ProbeOutcome, RuntimeLock, discover_devices_at,
-    probe_holders_and_status_checked, runtime_dir, select_single_device, write_stamp_atomic,
+    C3Client, HidError, LinuxHidTransport, ProbeOutcome, RuntimeLock, check_not_root, current_euid,
+    discover_devices_at, probe_holders_and_status_checked, runtime_dir, select_single_device,
+    write_stamp_atomic,
 };
 use fosi_c3_core::mic::{
     analyze_pcm_s16le_stereo, playback_s16le_stereo_ram, record_s16le_stereo_ram,
@@ -12,9 +13,9 @@ use fosi_c3_core::peq::{
     worst_case_peak_boost_db,
 };
 use fosi_c3_core::pipewire_hygiene::{
-    apply_music_hifi_mode, apply_work_call_mode, enable_fosi_duplex_profile, preview_uac_switch,
-    remove_pw_hybrid_peq_conf, stage_pipewire_unity, switch_uac_mode_safe, tune_pw_allowed_rates,
-    write_pw_hybrid_peq_conf,
+    apply_music_hifi_mode_at, apply_work_call_mode_at, enable_fosi_duplex_profile,
+    preview_uac_switch_at, remove_pw_hybrid_peq_conf, stage_pipewire_unity,
+    switch_uac_mode_safe_at, tune_pw_allowed_rates, write_pw_hybrid_peq_conf,
 };
 use fosi_c3_core::proto::{GainMode, GameMode, VolumeAtten};
 use std::path::{Path, PathBuf};
@@ -398,7 +399,11 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     _ => return Err("usage: fosi-c3 uac set <1|2> [--dry-run]".into()),
                 };
                 if flags.dry_run {
-                    let p = preview_uac_switch(target_uac1)?;
+                    let p = preview_uac_switch_at(
+                        &runtime_dir(),
+                        Path::new("/sys/class/hidraw"),
+                        target_uac1,
+                    )?;
                     println!(
                         "DRY-RUN: UAC {} -> UAC {}",
                         if p.current_uac1 { "1.0" } else { "2.0" },
@@ -420,7 +425,12 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     return Ok(());
                 }
-                let out = switch_uac_mode_safe(target_uac1, flags.allow_untested_fw)?;
+                let out = switch_uac_mode_safe_at(
+                    &runtime_dir(),
+                    Path::new("/sys/class/hidraw"),
+                    target_uac1,
+                    flags.allow_untested_fw,
+                )?;
                 println!("{}", out.message);
                 return Ok(());
             }
@@ -455,12 +465,20 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
         "mode" => match flags.rest.get(1).map(String::as_str) {
             Some("work" | "call" | "calls") => {
-                let out = apply_work_call_mode(flags.allow_untested_fw)?;
+                let out = apply_work_call_mode_at(
+                    &runtime_dir(),
+                    Path::new("/sys/class/hidraw"),
+                    flags.allow_untested_fw,
+                )?;
                 println!("{}", out.message);
                 Ok(())
             }
             Some("music" | "hifi" | "hi-fi") => {
-                let out = apply_music_hifi_mode(flags.allow_untested_fw)?;
+                let out = apply_music_hifi_mode_at(
+                    &runtime_dir(),
+                    Path::new("/sys/class/hidraw"),
+                    flags.allow_untested_fw,
+                )?;
                 println!("{}", out.message);
                 Ok(())
             }
@@ -830,6 +848,9 @@ fn handle_eq(flags: &GlobalFlags) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn main() {
+    if let Err(msg) = check_not_root(current_euid()) {
+        eprintln!("warning: fosi-c3: {msg}");
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Err(err) = run(&args) {
         eprintln!("error: {err}");

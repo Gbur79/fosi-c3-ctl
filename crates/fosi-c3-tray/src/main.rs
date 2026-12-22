@@ -4,17 +4,18 @@ use fosi_c3_core::audio::{probe_alsa_c3, probe_alsa_hw_params, probe_pipewire};
 use fosi_c3_core::doctor::{
     DoctorInput, DoctorReport, Severity, evaluate_doctor, udev_rule_exists,
 };
-use fosi_c3_core::exec::new_std_command;
+use fosi_c3_core::exec::{new_self_command, new_std_command};
 use fosi_c3_core::hid::{
     C3Client, DeviceStatus, LinuxHidTransport, ProbeOutcome, RuntimeLock, SingleInstanceLock,
-    SingleInstanceOutcome, discover_devices_at, probe_holders_and_status_checked, runtime_dir,
-    select_single_device, spawn_stamp_watcher, write_stamp_atomic,
+    SingleInstanceOutcome, check_not_root, current_euid, discover_devices_at,
+    probe_holders_and_status_checked, runtime_dir, select_single_device, spawn_stamp_watcher,
+    write_stamp_atomic,
 };
 use fosi_c3_core::mic::{MIC_TEST_LABEL_FULL, playback_s16le_stereo_ram, record_s16le_stereo_ram};
 use fosi_c3_core::pipewire_hygiene::{
     MODE_MUSIC_HIFI_LABEL, MODE_WORK_CALL_LABEL, SWITCH_UAC1_ONLY_LABEL, SWITCH_UAC2_ONLY_LABEL,
-    apply_music_hifi_mode, apply_work_call_mode, enable_fosi_duplex_profile, stage_pipewire_unity,
-    switch_uac_mode_safe, tune_pw_allowed_rates,
+    apply_music_hifi_mode_at, apply_work_call_mode_at, enable_fosi_duplex_profile,
+    stage_pipewire_unity, switch_uac_mode_safe_at, tune_pw_allowed_rates,
 };
 use fosi_c3_core::proto::{GainMode, GameMode};
 use fosi_c3_core::update::{
@@ -467,38 +468,42 @@ impl Tray for FosiTray {
     }
 }
 
+fn reap_child_slot(slot: &std::sync::Mutex<Option<std::process::Child>>) {
+    let child = slot.lock().ok().and_then(|mut guard| guard.take());
+    if let Some(mut child) = child {
+        let _ = child.wait();
+    }
+}
+
 fn launch_gui() {
     let candidate = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("fosi-c3-gui")));
-    let mut cmd = match candidate {
-        Some(ref path) if path.is_file() => match path.to_str() {
-            Some(s) => new_std_command(s),
-            None => {
-                eprintln!(
-                    "fosi-c3-tray: non-UTF-8 executable path, refusing PATH fallback: {}",
-                    path.display()
-                );
-                return;
-            }
-        },
+    let cmd_res = match candidate {
+        Some(ref path) if path.is_file() => new_self_command(path),
         _ => new_std_command("fosi-c3-gui"),
+    };
+    let mut cmd = match cmd_res {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("fosi-c3-tray: refusing to launch fosi-c3-gui: {e}");
+            return;
+        }
     };
     cmd.stdin(std::process::Stdio::null());
     match cmd.spawn() {
-        Ok(mut child) => {
-            let pid = child.id() as libc::pid_t;
+        Ok(child) => {
+            let slot = Arc::new(std::sync::Mutex::new(Some(child)));
+            let thread_slot = Arc::clone(&slot);
             if let Err(e) = std::thread::Builder::new()
                 .name("gui-reaper".into())
                 .stack_size(128 * 1024)
                 .spawn(move || {
-                    let _ = child.wait();
+                    reap_child_slot(&thread_slot);
                 })
             {
                 eprintln!("fosi-c3-tray: failed to spawn reaper thread: {e}");
-                unsafe {
-                    libc::waitpid(pid, std::ptr::null_mut(), 0);
-                }
+                reap_child_slot(&slot);
             }
         }
         Err(e) => eprintln!("fosi-c3-tray: failed to launch fosi-c3-gui: {e}"),
@@ -573,7 +578,12 @@ fn handle_action(action: TrayAction, switch_busy: &Arc<AtomicBool>) -> bool {
         }
         TrayAction::SwitchUac(target_uac1) => {
             if !switch_busy.swap(true, Ordering::AcqRel) {
-                let res = switch_uac_mode_safe(target_uac1, false);
+                let res = switch_uac_mode_safe_at(
+                    &runtime_dir(),
+                    Path::new("/sys/class/hidraw"),
+                    target_uac1,
+                    false,
+                );
                 switch_busy.store(false, Ordering::Release);
                 if let Err(e) = res {
                     eprintln!("fosi-c3-tray: UAC switch failed: {e}");
@@ -584,7 +594,8 @@ fn handle_action(action: TrayAction, switch_busy: &Arc<AtomicBool>) -> bool {
         }
         TrayAction::WorkCallMode => {
             if !switch_busy.swap(true, Ordering::AcqRel) {
-                let res = apply_work_call_mode(false);
+                let res =
+                    apply_work_call_mode_at(&runtime_dir(), Path::new("/sys/class/hidraw"), false);
                 switch_busy.store(false, Ordering::Release);
                 if let Err(e) = res {
                     eprintln!("fosi-c3-tray: Work/Call mode failed: {e}");
@@ -595,7 +606,8 @@ fn handle_action(action: TrayAction, switch_busy: &Arc<AtomicBool>) -> bool {
         }
         TrayAction::MusicHiFiMode => {
             if !switch_busy.swap(true, Ordering::AcqRel) {
-                let res = apply_music_hifi_mode(false);
+                let res =
+                    apply_music_hifi_mode_at(&runtime_dir(), Path::new("/sys/class/hidraw"), false);
                 switch_busy.store(false, Ordering::Release);
                 if let Err(e) = res {
                     eprintln!("fosi-c3-tray: Music/Hi-Fi mode failed: {e}");
@@ -629,8 +641,10 @@ fn handle_action(action: TrayAction, switch_busy: &Arc<AtomicBool>) -> bool {
             }
         }
         TrayAction::OpenReleasePage(url) => {
-            if is_allowed_release_url(&url) {
-                let _ = new_std_command("xdg-open").args([url.as_str()]).spawn();
+            if is_allowed_release_url(&url)
+                && let Ok(mut cmd) = new_std_command("xdg-open")
+            {
+                let _ = cmd.args([url.as_str()]).spawn();
             }
         }
     }
@@ -638,6 +652,10 @@ fn handle_action(action: TrayAction, switch_busy: &Arc<AtomicBool>) -> bool {
 }
 
 fn main() {
+    if let Err(msg) = check_not_root(current_euid()) {
+        eprintln!("error: fosi-c3-tray: {msg} (root breaks user PipeWire/D-Bus/Wayland sessions)");
+        std::process::exit(1);
+    }
     let _tray_lock = match SingleInstanceLock::try_acquire(&runtime_dir(), "fosi-c3-tray") {
         SingleInstanceOutcome::Acquired(lock) => lock,
         SingleInstanceOutcome::Busy => {
@@ -963,5 +981,22 @@ mod tests {
         assert!(labels.contains(&MODE_MUSIC_HIFI_LABEL.to_string()));
         assert!(labels.contains(&SWITCH_UAC1_ONLY_LABEL.to_string()));
         assert!(labels.contains(&MIC_TEST_LABEL_FULL.to_string()));
+    }
+
+    #[test]
+    fn reap_child_slot_reaps_once_and_handles_empty() {
+        let empty = std::sync::Mutex::new(None);
+        reap_child_slot(&empty);
+        let child = new_self_command(&std::env::current_exe().unwrap())
+            .unwrap()
+            .args(["--help"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let slot = std::sync::Mutex::new(Some(child));
+        reap_child_slot(&slot);
+        assert!(slot.lock().unwrap().is_none());
+        reap_child_slot(&slot);
     }
 }

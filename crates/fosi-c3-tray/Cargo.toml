@@ -4,8 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish = false
 
 [dependencies]
 fosi-c3-core = { path = "../fosi-c3-core" }
 ksni = { version = "0.3.8", default-features = false, features = ["async-io", "blocking"] }
 libc = "0.2.191"
+
+[lints]
+workspace = true

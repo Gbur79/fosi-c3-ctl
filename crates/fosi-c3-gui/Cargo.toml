@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish = false
 
 [dependencies]
 fosi-c3-core = { path = "../fosi-c3-core" }
@@ -12,3 +13,6 @@ slint = { version = "=1.19.1", default-features = false, features = ["std", "bac
 
 [build-dependencies]
 slint-build = "=1.19.1"
+
+[lints]
+workspace = true

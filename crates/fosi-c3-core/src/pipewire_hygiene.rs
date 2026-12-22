@@ -5,7 +5,7 @@ use crate::audio::{
 use crate::exec::run_capture;
 use crate::hid::{
     C3Client, DeviceStatus, HidError, LinuxHidTransport, RuntimeLock, Transport,
-    discover_devices_at, runtime_dir, select_single_device, write_stamp_atomic,
+    discover_devices_at, select_single_device, write_stamp_atomic,
 };
 use crate::peq::ApoFullProfile;
 use crate::proto::{
@@ -33,15 +33,27 @@ const PW_SETTLE_MAX_WAIT: Duration = Duration::from_secs(4);
 const PW_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const PW_STREAM_SETTLE: Duration = Duration::from_millis(180);
 
+fn pw_conf_dir_at(config_home: &Path) -> PathBuf {
+    config_home.join("pipewire/pipewire.conf.d")
+}
+
 fn pw_conf_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("pipewire/pipewire.conf.d"))
+    Some(pw_conf_dir_at(&base))
+}
+
+pub fn rates_conf_path_at(config_home: &Path) -> PathBuf {
+    pw_conf_dir_at(config_home).join("50-fosi-c3-rates.conf")
 }
 
 pub fn rates_conf_path() -> Option<PathBuf> {
     Some(pw_conf_dir()?.join("50-fosi-c3-rates.conf"))
+}
+
+pub fn hybrid_peq_conf_path_at(config_home: &Path) -> PathBuf {
+    pw_conf_dir_at(config_home).join("60-fosi-c3-peq.conf")
 }
 
 pub fn hybrid_peq_conf_path() -> Option<PathBuf> {
@@ -56,9 +68,8 @@ pub fn render_allowed_rates_conf() -> String {
     .to_string()
 }
 
-pub fn write_allowed_rates_conf(dry_run: bool) -> io::Result<PathBuf> {
-    let path = rates_conf_path()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no XDG_CONFIG_HOME/HOME"))?;
+pub fn write_allowed_rates_conf_at(config_home: &Path, dry_run: bool) -> io::Result<PathBuf> {
+    let path = rates_conf_path_at(config_home);
     if !dry_run {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -68,10 +79,18 @@ pub fn write_allowed_rates_conf(dry_run: bool) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+pub fn write_allowed_rates_conf(dry_run: bool) -> io::Result<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no XDG_CONFIG_HOME/HOME"))?;
+    write_allowed_rates_conf_at(&base, dry_run)
+}
+
 /// Pushes native C3 sample rates into running PipeWire via `pw-metadata` (zero restart, zero audio drop).
 pub fn apply_pw_allowed_rates_live() -> io::Result<()> {
     let _ = run_capture(
-        "/usr/bin/pw-metadata",
+        "pw-metadata",
         &[
             "-n",
             "settings",
@@ -164,13 +183,13 @@ pub fn render_pw_hybrid_peq_conf(profile: &ApoFullProfile, title: &str) -> Strin
     )
 }
 
-pub fn write_pw_hybrid_peq_conf(
+pub fn write_pw_hybrid_peq_conf_at(
+    config_home: &Path,
     profile: &ApoFullProfile,
     title: &str,
     dry_run: bool,
 ) -> io::Result<PathBuf> {
-    let path = hybrid_peq_conf_path()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no XDG_CONFIG_HOME/HOME"))?;
+    let path = hybrid_peq_conf_path_at(config_home);
     if !dry_run {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -180,9 +199,23 @@ pub fn write_pw_hybrid_peq_conf(
     Ok(path)
 }
 
-pub fn remove_pw_hybrid_peq_conf(dry_run: bool) -> io::Result<Option<PathBuf>> {
-    let path = hybrid_peq_conf_path()
+pub fn write_pw_hybrid_peq_conf(
+    profile: &ApoFullProfile,
+    title: &str,
+    dry_run: bool,
+) -> io::Result<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no XDG_CONFIG_HOME/HOME"))?;
+    write_pw_hybrid_peq_conf_at(&base, profile, title, dry_run)
+}
+
+pub fn remove_pw_hybrid_peq_conf_at(
+    config_home: &Path,
+    dry_run: bool,
+) -> io::Result<Option<PathBuf>> {
+    let path = hybrid_peq_conf_path_at(config_home);
     if path.exists() {
         if !dry_run {
             fs::remove_file(&path)?;
@@ -192,10 +225,18 @@ pub fn remove_pw_hybrid_peq_conf(dry_run: bool) -> io::Result<Option<PathBuf>> {
     Ok(None)
 }
 
+pub fn remove_pw_hybrid_peq_conf(dry_run: bool) -> io::Result<Option<PathBuf>> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no XDG_CONFIG_HOME/HOME"))?;
+    remove_pw_hybrid_peq_conf_at(&base, dry_run)
+}
+
 /// Discovers the active Fosi Audio C3 PipeWire card name dynamically
 /// (handles both UAC 1.0 `usb-XMOS_Fosi_Audio_C3-00` and UAC 2.0 `usb-Fosi_Fosi_Audio_C3-00`).
 pub fn discover_fosi_pw_card() -> io::Result<Option<String>> {
-    let cards = run_capture("/usr/bin/pactl", &["list", "cards", "short"])?;
+    let cards = run_capture("pactl", &["list", "cards", "short"])?;
     Ok(parse_fosi_pw_card_name(&cards))
 }
 
@@ -207,10 +248,7 @@ pub fn enable_fosi_duplex_profile() -> io::Result<()> {
             "Fosi Audio C3 PipeWire card not found in `pactl list cards short`",
         )
     })?;
-    let _ = run_capture(
-        "/usr/bin/pactl",
-        &["set-card-profile", &card, FOSI_DUPLEX_PROFILE],
-    )?;
+    let _ = run_capture("pactl", &["set-card-profile", &card, FOSI_DUPLEX_PROFILE])?;
     Ok(())
 }
 
@@ -300,9 +338,13 @@ pub struct SwitchUacOutcome {
     pub message: String,
 }
 
-pub fn preview_uac_switch(target_uac1: bool) -> Result<UacSwitchPreview, HidError> {
-    let _lock = RuntimeLock::acquire(&runtime_dir(), UAC_LOCK_TIMEOUT)?;
-    let devs = discover_devices_at(Path::new("/sys/class/hidraw"));
+pub fn preview_uac_switch_at(
+    lock_dir: &Path,
+    hidraw_root: &Path,
+    target_uac1: bool,
+) -> Result<UacSwitchPreview, HidError> {
+    let _lock = RuntimeLock::acquire(lock_dir, UAC_LOCK_TIMEOUT)?;
+    let devs = discover_devices_at(hidraw_root);
     let chosen = select_single_device(&devs, None)?;
     let mut client = C3Client::new(LinuxHidTransport::open(chosen)?);
     let current_uac1 = client.current_uac_mode()?.is_uac1();
@@ -331,11 +373,14 @@ fn format_unmute_hint(ids: &[u32]) -> String {
         .join(" ; ")
 }
 
-fn poll_reenumerated_client(target_uac1: bool) -> Result<C3Client<LinuxHidTransport>, HidError> {
+fn poll_reenumerated_client_at(
+    hidraw_root: &Path,
+    target_uac1: bool,
+) -> Result<C3Client<LinuxHidTransport>, HidError> {
     let deadline = Instant::now() + UAC_REENUM_MAX_WAIT;
     let mut delay_ms = 50_u64;
     loop {
-        let devs = discover_devices_at(Path::new("/sys/class/hidraw"));
+        let devs = discover_devices_at(hidraw_root);
         if let Ok(chosen) = select_single_device(&devs, None) {
             match LinuxHidTransport::open(chosen) {
                 Ok(t) => {
@@ -371,12 +416,13 @@ fn poll_reenumerated_client(target_uac1: bool) -> Result<C3Client<LinuxHidTransp
 }
 
 /// Safe `NO-HDMI-BLAST-001` UAC mode switch under caller-held `RuntimeLock` (prevents self-deadlock).
-pub fn switch_uac_mode_locked(
+pub fn switch_uac_mode_locked_at(
     _lock: &RuntimeLock,
+    hidraw_root: &Path,
     target_uac1: bool,
     allow_untested_fw: bool,
 ) -> Result<SwitchUacOutcome, HidError> {
-    let devs = discover_devices_at(Path::new("/sys/class/hidraw"));
+    let devs = discover_devices_at(hidraw_root);
     let chosen = select_single_device(&devs, None)?;
     let mut client = C3Client::new(LinuxHidTransport::open(chosen)?);
 
@@ -426,7 +472,7 @@ pub fn switch_uac_mode_locked(
         ))));
     }
 
-    let mut new_client = match poll_reenumerated_client(target_uac1) {
+    let mut new_client = match poll_reenumerated_client_at(hidraw_root, target_uac1) {
         Ok(c) => c,
         Err(e) => {
             let left = guard.muted_ids().to_vec();
@@ -506,24 +552,28 @@ pub fn switch_uac_mode_locked(
 }
 
 /// Public safe UAC mode switch acquiring `RuntimeLock` once (`NO-HDMI-BLAST-001`).
-pub fn switch_uac_mode_safe(
+pub fn switch_uac_mode_safe_at(
+    lock_dir: &Path,
+    hidraw_root: &Path,
     target_uac1: bool,
     allow_untested_fw: bool,
 ) -> Result<SwitchUacOutcome, HidError> {
-    let lock = RuntimeLock::acquire(&runtime_dir(), UAC_LOCK_TIMEOUT)?;
-    let outcome = switch_uac_mode_locked(&lock, target_uac1, allow_untested_fw)?;
-    let _ = write_stamp_atomic(&runtime_dir(), "uac");
+    let lock = RuntimeLock::acquire(lock_dir, UAC_LOCK_TIMEOUT)?;
+    let outcome = switch_uac_mode_locked_at(&lock, hidraw_root, target_uac1, allow_untested_fw)?;
+    let _ = write_stamp_atomic(lock_dir, "uac");
     Ok(outcome)
 }
 
 /// Safe `Spatial 7.1` toggle (`NO-HDMI-BLAST-001`): `GameMode::Spatial71` re-enumerates USB,
 /// so it uses the same two-phase `FallbackMuteGuard` and PipeWire settle wait as `SetUacMode`.
-pub fn set_spatial71_mode_safe(
+pub fn set_spatial71_mode_safe_at(
+    lock_dir: &Path,
+    hidraw_root: &Path,
     enable: bool,
     allow_untested_fw: bool,
 ) -> Result<SwitchUacOutcome, HidError> {
-    let _lock = RuntimeLock::acquire(&runtime_dir(), UAC_LOCK_TIMEOUT)?;
-    let devs = discover_devices_at(Path::new("/sys/class/hidraw"));
+    let _lock = RuntimeLock::acquire(lock_dir, UAC_LOCK_TIMEOUT)?;
+    let devs = discover_devices_at(hidraw_root);
     let chosen = select_single_device(&devs, None)?;
     let mut client = C3Client::new(LinuxHidTransport::open(chosen)?);
 
@@ -582,9 +632,9 @@ pub fn set_spatial71_mode_safe(
     }
 
     // Wait for C3 hidraw node (in case 7.1 triggered USB re-enumeration)
-    let mut new_client = match poll_reenumerated_client(true) {
+    let mut new_client = match poll_reenumerated_client_at(hidraw_root, true) {
         Ok(c) => c,
-        Err(_) => match poll_reenumerated_client(false) {
+        Err(_) => match poll_reenumerated_client_at(hidraw_root, false) {
             Ok(c) => c,
             Err(e) => {
                 let left = guard.muted_ids().to_vec();
@@ -626,7 +676,7 @@ pub fn set_spatial71_mode_safe(
         std::thread::sleep(PW_POLL_INTERVAL);
     }
 
-    let _ = write_stamp_atomic(&runtime_dir(), "game");
+    let _ = write_stamp_atomic(lock_dir, "game");
     if fosi_is_default {
         std::thread::sleep(PW_STREAM_SETTLE);
         guard.restore_all();
@@ -695,10 +745,14 @@ pub fn voice_calls_eq_bands() -> [EqBand; 8] {
 
 /// 1-click **Work / Call Mode** (single `RuntimeLock`):
 /// switches safely to UAC 1.0, sets Low Gain, turns off StepSense/7.1, writes & selects Custom 1 Voice EQ.
-pub fn apply_work_call_mode(allow_untested_fw: bool) -> Result<SwitchUacOutcome, HidError> {
-    let lock = RuntimeLock::acquire(&runtime_dir(), UAC_LOCK_TIMEOUT)?;
-    let mut outcome = switch_uac_mode_locked(&lock, true, allow_untested_fw)?;
-    let devs = discover_devices_at(Path::new("/sys/class/hidraw"));
+pub fn apply_work_call_mode_at(
+    lock_dir: &Path,
+    hidraw_root: &Path,
+    allow_untested_fw: bool,
+) -> Result<SwitchUacOutcome, HidError> {
+    let lock = RuntimeLock::acquire(lock_dir, UAC_LOCK_TIMEOUT)?;
+    let mut outcome = switch_uac_mode_locked_at(&lock, hidraw_root, true, allow_untested_fw)?;
+    let devs = discover_devices_at(hidraw_root);
     let chosen = select_single_device(&devs, None)?;
     let mut client = C3Client::new(LinuxHidTransport::open(chosen)?);
     let count = client.eq_count()?;
@@ -723,7 +777,7 @@ pub fn apply_work_call_mode(allow_untested_fw: bool) -> Result<SwitchUacOutcome,
     client.set_eq_preset(slot, false, allow_untested_fw)?;
     client.set_eq_enabled(true, allow_untested_fw)?;
     outcome.status = client.status()?;
-    let _ = write_stamp_atomic(&runtime_dir(), "mode-work");
+    let _ = write_stamp_atomic(lock_dir, "mode-work");
     let extra = if outcome.fallbacks_left_muted.is_empty() {
         String::new()
     } else {
@@ -739,16 +793,20 @@ pub fn apply_work_call_mode(allow_untested_fw: bool) -> Result<SwitchUacOutcome,
 
 /// 1-click **Music / Hi-Fi Mode** (single `RuntimeLock`):
 /// switches safely to UAC 2.0, sets Low Gain, disables HW EQ (preserves user presets).
-pub fn apply_music_hifi_mode(allow_untested_fw: bool) -> Result<SwitchUacOutcome, HidError> {
-    let lock = RuntimeLock::acquire(&runtime_dir(), UAC_LOCK_TIMEOUT)?;
-    let mut outcome = switch_uac_mode_locked(&lock, false, allow_untested_fw)?;
-    let devs = discover_devices_at(Path::new("/sys/class/hidraw"));
+pub fn apply_music_hifi_mode_at(
+    lock_dir: &Path,
+    hidraw_root: &Path,
+    allow_untested_fw: bool,
+) -> Result<SwitchUacOutcome, HidError> {
+    let lock = RuntimeLock::acquire(lock_dir, UAC_LOCK_TIMEOUT)?;
+    let mut outcome = switch_uac_mode_locked_at(&lock, hidraw_root, false, allow_untested_fw)?;
+    let devs = discover_devices_at(hidraw_root);
     let chosen = select_single_device(&devs, None)?;
     let mut client = C3Client::new(LinuxHidTransport::open(chosen)?);
     client.set_gain(GainMode::Low, allow_untested_fw)?;
     client.set_eq_enabled(false, allow_untested_fw)?;
     outcome.status = client.status()?;
-    let _ = write_stamp_atomic(&runtime_dir(), "mode-music");
+    let _ = write_stamp_atomic(lock_dir, "mode-music");
     let extra = if outcome.fallbacks_left_muted.is_empty() {
         String::new()
     } else {
@@ -800,7 +858,7 @@ pub fn stage_pipewire_unity<T: Transport>(
 
     if let Some(id) = fosi_sink_id {
         let id_str = id.to_string();
-        run_capture("/usr/bin/wpctl", &["set-volume", &id_str, "1.0"]).map_err(HidError::Io)?;
+        run_capture("wpctl", &["set-volume", &id_str, "1.0"]).map_err(HidError::Io)?;
     }
 
     Ok((target, fosi_sink_id))
@@ -902,5 +960,60 @@ mod tests {
             net <= -0.5,
             "voice calls EQ headroom too tight: net={net:.2} dB (preamp={VOICE_CALLS_PREAMP_DB}, peak={peak:.2})"
         );
+    }
+
+    #[test]
+    fn config_helpers_at_write_and_remove_under_temp_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dry_rates = write_allowed_rates_conf_at(tmp.path(), true).unwrap();
+        assert!(!dry_rates.exists());
+        let rates_path = write_allowed_rates_conf_at(tmp.path(), false).unwrap();
+        assert_eq!(
+            rates_path,
+            tmp.path()
+                .join("pipewire/pipewire.conf.d/50-fosi-c3-rates.conf")
+        );
+        assert_eq!(rates_path, rates_conf_path_at(tmp.path()));
+        assert!(fs::read_to_string(&rates_path).unwrap().contains("384000"));
+
+        let apo = "Preamp: -3.0 dB\nFilter 1: ON PK Fc 1000 Hz Gain 3.0 dB Q 1.0\n";
+        let prof = parse_apo_full(apo).unwrap();
+        let dry_peq = write_pw_hybrid_peq_conf_at(tmp.path(), &prof, "Test", true).unwrap();
+        assert!(!dry_peq.exists());
+        let peq_path = write_pw_hybrid_peq_conf_at(tmp.path(), &prof, "Test", false).unwrap();
+        assert_eq!(
+            peq_path,
+            tmp.path()
+                .join("pipewire/pipewire.conf.d/60-fosi-c3-peq.conf")
+        );
+        assert_eq!(peq_path, hybrid_peq_conf_path_at(tmp.path()));
+        assert!(peq_path.exists());
+        assert_eq!(
+            remove_pw_hybrid_peq_conf_at(tmp.path(), true).unwrap(),
+            Some(peq_path.clone())
+        );
+        assert!(peq_path.exists());
+        assert_eq!(
+            remove_pw_hybrid_peq_conf_at(tmp.path(), false).unwrap(),
+            Some(peq_path.clone())
+        );
+        assert!(!peq_path.exists());
+        assert_eq!(
+            remove_pw_hybrid_peq_conf_at(tmp.path(), false).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn preview_and_switch_at_report_not_found_for_empty_hidraw_root() {
+        let lock_dir = tempfile::tempdir().unwrap();
+        let hidraw_dir = tempfile::tempdir().unwrap();
+        assert!(preview_uac_switch_at(lock_dir.path(), hidraw_dir.path(), true).is_err());
+        assert!(switch_uac_mode_safe_at(lock_dir.path(), hidraw_dir.path(), true, false).is_err());
+        assert!(
+            set_spatial71_mode_safe_at(lock_dir.path(), hidraw_dir.path(), true, false).is_err()
+        );
+        assert!(apply_work_call_mode_at(lock_dir.path(), hidraw_dir.path(), false).is_err());
+        assert!(apply_music_hifi_mode_at(lock_dir.path(), hidraw_dir.path(), false).is_err());
     }
 }

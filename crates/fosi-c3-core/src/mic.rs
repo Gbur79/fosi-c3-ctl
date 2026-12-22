@@ -174,7 +174,7 @@ pub fn mic_test_hint(is_uac1: bool, fosi_source_available: bool) -> &'static str
 pub fn record_s16le_stereo_ram(secs: u64, rate_hz: u32) -> io::Result<Vec<i16>> {
     let clamped = secs.clamp(1, 10);
     let target_bytes = (clamped as usize) * (rate_hz as usize) * 2 * 2; // stereo i16
-    let mut child = new_std_command("/usr/bin/pw-record")
+    let mut child = new_std_command("pw-record")?
         .args([
             "--format",
             "s16",
@@ -212,7 +212,7 @@ pub fn record_s16le_stereo_ram(secs: u64, rate_hz: u32) -> io::Result<Vec<i16>> 
 
 /// Plays recorded RAM samples back through PipeWire default sink (`--hear`).
 pub fn playback_s16le_stereo_ram(samples: &[i16], rate_hz: u32) -> io::Result<()> {
-    let mut child = new_std_command("/usr/bin/pw-play")
+    let mut child = new_std_command("pw-play")?
         .args([
             "--format",
             "s16",

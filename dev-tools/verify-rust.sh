@@ -1,10 +1,5 @@
 #!/usr/bin/env bash
-# Lean, zero-friction Rust verification gate for fosi-c3-ctl.
-# Lessons applied from sysPilot:
-#   - Stay small so the gate itself never becomes a friction source.
-#   - Use mktemp logs (no /tmp race), bounded test timeout, locked offline checks.
-#   - Run cargo-mutants in /var/tmp workdir while reusing warm CARGO_TARGET_DIR
-#     and cleaning mutated crates via .fosi-mutants-dirty to prevent stale artifacts.
+# Lean Rust verification gate for fosi-c3-ctl (locked offline, isolated cov target, scoped mutants cleanup).
 set -Eeuo pipefail
 IFS=$'\n\t'
 
@@ -12,149 +7,191 @@ script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 repo_root=$(cd -- "$script_dir/.." && pwd -P)
 cd "$repo_root"
 
-quiet=0
-run_cov=0
-run_mutants=0
-mutants_only=0
-mutants_list=0
-mutants_filter=""
-diff_base=""
-external_diff=""
+quiet=0; run_cov=0; run_cov_diff=0; run_mutants=0; mutants_only=0; mutants_list=0
+run_zero_gl=0; run_deny=0; strict_tools=0
+mutants_filter=""; diff_base=""; external_diff=""
 test_timeout_secs="${FOSI_TEST_TIMEOUT_SECS:-180}"
-if [[ ! "$test_timeout_secs" =~ ^[1-9][0-9]*$ ]]; then
-    printf 'Invalid FOSI_TEST_TIMEOUT_SECS: %s\n' "$test_timeout_secs" >&2
-    exit 2
-fi
+[[ "$test_timeout_secs" =~ ^[1-9][0-9]*$ ]] || { printf 'Invalid FOSI_TEST_TIMEOUT_SECS: %s\n' "$test_timeout_secs" >&2; exit 2; }
+[[ "${CI:-}" == "true" ]] && strict_tools=1
+
 while (( $# > 0 )); do
     case "$1" in
         -q|--quiet) quiet=1; shift ;;
         --cov) run_cov=1; shift ;;
+        --cov-diff) run_cov_diff=1; shift ;;
+        --skip-footprint) shift ;; # No-op alias for AGENTS.md parity (Q5).
         --mutants-diff) run_mutants=1; shift ;;
         --mutants-only) mutants_only=1; run_mutants=1; shift ;;
         --mutants-list) mutants_list=1; mutants_only=1; run_mutants=1; shift ;;
-        --mutants-filter)
-            if (( $# < 2 )); then printf 'Missing regex after %s\n' "$1" >&2; exit 2; fi
-            mutants_filter="$2"; run_mutants=1; shift 2 ;;
-        --base)
-            if (( $# < 2 )); then printf 'Missing git ref after %s\n' "$1" >&2; exit 2; fi
-            diff_base="$2"; shift 2 ;;
-        --diff-file)
-            if (( $# < 2 )); then printf 'Missing patch path after %s\n' "$1" >&2; exit 2; fi
-            external_diff="$2"; shift 2 ;;
+        --mutants-filter) (( $# >= 2 )) || { printf 'Missing regex after %s\n' "$1" >&2; exit 2; }; mutants_filter="$2"; run_mutants=1; shift 2 ;;
+        --base) (( $# >= 2 )) || { printf 'Missing git ref after %s\n' "$1" >&2; exit 2; }; diff_base="$2"; shift 2 ;;
+        --diff-file) (( $# >= 2 )) || { printf 'Missing patch path after %s\n' "$1" >&2; exit 2; }; external_diff="$2"; shift 2 ;;
+        --zero-gl) run_zero_gl=1; shift ;;
+        --deny) run_deny=1; shift ;;
+        --strict-tools) strict_tools=1; shift ;;
         *) printf 'Unknown arg: %s\n' "$1" >&2; exit 2 ;;
     esac
 done
-
-if [[ -n "$diff_base" && -n "$external_diff" ]]; then
-    printf 'Cannot combine --base and --diff-file\n' >&2
-    exit 2
-fi
-if [[ -n "$external_diff" && ! -f "$external_diff" ]]; then
-    printf 'Diff file not found: %s\n' "$external_diff" >&2
-    exit 2
-fi
+[[ -n "$diff_base" && -n "$external_diff" ]] && { printf 'Cannot combine --base and --diff-file\n' >&2; exit 2; }
+[[ -n "$external_diff" && ! -f "$external_diff" ]] && { printf 'Diff file not found: %s\n' "$external_diff" >&2; exit 2; }
 
 target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
+cov_target_dir="$target_dir/llvm-cov"
 dirty_stamp="$target_dir/.fosi-mutants-dirty"
 log=$(mktemp /tmp/fosi-c3-verify.XXXXXX.log)
-diff_file=""
-mut_dir=""
-keep_log=0
+diff_file=""; mut_dir=""; keep_log=0
 
 clean_dirty_pkgs() {
     [[ -f "$dirty_stamp" ]] || return 0
     local pkg
     while IFS= read -r pkg; do
-        [[ -n "$pkg" ]] || continue
-        cargo clean --target-dir "$target_dir" -p "$pkg" >/dev/null 2>&1 || true
+        [[ -n "$pkg" ]] && cargo clean --target-dir "$target_dir" -p "$pkg" >/dev/null 2>&1 || true
     done < "$dirty_stamp"
     rm -f -- "$dirty_stamp"
 }
-
 cleanup() {
     clean_dirty_pkgs
-    if [[ -n "$mut_dir" && -d "$mut_dir" ]]; then
-        rm -rf -- "$mut_dir"
-    fi
-    if [[ -n "$diff_file" && -e "$diff_file" ]]; then
-        rm -f -- "$diff_file"
-    fi
-    if (( ! keep_log )) && [[ -n "$log" && -e "$log" ]]; then
-        rm -f -- "$log"
-    fi
+    [[ -n "$mut_dir" && -d "$mut_dir" ]] && rm -rf -- "$mut_dir"
+    [[ -n "$diff_file" && -e "$diff_file" ]] && rm -f -- "$diff_file"
+    (( ! keep_log )) && [[ -n "$log" && -e "$log" ]] && rm -f -- "$log"
 }
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
-# Clear stale mutated crate artifacts left by an earlier interrupted run.
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 clean_dirty_pkgs
 
+require_cmd() { command -v "$1" >/dev/null 2>&1 || { printf 'VERIFY_RUST: FAIL (missing required tool: %s)\n' "$1" >&2; exit 1; }; }
 run_step() {
     local label="$1"; shift
     if (( quiet )); then
         if ! "$@" >>"$log" 2>&1; then
-            keep_log=1
-            printf 'VERIFY_RUST: FAIL (%s) — see %s\n' "$label" "$log" >&2
-            tail -n 30 "$log" >&2
-            exit 1
+            keep_log=1; printf 'VERIFY_RUST: FAIL (%s) — see %s\n' "$label" "$log" >&2
+            tail -n 30 "$log" >&2; exit 1
         fi
     else
-        printf '=== %s ===\n' "$label"
-        "$@"
+        printf '=== %s ===\n' "$label"; "$@"
     fi
+}
+check_pkg_tool() {
+    local tool="$1"; shift
+    (( $# > 0 )) || return 0
+    if command -v "$tool" >/dev/null 2>&1; then "$@"
+    elif (( strict_tools )); then printf 'missing required tool: %s\n' "$tool" >&2; return 1
+    else printf 'WARN/SKIP: %s not installed\n' "$tool" >&2; fi
+}
+check_packaging() {
+    shopt -s nullglob
+    local rules=(packaging/*.rules) desktops=(packaging/*.desktop) rc=0
+    shopt -u nullglob
+    if (( ${#rules[@]} > 0 )); then check_pkg_tool udevadm udevadm verify "${rules[@]}" || rc=1; fi
+    if (( ${#desktops[@]} > 0 )); then check_pkg_tool desktop-file-validate desktop-file-validate "${desktops[@]}" || rc=1; fi
+    return "$rc"
+}
+build_diff() {
+    local out="$1" f rc
+    if [[ -n "$diff_base" ]]; then git diff "$diff_base" >"$out"
+    elif git rev-parse --verify HEAD >/dev/null 2>&1; then git diff HEAD >"$out"
+    else git diff >"$out"; fi
+    while IFS= read -r -d '' f; do
+        [[ "$f" == *.orig ]] && continue
+        rc=0; git diff --no-index -- /dev/null "$f" >>"$out" || rc=$?
+        (( rc <= 1 )) || { printf 'git diff --no-index failed (rc=%d) for %s\n' "$rc" "$f" >&2; exit 1; }
+    done < <(git ls-files -z --others --exclude-standard -- 'crates/*.rs' 'crates/**/*.rs')
+}
+dirty_crates_for_diff() {
+    PYTHONDONTWRITEBYTECODE=1 python3 -B - "$1" <<'PY'
+import json, pathlib, re, subprocess, sys
+touched = set(re.findall(r"^(?:\+\+\+ b/|--- a/)crates/([^/]+)/", pathlib.Path(sys.argv[1]).read_text(errors="replace"), re.M))
+if not touched: sys.exit(0)
+meta = json.loads(subprocess.check_output(["cargo", "metadata", "--offline", "--no-deps", "--format-version", "1"]))
+pkgs = {p["name"] for p in meta["packages"]}
+rev = {p: set() for p in pkgs}
+for p in meta["packages"]:
+    for d in p.get("dependencies", []):
+        if d["name"] in pkgs: rev[d["name"]].add(p["name"])
+seen, stack = set(), list(touched & pkgs)
+while stack:
+    cur = stack.pop()
+    if cur not in seen: seen.add(cur); stack.extend(rev.get(cur, ()))
+print("\n".join(sorted(seen or touched)))
+PY
+}
+check_zero_gl() {
+    local gl_re='libGL\.so|libGLX\.so|libEGL\.so|libvulkan\.so|libgbm\.so|libOpenGL\.so' bin out
+    local bins=()
+    mapfile -t bins < <(PYTHONDONTWRITEBYTECODE=1 python3 -B -c 'import json,subprocess; m=json.loads(subprocess.check_output(["cargo","metadata","--offline","--no-deps","--format-version","1"])); print("\n".join(t["name"] for p in m["packages"] for t in p["targets"] if "bin" in t["kind"]))')
+    (( ${#bins[@]} > 0 )) || { printf 'ZERO-GL: no workspace binaries found\n' >&2; return 1; }
+    for bin in "${bins[@]}"; do
+        local path="$target_dir/debug/$bin"
+        [[ -x "$path" ]] || { printf 'ZERO-GL: missing binary %s\n' "$path" >&2; return 1; }
+        out=$(LC_ALL=C ldd "$path") || { printf 'ZERO-GL: ldd failed on %s\n' "$path" >&2; return 1; }
+        if grep -qE "$gl_re" <<<"$out"; then
+            printf 'ZERO-GL: forbidden GL/Vulkan/GBM lib in %s:\n' "$path" >&2; grep -E "$gl_re" <<<"$out" >&2; return 1
+        fi
+    done
 }
 
 if (( ! mutants_only )); then
-    run_step "shellcheck" shellcheck -S warning dev-tools/verify-rust.sh dev-tools/check-deps.sh dev-tools/test-verify-rust.sh dev-tools/install-local.sh
+    for tool in cargo rustc shellcheck python3 cargo-clippy cargo-fmt; do require_cmd "$tool"; done
+    (( run_deny )) && require_cmd cargo-deny
+    (( run_zero_gl )) && require_cmd ldd
+    (( run_cov || run_cov_diff )) && require_cmd cargo-llvm-cov
+    shopt -s nullglob; sh_files=(dev-tools/*.sh); py_files=(dev-tools/*.py); shopt -u nullglob
+    (( ${#sh_files[@]} > 0 )) || { printf 'VERIFY_RUST: FAIL (no dev-tools/*.sh found)\n' >&2; exit 1; }
+    run_step "shellcheck" shellcheck -S warning "${sh_files[@]}"
+    (( ${#py_files[@]} > 0 )) && run_step "python-ast" env PYTHONDONTWRITEBYTECODE=1 python3 -B -c 'import ast,sys; [ast.parse(open(p,"rb").read(),p) for p in sys.argv[1:]]' "${py_files[@]}"
+    run_step "packaging" check_packaging
+    if (( quiet )); then run_step "lint-universalism" bash dev-tools/lint-universalism.sh -q
+    else run_step "lint-universalism" bash dev-tools/lint-universalism.sh; fi
     run_step "fmt" cargo fmt --all -- --check
     run_step "clippy" cargo clippy --workspace --all-targets --locked --offline -- -D warnings
     run_step "test" timeout -k 10 "$test_timeout_secs" cargo test --workspace --locked --offline
+    (( run_deny )) && run_step "deny" cargo deny --offline check licenses bans sources
+    if (( run_zero_gl )); then
+        run_step "build-bins" cargo build --workspace --bins --locked --offline
+        run_step "zero-gl" check_zero_gl
+    fi
 fi
 
-if (( run_cov && ! mutants_only )); then
-    run_step "llvm-cov" timeout -k 10 "$test_timeout_secs" cargo llvm-cov --workspace --locked --offline --summary-only
+if (( (run_cov || run_cov_diff) && ! mutants_only )); then
+    cov_env=(CARGO_TARGET_DIR="$cov_target_dir")
+    [[ -z "${LLVM_COV:-}" ]] && command -v llvm-cov >/dev/null 2>&1 && cov_env+=(LLVM_COV="$(command -v llvm-cov)")
+    [[ -z "${LLVM_PROFDATA:-}" ]] && command -v llvm-profdata >/dev/null 2>&1 && cov_env+=(LLVM_PROFDATA="$(command -v llvm-profdata)")
+    if (( run_cov )); then
+        run_step "llvm-cov" env "${cov_env[@]}" timeout -k 10 "$test_timeout_secs" cargo llvm-cov --workspace --locked --offline --summary-only
+    else
+        if [[ -n "$external_diff" ]]; then cov_diff="$external_diff"
+        else diff_file=$(mktemp /tmp/fosi-c3-covdiff.XXXXXX.patch); build_diff "$diff_file"; cov_diff="$diff_file"; fi
+        cov_args=()
+        if grep -qE '^(\+\+\+ b/|--- a/)(Cargo\.toml|Cargo\.lock|crates/[^/]+/Cargo\.toml)$|^[+-].*#\[cfg\(feature' "$cov_diff"; then
+            cov_args=(--workspace)
+        else
+            mapfile -t cov_pkgs < <(grep -oE '^(\+\+\+ b/|--- a/)crates/[^/]+/.*\.rs$' "$cov_diff" | cut -d/ -f3 | sort -u || true)
+            for p in "${cov_pkgs[@]}"; do [[ -n "$p" ]] && cov_args+=(-p "$p"); done
+        fi
+        [[ -n "$diff_file" ]] && { rm -f -- "$diff_file"; diff_file=""; }
+        if (( ${#cov_args[@]} == 0 )); then printf 'COV_DIFF: SKIP (no crate .rs or manifest changes)\n'
+        else run_step "llvm-cov-diff" env "${cov_env[@]}" timeout -k 10 "$test_timeout_secs" cargo llvm-cov "${cov_args[@]}" --locked --offline --summary-only; fi
+    fi
 fi
 
 if (( run_mutants )); then
-    local_diff=""
-    if [[ -n "$external_diff" ]]; then
-        local_diff="$external_diff"
-    else
-        diff_file=$(mktemp /tmp/fosi-c3-diff.XXXXXX.patch)
-        if [[ -n "$diff_base" ]]; then
-            git diff "$diff_base" >"$diff_file"
-        elif git rev-parse --verify HEAD >/dev/null 2>&1; then
-            git diff HEAD >"$diff_file"
-        else
-            git diff >"$diff_file"
-        fi
-        local_diff="$diff_file"
-    fi
-    if [[ ! -s "$local_diff" ]]; then
-        printf 'MUTANTS: SKIP (empty diff)\n'
+    require_cmd cargo-mutants
+    if [[ -n "$external_diff" ]]; then local_diff="$external_diff"
+    else diff_file=$(mktemp /tmp/fosi-c3-diff.XXXXXX.patch); build_diff "$diff_file"; local_diff="$diff_file"; fi
+    if [[ ! -s "$local_diff" ]]; then printf 'MUTANTS: SKIP (empty diff)\n'
     else
         mut_args=(--in-diff "$local_diff")
-        if [[ -n "$mutants_filter" ]]; then
-            mut_args+=(--re "$mutants_filter")
-        fi
-        if (( mutants_list )); then
-            cargo mutants --list "${mut_args[@]}"
+        [[ -n "$mutants_filter" ]] && mut_args+=(--re "$mutants_filter")
+        if (( mutants_list )); then cargo mutants --list "${mut_args[@]}"
         else
-            mut_dir=$(mktemp -d /var/tmp/fosi-c3-mutants.XXXXXX)
-            mkdir -p -- "$target_dir"
-            # Track all local workspace crates so cleanup removes mutated debug binaries
-            # (including crates depending on a mutated fosi-c3-core) while keeping external deps warm.
-            find "$repo_root/crates" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -u > "$dirty_stamp"
+            mut_dir=$(mktemp -d /var/tmp/fosi-c3-mutants.XXXXXX); mkdir -p -- "$target_dir"
+            if ! dirty_crates_for_diff "$local_diff" >"$dirty_stamp" 2>/dev/null || [[ ! -s "$dirty_stamp" ]]; then
+                find "$repo_root/crates" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -u > "$dirty_stamp"
+            fi
             run_step "mutants-diff" env TMPDIR="$mut_dir" CARGO_TARGET_DIR="$target_dir" CARGO_NET_OFFLINE=true \
                 cargo mutants "${mut_args[@]}" --output "$mut_dir" --copy-target=false --copy-vcs=false --timeout 60
             clean_dirty_pkgs
         fi
     fi
-    if [[ -n "$diff_file" ]]; then
-        rm -f -- "$diff_file"
-        diff_file=""
-    fi
+    [[ -n "$diff_file" ]] && { rm -f -- "$diff_file"; diff_file=""; }
 fi
-
 printf 'VERIFY_RUST: PASS\n'

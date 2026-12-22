@@ -215,6 +215,7 @@ pub fn find_workspace_repo_root(start: &Path) -> Option<PathBuf> {
 
 fn read_git_origin_url(repo_root: &Path) -> Option<String> {
     let out = new_std_command("git")
+        .ok()?
         .args([
             "-C",
             repo_root.to_str()?,
@@ -433,6 +434,7 @@ pub fn fetch_release_json_bounded(url: &str, timeout_secs: u64) -> Result<GitHub
     let max_time = timeout_secs.max(1).to_string();
     let max_bytes = MAX_RELEASE_BYTES.to_string();
     let out = new_std_command("curl")
+        .map_err(|e| format!("failed to run curl: {e}"))?
         .args([
             "-sS",
             "--fail",
@@ -540,6 +542,7 @@ pub fn compute_file_sha256(path: &Path) -> Result<String, String> {
         .to_str()
         .ok_or_else(|| "non-UTF-8 path for sha256sum".to_string())?;
     let out = new_std_command("sha256sum")
+        .map_err(|e| format!("failed to run sha256sum: {e}"))?
         .args(["--", p_str])
         .output()
         .map_err(|e| format!("failed to run sha256sum: {e}"))?;
@@ -578,6 +581,7 @@ pub fn check_zero_gl_binary(path: &Path) -> Result<(), String> {
         .to_str()
         .ok_or_else(|| "non-UTF-8 binary path for ldd".to_string())?;
     let out = new_std_command("ldd")
+        .map_err(|e| format!("failed to run ldd: {e}"))?
         .args([p_str])
         .output()
         .map_err(|e| format!("failed to run ldd: {e}"))?;
@@ -618,6 +622,7 @@ pub fn execute_git_update_at(repo_root: &Path, target_version: &str) -> Result<S
         .ok_or_else(|| "non-UTF-8 repository path".to_string())?;
 
     let status_out = new_std_command("git")
+        .map_err(|e| format!("git status failed: {e}"))?
         .args(["-C", root_str, "status", "--porcelain"])
         .output()
         .map_err(|e| format!("git status failed: {e}"))?;
@@ -633,6 +638,7 @@ pub fn execute_git_update_at(repo_root: &Path, target_version: &str) -> Result<S
 
     let timeout_arg = GIT_UPDATE_TIMEOUT_SECS.to_string();
     let fetch_out = new_std_command("timeout")
+        .map_err(|e| format!("git fetch spawn failed: {e}"))?
         .args([
             "-k",
             "5",
@@ -656,6 +662,7 @@ pub fn execute_git_update_at(repo_root: &Path, target_version: &str) -> Result<S
         target_version.trim().trim_start_matches(['v', 'V'])
     );
     let ff_check = new_std_command("git")
+        .map_err(|e| format!("git merge-base spawn failed: {e}"))?
         .args([
             "-C",
             root_str,
@@ -671,6 +678,7 @@ pub fn execute_git_update_at(repo_root: &Path, target_version: &str) -> Result<S
     }
 
     let prev_head_out = new_std_command("git")
+        .map_err(|e| format!("git rev-parse HEAD failed: {e}"))?
         .args(["-C", root_str, "rev-parse", "--verify", "HEAD"])
         .output()
         .map_err(|e| format!("git rev-parse HEAD failed: {e}"))?;
@@ -682,6 +690,7 @@ pub fn execute_git_update_at(repo_root: &Path, target_version: &str) -> Result<S
         .to_string();
 
     let merge_out = new_std_command("git")
+        .map_err(|e| format!("git merge spawn failed: {e}"))?
         .args(["-C", root_str, "merge", "--ff-only", &tag_ref])
         .output()
         .map_err(|e| format!("git merge spawn failed: {e}"))?;
@@ -691,9 +700,11 @@ pub fn execute_git_update_at(repo_root: &Path, target_version: &str) -> Result<S
     }
 
     let rollback_head = || {
-        let _ = new_std_command("git")
-            .args(["-C", root_str, "reset", "--hard", &prev_head])
-            .output();
+        if let Ok(mut cmd) = new_std_command("git") {
+            let _ = cmd
+                .args(["-C", root_str, "reset", "--hard", &prev_head])
+                .output();
+        }
     };
 
     let build_timeout = CARGO_BUILD_TIMEOUT_SECS.to_string();
@@ -702,6 +713,10 @@ pub fn execute_git_update_at(repo_root: &Path, target_version: &str) -> Result<S
         .to_str()
         .ok_or_else(|| "non-UTF-8 Cargo.toml path".to_string())?;
     let build_out = new_std_command("timeout")
+        .map_err(|e| {
+            rollback_head();
+            format!("cargo build spawn failed: {e}")
+        })?
         .args([
             "-k",
             "10",

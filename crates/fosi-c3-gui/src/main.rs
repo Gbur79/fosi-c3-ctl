@@ -8,8 +8,9 @@ use fosi_c3_core::doctor::{
 };
 use fosi_c3_core::hid::{
     C3Client, DeviceStatus, LinuxHidTransport, ProbeOutcome, RuntimeLock, SingleInstanceLock,
-    SingleInstanceOutcome, discover_devices_at, probe_holders_and_status_checked, runtime_dir,
-    select_single_device, spawn_stamp_watcher, write_stamp_atomic,
+    SingleInstanceOutcome, check_not_root, current_euid, discover_devices_at,
+    probe_holders_and_status_checked, runtime_dir, select_single_device, spawn_stamp_watcher,
+    write_stamp_atomic,
 };
 use fosi_c3_core::icon::{IconState, render_icon_rgba};
 use fosi_c3_core::mic::{
@@ -19,9 +20,9 @@ use fosi_c3_core::mic::{
 use fosi_c3_core::peq::{safe_hardware_preamp_db, worst_case_peak_boost_db};
 use fosi_c3_core::pipewire_hygiene::{
     MODE_MUSIC_HIFI_LABEL, MODE_WORK_CALL_LABEL, SWITCH_UAC1_ONLY_LABEL, SWITCH_UAC2_ONLY_LABEL,
-    apply_music_hifi_mode, apply_work_call_mode, enable_fosi_duplex_profile,
-    remove_pw_hybrid_peq_conf, set_spatial71_mode_safe, stage_pipewire_unity, switch_uac_mode_safe,
-    tune_pw_allowed_rates,
+    apply_music_hifi_mode_at, apply_work_call_mode_at, enable_fosi_duplex_profile,
+    remove_pw_hybrid_peq_conf, set_spatial71_mode_safe_at, stage_pipewire_unity,
+    switch_uac_mode_safe_at, tune_pw_allowed_rates,
 };
 use fosi_c3_core::proto::{EqBand, GainMode, GameMode, MAX_SAFE_STEP_UP_HALF_DB, VolumeAtten};
 use fosi_c3_core::update::{
@@ -36,7 +37,11 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-slint::include_modules!();
+#[allow(clippy::unwrap_used, clippy::todo)]
+mod slint_generated {
+    slint::include_modules!();
+}
+use slint_generated::*;
 
 const LOCK_TIMEOUT: Duration = Duration::from_secs(3);
 const UDEV_RULE_PATH: &str = "/etc/udev/rules.d/65-fosi-c3-uaccess.rules";
@@ -357,7 +362,12 @@ fn handle_action(action: GuiAction, shared: &Arc<SharedSliderState>) -> String {
                     return format!("Device error: {e}");
                 }
             };
-            let msg = match set_spatial71_mode_safe(enable, false) {
+            let msg = match set_spatial71_mode_safe_at(
+                &runtime_dir(),
+                Path::new("/sys/class/hidraw"),
+                enable,
+                false,
+            ) {
                 Ok(out) => out.message,
                 Err(e) => format!("Spatial 7.1 error: {e}"),
             };
@@ -378,7 +388,12 @@ fn handle_action(action: GuiAction, shared: &Arc<SharedSliderState>) -> String {
             if shared.switch_busy.swap(true, Ordering::AcqRel) {
                 return "UAC switch already in progress...".into();
             }
-            let msg = match switch_uac_mode_safe(target_uac1, false) {
+            let msg = match switch_uac_mode_safe_at(
+                &runtime_dir(),
+                Path::new("/sys/class/hidraw"),
+                target_uac1,
+                false,
+            ) {
                 Ok(out) => out.message,
                 Err(e) => format!("UAC switch failed: {e}"),
             };
@@ -389,7 +404,11 @@ fn handle_action(action: GuiAction, shared: &Arc<SharedSliderState>) -> String {
             if shared.switch_busy.swap(true, Ordering::AcqRel) {
                 return "Mode switch already in progress...".into();
             }
-            let msg = match apply_work_call_mode(false) {
+            let msg = match apply_work_call_mode_at(
+                &runtime_dir(),
+                Path::new("/sys/class/hidraw"),
+                false,
+            ) {
                 Ok(out) => out.message,
                 Err(e) => format!("Work/Call mode failed: {e}"),
             };
@@ -400,7 +419,11 @@ fn handle_action(action: GuiAction, shared: &Arc<SharedSliderState>) -> String {
             if shared.switch_busy.swap(true, Ordering::AcqRel) {
                 return "Mode switch already in progress...".into();
             }
-            let msg = match apply_music_hifi_mode(false) {
+            let msg = match apply_music_hifi_mode_at(
+                &runtime_dir(),
+                Path::new("/sys/class/hidraw"),
+                false,
+            ) {
                 Ok(out) => out.message,
                 Err(e) => format!("Music/Hi-Fi mode failed: {e}"),
             };
@@ -685,6 +708,7 @@ fn run_app_update_action(ctx: &AppUpdateContext) -> Result<(String, bool), Strin
                 return Err("refusing non-allowlisted release URL".into());
             }
             let status = fosi_c3_core::exec::new_std_command("xdg-open")
+                .map_err(|e| format!("failed to resolve xdg-open: {e}"))?
                 .args([ctx.release_url.as_str()])
                 .status()
                 .map_err(|e| format!("failed to launch xdg-open: {e}"))?;
@@ -702,27 +726,82 @@ fn run_app_update_action(ctx: &AppUpdateContext) -> Result<(String, bool), Strin
     }
 }
 
+fn parse_proc_status_uid(status_text: &str) -> Option<u32> {
+    status_text
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))
+        .and_then(|rest| rest.split_whitespace().nth(1))
+        .and_then(|tok| tok.parse::<u32>().ok())
+}
+
+fn find_own_uid_pids_at(proc_root: &Path, comm_name: &str, uid: u32, exclude_pid: u32) -> Vec<u32> {
+    let Ok(entries) = std::fs::read_dir(proc_root) else {
+        return Vec::new();
+    };
+    let mut pids = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if pid == 0 || pid == exclude_pid {
+            continue;
+        }
+        let comm_ok =
+            std::fs::read_to_string(entry.path().join("comm")).is_ok_and(|s| s.trim() == comm_name);
+        if !comm_ok {
+            continue;
+        }
+        let uid_ok = std::fs::read_to_string(entry.path().join("status"))
+            .is_ok_and(|s| parse_proc_status_uid(&s) == Some(uid));
+        if uid_ok {
+            pids.push(pid);
+        }
+    }
+    pids.sort_unstable();
+    pids
+}
+
+fn send_sigterm_if_valid(pid: u32) -> bool {
+    let Ok(pid_i32) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid_i32 <= 0 {
+        return false;
+    }
+    // SAFETY: `pid_i32` is strictly positive (> 0), avoiding process-group/broadcast semantics of 0 or -1.
+    unsafe { libc::kill(pid_i32, libc::SIGTERM) == 0 }
+}
+
 fn spawn_restart_after_update(repo_root: &Path) {
     let tray_bin = repo_root.join("target/release/fosi-c3-tray");
     let gui_bin = repo_root.join("target/release/fosi-c3-gui");
-    let _ = fosi_c3_core::exec::new_std_command("pkill")
-        .args(["-TERM", "-x", "fosi-c3-tray"])
-        .status();
+    let uid = current_euid();
+    let self_pid = std::process::id();
+    let proc_root = Path::new("/proc");
+    for pid in find_own_uid_pids_at(proc_root, "fosi-c3-tray", uid, self_pid) {
+        let _ = send_sigterm_if_valid(pid);
+    }
     for _ in 0..20 {
-        let still_running = fosi_c3_core::exec::new_std_command("pgrep")
-            .args(["-x", "fosi-c3-tray"])
-            .status()
-            .is_ok_and(|s| s.success());
-        if !still_running {
+        if find_own_uid_pids_at(proc_root, "fosi-c3-tray", uid, self_pid).is_empty() {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
     if tray_bin.is_file() {
-        let _ = fosi_c3_core::exec::new_std_command(&tray_bin.to_string_lossy()).spawn();
+        match fosi_c3_core::exec::new_self_command(&tray_bin) {
+            Ok(mut cmd) => {
+                let _ = cmd.spawn();
+            }
+            Err(e) => eprintln!("fosi-c3-gui: refusing tray restart: {e}"),
+        }
     }
     if gui_bin.is_file() {
-        let _ = fosi_c3_core::exec::new_std_command(&gui_bin.to_string_lossy()).spawn();
+        match fosi_c3_core::exec::new_self_command(&gui_bin) {
+            Ok(mut cmd) => {
+                let _ = cmd.spawn();
+            }
+            Err(e) => eprintln!("fosi-c3-gui: refusing gui restart: {e}"),
+        }
     }
 }
 
@@ -733,6 +812,10 @@ fn apply_app_update_view(ui: &MainWindow, view: &AppUpdateView) {
 }
 
 fn main() {
+    if let Err(msg) = check_not_root(current_euid()) {
+        eprintln!("error: fosi-c3-gui: {msg} (root breaks user PipeWire/D-Bus/Wayland sessions)");
+        std::process::exit(1);
+    }
     let _gui_lock = match SingleInstanceLock::try_acquire(&runtime_dir(), "fosi-c3-gui") {
         SingleInstanceOutcome::Acquired(lock) => lock,
         SingleInstanceOutcome::Busy => {
@@ -1391,5 +1474,50 @@ mod tests {
         ctx.latest_version = Some("0.2.0".into());
         assert!(should_trigger_app_update(false, &ctx));
         assert!(!should_trigger_app_update(true, &ctx));
+    }
+
+    #[test]
+    fn find_own_uid_pids_filters_by_uid_comm_and_exclude() {
+        struct TmpDir(PathBuf);
+        impl Drop for TmpDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TmpDir(std::env::temp_dir().join(format!(
+            "fosi-gui-pid-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        let mk = |pid: &str, comm: &str, euid: u32| {
+            let d = dir.0.join(pid);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("comm"), format!("{comm}\n")).unwrap();
+            std::fs::write(
+                d.join("status"),
+                format!("Name:\t{comm}\nUid:\t{euid}\t{euid}\t{euid}\t{euid}\n"),
+            )
+            .unwrap();
+        };
+        mk("0", "fosi-c3-tray", 1000);
+        mk("101", "fosi-c3-tray", 1000);
+        mk("102", "fosi-c3-tray", 1000);
+        mk("103", "fosi-c3-tray", 1001);
+        mk("104", "other-app", 1000);
+        mk("notpid", "fosi-c3-tray", 1000);
+        assert_eq!(
+            parse_proc_status_uid("Uid:\t1000\t1001\t1000\t1000\n"),
+            Some(1001)
+        );
+        assert_eq!(parse_proc_status_uid("Name:\tfoo\n"), None);
+        assert_eq!(
+            find_own_uid_pids_at(&dir.0, "fosi-c3-tray", 1000, 102),
+            vec![101]
+        );
+        assert!(!send_sigterm_if_valid(0));
+        assert!(!send_sigterm_if_valid(u32::MAX));
     }
 }

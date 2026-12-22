@@ -3,9 +3,19 @@
 *.orig
 *.rej
 .tmp/
+**/__pycache__/
+*.py[cod]
 # Local-only planning, RFC, and raw capture docs (OPSEC)
 /architektura_*.md
 /specyfikacja_*.md
 /docs/BLUEPRINT_*.md
 /docs/DESIGN_MASTER.md
 /docs/captures/
+AUDIT_MATRIX.md
+OBSERVED_ISSUES.md
+DEVELOPMENT_PROPOSALS.md
+ROADMAP_STATUS.md
+pending-patches.md
+*_PLAN.md
+*-generator.py
+dev-tools/*.json

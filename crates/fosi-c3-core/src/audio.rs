@@ -143,7 +143,7 @@ pub fn probe_alsa_c3(asound_root: &Path) -> Option<AlsaStreamInfo> {
     let mut info = parse_alsa_stream0(&text);
     info.hw_params = probe_alsa_hw_params(asound_root);
     if let Ok(out) = run_capture(
-        "/usr/bin/amixer",
+        "amixer",
         &["-c", "C3", "cget", "name='Fosi Internal Clock Validity'"],
     ) {
         if out.contains("values=on") {
@@ -296,7 +296,7 @@ pub fn parse_fosi_pw_card_name(pactl_cards_short: &str) -> Option<String> {
 pub fn set_pw_sink_mute(id: u32, muted: bool) -> io::Result<()> {
     let id_str = id.to_string();
     let flag = if muted { "1" } else { "0" };
-    let _ = run_capture("/usr/bin/wpctl", &["set-mute", &id_str, flag])?;
+    let _ = run_capture("wpctl", &["set-mute", &id_str, flag])?;
     Ok(())
 }
 
@@ -312,13 +312,13 @@ pub fn format_pw_volume_arg(norm: f64) -> String {
 pub fn set_pw_source_volume(id: u32, norm: f64) -> io::Result<()> {
     let id_str = id.to_string();
     let vol_str = format_pw_volume_arg(norm);
-    let _ = run_capture("/usr/bin/wpctl", &["set-volume", &id_str, &vol_str])?;
+    let _ = run_capture("wpctl", &["set-volume", &id_str, &vol_str])?;
     Ok(())
 }
 
 pub fn set_pw_default(id: u32) -> io::Result<()> {
     let id_str = id.to_string();
-    let _ = run_capture("/usr/bin/wpctl", &["set-default", &id_str])?;
+    let _ = run_capture("wpctl", &["set-default", &id_str])?;
     Ok(())
 }
 
@@ -376,14 +376,14 @@ fn build_pipewire_snapshot(meta: &str, status: &str) -> PipeWireSnapshot {
 
 /// Fail-closed PipeWire probe for safety-critical workflows (`NO-HDMI-BLAST-001`).
 pub fn probe_pipewire_checked() -> io::Result<PipeWireSnapshot> {
-    let meta = run_capture("/usr/bin/pw-metadata", &["-n", "settings"]).unwrap_or_default();
-    let status = run_capture("/usr/bin/wpctl", &["status"])?;
+    let meta = run_capture("pw-metadata", &["-n", "settings"]).unwrap_or_default();
+    let status = run_capture("wpctl", &["status"])?;
     Ok(build_pipewire_snapshot(&meta, &status))
 }
 
 pub fn probe_pipewire() -> PipeWireSnapshot {
-    let meta = run_capture("/usr/bin/pw-metadata", &["-n", "settings"]).unwrap_or_default();
-    let status = run_capture("/usr/bin/wpctl", &["status"]).unwrap_or_default();
+    let meta = run_capture("pw-metadata", &["-n", "settings"]).unwrap_or_default();
+    let status = run_capture("wpctl", &["status"]).unwrap_or_default();
     build_pipewire_snapshot(&meta, &status)
 }
 

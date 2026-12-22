@@ -1,3 +1,4 @@
+allow-unwrap-in-tests = true
 disallowed-methods = [
-    { path = "std::process::Command::new", reason = "Use fosi_c3_core::exec::new_std_command to enforce LC_ALL=C and explicit allowlist" },
+    { path = "std::process::Command::new", reason = "Use fosi_c3_core::exec::new_std_command (allowlisted bare basenames + sanitized PATH + LC_ALL=C) or new_self_command (canonicalized self/sibling binary)" },
 ]
