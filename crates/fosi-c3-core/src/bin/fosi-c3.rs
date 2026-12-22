@@ -14,8 +14,8 @@ use fosi_c3_core::peq::{
 };
 use fosi_c3_core::pipewire_hygiene::{
     apply_music_hifi_mode_at, apply_work_call_mode_at, enable_fosi_duplex_profile,
-    preview_uac_switch_at, remove_pw_hybrid_peq_conf, stage_pipewire_unity,
-    switch_uac_mode_safe_at, tune_pw_allowed_rates, write_pw_hybrid_peq_conf,
+    preview_uac_switch_at, remove_pw_hybrid_peq_conf, set_game_mode_locked_at,
+    stage_pipewire_unity, switch_uac_mode_safe_at, tune_pw_allowed_rates, write_pw_hybrid_peq_conf,
 };
 use fosi_c3_core::proto::{GainMode, GameMode, VolumeAtten};
 use std::path::{Path, PathBuf};
@@ -372,7 +372,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         "game" => {
-            let (_lock, mut client) = open_client(flags.device.as_deref())?;
+            let (lock, mut client) = open_client(flags.device.as_deref())?;
             let cur = client.game_mode()?;
             if let Some(arg) = flags.rest.get(1) {
                 let next = match arg.as_str() {
@@ -383,12 +383,27 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                         return Err(format!("invalid game mode '{other}' (off|fps|spatial)").into());
                     }
                 };
-                if next.reenumerates_usb() && !flags.force {
-                    return Err("switching to 7.1 Spatial re-enumerates USB (pass --force)".into());
+                let crosses_spatial71 = cur.reenumerates_usb() || next.reenumerates_usb();
+                if crosses_spatial71 && !flags.force {
+                    return Err(
+                        "switching to/from 7.1 Spatial re-enumerates USB (pass --force)".into(),
+                    );
                 }
-                client.set_game_mode(next, flags.allow_untested_fw)?;
-                let _ = write_stamp_atomic(&runtime_dir(), "game");
-                println!("{}", next.label());
+                if crosses_spatial71 {
+                    drop(client);
+                    let out = set_game_mode_locked_at(
+                        &lock,
+                        &runtime_dir(),
+                        Path::new("/sys/class/hidraw"),
+                        next,
+                        flags.allow_untested_fw,
+                    )?;
+                    println!("{}", out.message);
+                } else {
+                    client.set_game_mode(next, flags.allow_untested_fw)?;
+                    let _ = write_stamp_atomic(&runtime_dir(), "game");
+                    println!("{}", next.label());
+                }
             } else {
                 println!("{}", cur.label());
             }

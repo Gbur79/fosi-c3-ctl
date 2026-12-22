@@ -15,7 +15,7 @@ use fosi_c3_core::mic::{MIC_TEST_LABEL_FULL, playback_s16le_stereo_ram, record_s
 use fosi_c3_core::pipewire_hygiene::{
     MODE_MUSIC_HIFI_LABEL, MODE_WORK_CALL_LABEL, SWITCH_UAC1_ONLY_LABEL, SWITCH_UAC2_ONLY_LABEL,
     apply_music_hifi_mode_at, apply_work_call_mode_at, enable_fosi_duplex_profile,
-    stage_pipewire_unity, switch_uac_mode_safe_at, tune_pw_allowed_rates,
+    stage_pipewire_unity, switch_uac_mode_safe_at, toggle_game_mode_safe_at, tune_pw_allowed_rates,
 };
 use fosi_c3_core::proto::{GainMode, GameMode};
 use fosi_c3_core::update::{
@@ -746,14 +746,13 @@ fn run_work_cmd(cmd: WorkCmd) {
             },
             Err(e) => eprintln!("{}", format_action_error("disable EQ", e)),
         },
-        WorkCmd::SetGameMode(mode) => match open_client() {
-            Ok((_l, mut c)) => match c.game_mode().and_then(|cur| {
-                let next = if cur == mode { GameMode::Off } else { mode };
-                c.set_game_mode(next, false)
-            }) {
-                Ok(_) => write_stamp_logged("game"),
-                Err(e) => eprintln!("{}", format_action_error("set game mode", e)),
-            },
+        WorkCmd::SetGameMode(mode) => match toggle_game_mode_safe_at(
+            &runtime_dir(),
+            Path::new("/sys/class/hidraw"),
+            mode,
+            false,
+        ) {
+            Ok(out) => eprintln!("fosi-c3-tray: {}", out.message),
             Err(e) => eprintln!("{}", format_action_error("set game mode", e)),
         },
         WorkCmd::SwitchUac {

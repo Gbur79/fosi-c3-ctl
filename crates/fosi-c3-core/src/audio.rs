@@ -1,8 +1,9 @@
-use crate::exec::run_capture;
+use crate::exec::{PW_CMD_TIMEOUT_SECS, run_capture_timeout};
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HwParamsSnapshot {
@@ -142,9 +143,10 @@ pub fn probe_alsa_c3(asound_root: &Path) -> Option<AlsaStreamInfo> {
     let text = fs::read_to_string(stream_path).ok()?;
     let mut info = parse_alsa_stream0(&text);
     info.hw_params = probe_alsa_hw_params(asound_root);
-    if let Ok(out) = run_capture(
+    if let Ok(out) = run_capture_timeout(
         "amixer",
         &["-c", "C3", "cget", "name='Fosi Internal Clock Validity'"],
+        PW_CMD_TIMEOUT_SECS,
     ) {
         if out.contains("values=on") {
             info.clock_valid = Some(true);
@@ -264,6 +266,57 @@ pub fn parse_wpctl_status(text: &str) -> (Vec<SinkSummary>, bool, bool) {
     )
 }
 
+/// Returns `true` if a PipeWire sink description or object name refers to the Fosi C3
+/// `filter-chain` PEQ virtual sink rather than the physical hardware sink.
+pub fn is_fosi_filter_chain_sink_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("hybrid peq") || lower.contains("effect_input.fosi_c3_peq")
+}
+
+/// Returns `true` if a PipeWire sink description or object name refers to the physical
+/// Fosi Audio C3 hardware sink (excluding the `Fosi C3 Hybrid PEQ (...)` filter-chain).
+pub fn is_fosi_hardware_sink_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("fosi") && !is_fosi_filter_chain_sink_name(name)
+}
+
+/// Validates a PipeWire card/sink object name against safe ASCII identifier characters.
+pub fn is_safe_pw_object_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+}
+
+/// Resolves the XDG config directory, ignoring empty or relative `XDG_CONFIG_HOME` / `HOME`.
+pub(crate) fn resolve_config_home_from(
+    xdg: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if let Some(raw) = xdg {
+        let p = PathBuf::from(raw);
+        if !raw.is_empty() && p.is_absolute() {
+            return Some(p);
+        }
+    }
+    if let Some(raw) = home {
+        let p = PathBuf::from(raw);
+        if !raw.is_empty() && p.is_absolute() {
+            return Some(p.join(".config"));
+        }
+    }
+    None
+}
+
+/// Resolves the active user's absolute config directory per XDG Base Directory rules.
+pub(crate) fn resolve_config_home() -> Option<PathBuf> {
+    resolve_config_home_from(
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
 /// Returns IDs of all unmuted non-Fosi sinks (`NO-HDMI-BLAST-001` guards ALL volumes, not just >= 0.95).
 pub fn non_fosi_unmuted_sink_ids(sinks: &[SinkSummary]) -> Vec<u32> {
     sinks
@@ -281,11 +334,26 @@ pub fn parse_fosi_pw_card_name(pactl_cards_short: &str) -> Option<String> {
             continue;
         };
         if name.starts_with("alsa_card.")
-            && !name.starts_with('-')
             && name.to_ascii_lowercase().contains("fosi")
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+            && is_safe_pw_object_name(name)
+        {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+/// Extracts and validates the physical Fosi C3 hardware sink object name from `pactl list sinks short`.
+/// Handles both UAC 1.0 (`alsa_output.usb-XMOS_Fosi_Audio_C3-00.*`) and UAC 2.0
+/// (`alsa_output.usb-Fosi_Fosi_Audio_C3-00.*`), excluding `effect_input.fosi_c3_peq`.
+pub fn parse_fosi_pw_sink_name(pactl_sinks_short: &str) -> Option<String> {
+    for line in pactl_sinks_short.lines() {
+        let Some(name) = line.split_whitespace().nth(1) else {
+            continue;
+        };
+        if name.starts_with("alsa_output.")
+            && is_fosi_hardware_sink_name(name)
+            && is_safe_pw_object_name(name)
         {
             return Some(name.to_string());
         }
@@ -296,7 +364,7 @@ pub fn parse_fosi_pw_card_name(pactl_cards_short: &str) -> Option<String> {
 pub fn set_pw_sink_mute(id: u32, muted: bool) -> io::Result<()> {
     let id_str = id.to_string();
     let flag = if muted { "1" } else { "0" };
-    let _ = run_capture("wpctl", &["set-mute", &id_str, flag])?;
+    let _ = run_capture_timeout("wpctl", &["set-mute", &id_str, flag], PW_CMD_TIMEOUT_SECS)?;
     Ok(())
 }
 
@@ -312,13 +380,17 @@ pub fn format_pw_volume_arg(norm: f64) -> String {
 pub fn set_pw_source_volume(id: u32, norm: f64) -> io::Result<()> {
     let id_str = id.to_string();
     let vol_str = format_pw_volume_arg(norm);
-    let _ = run_capture("wpctl", &["set-volume", &id_str, &vol_str])?;
+    let _ = run_capture_timeout(
+        "wpctl",
+        &["set-volume", &id_str, &vol_str],
+        PW_CMD_TIMEOUT_SECS,
+    )?;
     Ok(())
 }
 
 pub fn set_pw_default(id: u32) -> io::Result<()> {
     let id_str = id.to_string();
-    let _ = run_capture("wpctl", &["set-default", &id_str])?;
+    let _ = run_capture_timeout("wpctl", &["set-default", &id_str], PW_CMD_TIMEOUT_SECS)?;
     Ok(())
 }
 
@@ -340,13 +412,11 @@ fn build_pipewire_snapshot(meta: &str, status: &str) -> PipeWireSnapshot {
     let fosi_sink = parsed
         .sinks
         .iter()
-        .find(|s| s.name.to_ascii_lowercase().contains("fosi"));
+        .find(|s| is_fosi_hardware_sink_name(&s.name));
     let fosi_sink_id = fosi_sink.map(|s| s.id);
     let default_sink_is_fosi = fosi_sink.is_some_and(|s| s.is_default);
 
-    let cfg_dir = std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")));
+    let cfg_dir = resolve_config_home();
     let (has_user_peq_conf, has_user_rates_conf) = cfg_dir
         .map(|d| {
             let pw = d.join("pipewire/pipewire.conf.d");
@@ -374,16 +444,29 @@ fn build_pipewire_snapshot(meta: &str, status: &str) -> PipeWireSnapshot {
     }
 }
 
+fn build_pipewire_snapshot_checked(meta: &str, status: &str) -> io::Result<PipeWireSnapshot> {
+    let snap = build_pipewire_snapshot(meta, status);
+    if snap.sinks.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "wpctl status parsed 0 sinks (refusing unguarded operation)",
+        ));
+    }
+    Ok(snap)
+}
+
 /// Fail-closed PipeWire probe for safety-critical workflows (`NO-HDMI-BLAST-001`).
 pub fn probe_pipewire_checked() -> io::Result<PipeWireSnapshot> {
-    let meta = run_capture("pw-metadata", &["-n", "settings"]).unwrap_or_default();
-    let status = run_capture("wpctl", &["status"])?;
-    Ok(build_pipewire_snapshot(&meta, &status))
+    let meta = run_capture_timeout("pw-metadata", &["-n", "settings"], PW_CMD_TIMEOUT_SECS)
+        .unwrap_or_default();
+    let status = run_capture_timeout("wpctl", &["status"], PW_CMD_TIMEOUT_SECS)?;
+    build_pipewire_snapshot_checked(&meta, &status)
 }
 
 pub fn probe_pipewire() -> PipeWireSnapshot {
-    let meta = run_capture("pw-metadata", &["-n", "settings"]).unwrap_or_default();
-    let status = run_capture("wpctl", &["status"]).unwrap_or_default();
+    let meta = run_capture_timeout("pw-metadata", &["-n", "settings"], PW_CMD_TIMEOUT_SECS)
+        .unwrap_or_default();
+    let status = run_capture_timeout("wpctl", &["status"], PW_CMD_TIMEOUT_SECS).unwrap_or_default();
     build_pipewire_snapshot(&meta, &status)
 }
 
@@ -497,5 +580,80 @@ Audio
         assert_eq!(format_pw_volume_arg(1.8), "1.00");
         assert_eq!(format_pw_volume_arg(-0.3), "0.00");
         assert_eq!(format_pw_volume_arg(0.65), "0.65");
+    }
+
+    #[test]
+    fn checked_snapshot_fails_closed_on_zero_sinks_and_ignores_filter_chain() {
+        for empty in [
+            "",
+            "garbled localized output\n",
+            "Audio\n ├─ Sinks:\n ├─ Sources:\n",
+        ] {
+            let err = build_pipewire_snapshot_checked("", empty).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "empty={empty:?}");
+        }
+
+        let wp = "\
+Audio
+ ├─ Sinks:
+ │  *   42. Fosi C3 Hybrid PEQ (MMX 330 Pro) [vol: 1.00]
+ │      85. Fosi Audio C3 Analog Stereo [vol: 0.70]
+ │      51. GM204 HDMI [vol: 0.90]
+ ├─ Filters:
+";
+        let snap = build_pipewire_snapshot_checked("", wp).unwrap();
+        assert_eq!(snap.fosi_sink_id, Some(85));
+        assert!(!snap.default_sink_is_fosi);
+        assert!(is_fosi_filter_chain_sink_name(
+            "Fosi C3 Hybrid PEQ (MMX 330 Pro)"
+        ));
+        assert!(!is_fosi_hardware_sink_name(
+            "Fosi C3 Hybrid PEQ (MMX 330 Pro)"
+        ));
+        assert!(is_fosi_hardware_sink_name("Fosi Audio C3 Analog Stereo"));
+
+        let sinks_short = "\
+42\teffect_input.fosi_c3_peq\tPipeWire\tfloat32le 2ch 48000Hz\tRUNNING
+85\talsa_output.usb-XMOS_Fosi_Audio_C3-00.analog-stereo\tPipeWire\ts24le 2ch 48000Hz\tSUSPENDED
+";
+        assert_eq!(
+            parse_fosi_pw_sink_name(sinks_short).as_deref(),
+            Some("alsa_output.usb-XMOS_Fosi_Audio_C3-00.analog-stereo")
+        );
+        let sinks_uac2 = "86\talsa_output.usb-Fosi_Fosi_Audio_C3-00.iec958-stereo\tPipeWire\ts32le 2ch 96000Hz\tIDLE\n";
+        assert_eq!(
+            parse_fosi_pw_sink_name(sinks_uac2).as_deref(),
+            Some("alsa_output.usb-Fosi_Fosi_Audio_C3-00.iec958-stereo")
+        );
+        assert_eq!(
+            parse_fosi_pw_sink_name("1\talsa_output.fosi;bad\tPipeWire\n"),
+            None
+        );
+        assert!(!is_safe_pw_object_name(""));
+        assert!(!is_safe_pw_object_name("-alsa_output.fosi"));
+        assert!(is_safe_pw_object_name(
+            "alsa_output.usb-Fosi_Audio_C3-00.analog-stereo"
+        ));
+
+        assert_eq!(
+            resolve_config_home_from(
+                Some(OsStr::new("relative/cfg")),
+                Some(OsStr::new("/home/u"))
+            ),
+            Some(PathBuf::from("/home/u/.config"))
+        );
+        assert_eq!(
+            resolve_config_home_from(Some(OsStr::new("")), Some(OsStr::new("/home/u"))),
+            Some(PathBuf::from("/home/u/.config"))
+        );
+        assert_eq!(
+            resolve_config_home_from(Some(OsStr::new("/abs/cfg")), Some(OsStr::new("/home/u"))),
+            Some(PathBuf::from("/abs/cfg"))
+        );
+        assert_eq!(
+            resolve_config_home_from(Some(OsStr::new("rel")), Some(OsStr::new("rel-home"))),
+            None
+        );
+        assert_eq!(resolve_config_home_from(None, Some(OsStr::new(""))), None);
     }
 }

@@ -26,6 +26,9 @@ pub const ALLOWED_SELF_BINS: &[&str] = &["fosi-c3", "fosi-c3-gui", "fosi-c3-tray
 
 const FALLBACK_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
+/// Default wall-clock timeout (seconds) for PipeWire/ALSA helper subprocesses.
+pub const PW_CMD_TIMEOUT_SECS: u64 = 4;
+
 fn sanitize_path_dirs(raw_path: Option<&OsStr>) -> Vec<PathBuf> {
     let filtered: Vec<PathBuf> = raw_path
         .map(std::env::split_paths)
@@ -167,6 +170,48 @@ pub fn run_capture(program: &str, args: &[&str]) -> io::Result<String> {
     run_capture_with_path(program, args, std::env::var_os("PATH").as_deref())
 }
 
+fn run_capture_timeout_with_path(
+    program: &str,
+    args: &[&str],
+    timeout_secs: u64,
+    raw_path: Option<&OsStr>,
+) -> io::Result<String> {
+    let (resolved, _) = resolve_program_in(program, raw_path)?;
+    let secs = timeout_secs.max(1).to_string();
+    let out = new_std_command_with_path("timeout", raw_path)?
+        .arg("-k")
+        .arg("2")
+        .arg(&secs)
+        .arg(&resolved)
+        .args(args)
+        .output()?;
+    if !out.status.success() {
+        if matches!(out.status.code(), Some(124 | 137)) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{program} timed out after {secs}s (status: {})", out.status),
+            ));
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(io::Error::other(format!(
+            "{program} exited with {}: {stderr}",
+            out.status
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// Runs an allowlisted bare binary bounded by GNU `timeout -k 2 <secs>` and returns UTF-8 stdout
+/// on exit 0. Maps timeout exit codes (`124`, `137`) to [`io::ErrorKind::TimedOut`].
+pub fn run_capture_timeout(program: &str, args: &[&str], timeout_secs: u64) -> io::Result<String> {
+    run_capture_timeout_with_path(
+        program,
+        args,
+        timeout_secs,
+        std::env::var_os("PATH").as_deref(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,6 +300,45 @@ mod tests {
         assert!(err.to_string().contains("boom"));
         assert!(new_std_command("/bin/true").is_err());
         assert!(run_capture("sh", &[]).is_err());
+    }
+
+    #[test]
+    fn run_capture_timeout_validates_allowlist_forwards_args_and_maps_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("wpctl");
+        make_exec(&target, "#!/bin/sh\necho ok\n");
+        let fake_timeout = tmp.path().join("timeout");
+        make_exec(
+            &fake_timeout,
+            "#!/bin/sh\n\
+             if [ \"$5\" = \"t124\" ]; then exit 124; fi\n\
+             if [ \"$5\" = \"t137\" ]; then exit 137; fi\n\
+             if [ \"$5\" = \"fail\" ]; then echo err >&2; exit 2; fi\n\
+             printf '%s|%s|%s|%s|%s|%s\\n' \"$LC_ALL\" \"$1\" \"$2\" \"$3\" \"$4\" \"$5\"\n",
+        );
+        let raw_path = OsString::from(format!(":.:{}", tmp.path().display()));
+
+        let out = run_capture_timeout_with_path("wpctl", &["status"], 0, Some(&raw_path)).unwrap();
+        assert_eq!(out.trim(), format!("C|-k|2|1|{}|status", target.display()));
+
+        for code in ["t124", "t137"] {
+            let err =
+                run_capture_timeout_with_path("wpctl", &[code], 3, Some(&raw_path)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut, "code={code}");
+        }
+
+        let err =
+            run_capture_timeout_with_path("wpctl", &["fail"], 3, Some(&raw_path)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(err.to_string().contains("err"));
+
+        let err = run_capture_timeout_with_path("sh", &["-c", "echo hi"], 3, Some(&raw_path))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        let err =
+            run_capture_timeout_with_path("/usr/bin/wpctl", &[], 3, Some(&raw_path)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]

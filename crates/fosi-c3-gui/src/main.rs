@@ -21,8 +21,8 @@ use fosi_c3_core::peq::{safe_hardware_preamp_db, worst_case_peak_boost_db};
 use fosi_c3_core::pipewire_hygiene::{
     MODE_MUSIC_HIFI_LABEL, MODE_WORK_CALL_LABEL, SWITCH_UAC1_ONLY_LABEL, SWITCH_UAC2_ONLY_LABEL,
     apply_music_hifi_mode_at, apply_work_call_mode_at, enable_fosi_duplex_profile,
-    remove_pw_hybrid_peq_conf, set_spatial71_mode_safe_at, stage_pipewire_unity,
-    switch_uac_mode_safe_at, tune_pw_allowed_rates,
+    remove_pw_hybrid_peq_conf, stage_pipewire_unity, switch_uac_mode_safe_at,
+    toggle_game_mode_safe_at, tune_pw_allowed_rates,
 };
 use fosi_c3_core::proto::{EqBand, GainMode, GameMode, MAX_SAFE_STEP_UP_HALF_DB, VolumeAtten};
 use fosi_c3_core::update::{
@@ -350,47 +350,30 @@ fn handle_action(action: GuiAction, shared: &Arc<SharedSliderState>) -> String {
             },
             Err(e) => format!("Device error: {e}"),
         },
-        GuiAction::ToggleFps => match open_client() {
-            Ok((_l, mut c)) => match c.game_mode() {
-                Ok(cur) => {
-                    let next = if cur == GameMode::FpsStepSense {
-                        GameMode::Off
-                    } else {
-                        GameMode::FpsStepSense
-                    };
-                    match c.set_game_mode(next, false) {
-                        Ok(()) => {
-                            let _ = write_stamp_atomic(&runtime_dir(), "game");
-                            format!("Game mode: {:?}", next)
-                        }
-                        Err(e) => format!("Game mode error: {e}"),
-                    }
-                }
-                Err(e) => format!("Game mode read error: {e}"),
-            },
-            Err(e) => format!("Device error: {e}"),
-        },
+        GuiAction::ToggleFps => {
+            if shared.switch_busy.swap(true, Ordering::AcqRel) {
+                return "Mode switch already in progress...".into();
+            }
+            let msg = match toggle_game_mode_safe_at(
+                &runtime_dir(),
+                Path::new("/sys/class/hidraw"),
+                GameMode::FpsStepSense,
+                false,
+            ) {
+                Ok(out) => out.message,
+                Err(e) => format!("Game mode error: {e}"),
+            };
+            shared.switch_busy.store(false, Ordering::Release);
+            msg
+        }
         GuiAction::ToggleSpatial71 => {
             if shared.switch_busy.swap(true, Ordering::AcqRel) {
                 return "Mode switch already in progress...".into();
             }
-            let enable = match open_client() {
-                Ok((_l, mut c)) => match c.game_mode() {
-                    Ok(cur) => cur != GameMode::Spatial71,
-                    Err(e) => {
-                        shared.switch_busy.store(false, Ordering::Release);
-                        return format!("Game mode read error: {e}");
-                    }
-                },
-                Err(e) => {
-                    shared.switch_busy.store(false, Ordering::Release);
-                    return format!("Device error: {e}");
-                }
-            };
-            let msg = match set_spatial71_mode_safe_at(
+            let msg = match toggle_game_mode_safe_at(
                 &runtime_dir(),
                 Path::new("/sys/class/hidraw"),
-                enable,
+                GameMode::Spatial71,
                 false,
             ) {
                 Ok(out) => out.message,

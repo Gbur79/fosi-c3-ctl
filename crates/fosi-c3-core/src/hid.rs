@@ -71,9 +71,29 @@ pub enum HidError {
     MultipleDevices(Vec<PathBuf>),
     NoPermission(PathBuf),
     LockBusy(PathBuf),
-    NoValidReply { cmd: u8, attempts: usize },
+    NoValidReply {
+        cmd: u8,
+        attempts: usize,
+    },
     UnsupportedInUac2(&'static str),
     Disconnected,
+    VolumeVerifyMismatch {
+        expected: VolumeAtten,
+        actual: VolumeAtten,
+    },
+    NoCustomEqSlot,
+    GuardedSwitchFailed {
+        op: &'static str,
+        fallbacks_left_muted: Vec<u32>,
+        source: Box<HidError>,
+    },
+}
+
+pub(crate) fn format_unmute_hint(ids: &[u32]) -> String {
+    ids.iter()
+        .map(|id| format!("wpctl set-mute {id} 0"))
+        .collect::<Vec<_>>()
+        .join(" ; ")
 }
 
 impl fmt::Display for HidError {
@@ -104,11 +124,45 @@ impl fmt::Display for HidError {
                 write!(f, "{op} requires UAC 1.0 mode")
             }
             Self::Disconnected => f.write_str("Fosi Audio C3 disconnected during transaction"),
+            Self::VolumeVerifyMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "volume readback mismatch (expected {expected}, got {actual})"
+                )
+            }
+            Self::NoCustomEqSlot => {
+                f.write_str("device exposes no writable custom EQ slot for Work / Call Mode")
+            }
+            Self::GuardedSwitchFailed {
+                op,
+                fallbacks_left_muted,
+                source,
+            } => {
+                write!(f, "{op} failed: {source}")?;
+                if !fallbacks_left_muted.is_empty() {
+                    write!(
+                        f,
+                        " | fallback sink(s) {fallbacks_left_muted:?} left MUTED; restore: {}",
+                        format_unmute_hint(fallbacks_left_muted)
+                    )?;
+                }
+                Ok(())
+            }
         }
     }
 }
 
-impl std::error::Error for HidError {}
+impl std::error::Error for HidError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            Self::Proto(e) => Some(e),
+            Self::Safety(e) => Some(e),
+            Self::GuardedSwitchFailed { source, .. } => Some(source.as_ref()),
+            _ => None,
+        }
+    }
+}
 
 impl From<io::Error> for HidError {
     fn from(e: io::Error) -> Self {
@@ -862,6 +916,27 @@ impl<T: Transport> C3Client<T> {
         Ok(fw)
     }
 
+    fn send_reenum_cmd_once(&mut self, cmd: Cmd, payload: &[u8]) -> Result<UacSwitchAck, HidError> {
+        let pkt = proto::build_packet(cmd, payload)?;
+        self.recorder
+            .record(TraceKind::HidTx, Some(cmd as u8), &pkt, "single-shot");
+        self.transport.write_output(&pkt)?;
+        self.transport.sleep(self.query_wait);
+        match self.transport.get_feature() {
+            Ok(reply) => {
+                self.recorder
+                    .record(TraceKind::HidRx, Some(cmd as u8), &reply, "feature");
+                proto::parse_reply(cmd, &reply)?;
+                Ok(UacSwitchAck::Replied)
+            }
+            Err(HidError::Disconnected) => Ok(UacSwitchAck::DisconnectedAfterWrite),
+            Err(HidError::Io(e)) if Self::is_disconnect_io_error(&e) => {
+                Ok(UacSwitchAck::DisconnectedAfterWrite)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Single-shot `Cmd::SetUacMode (155)` send (`0 = UAC 2.0`, `1 = UAC 1.0`).
     /// Never blindly retries after `write_output` succeeds; tolerates USB disconnect
     /// during `get_feature` so callers can verify via authoritative sysfs re-enumeration.
@@ -871,32 +946,22 @@ impl<T: Transport> C3Client<T> {
         allow_untested_fw: bool,
     ) -> Result<UacSwitchAck, HidError> {
         self.ensure_write_allowed(allow_untested_fw)?;
-        let pkt = proto::build_packet(Cmd::SetUacMode, &[u8::from(uac1)])?;
-        self.recorder.record(
-            TraceKind::HidTx,
-            Some(Cmd::SetUacMode as u8),
-            &pkt,
-            "single-shot",
-        );
-        self.transport.write_output(&pkt)?;
-        self.transport.sleep(self.query_wait);
-        match self.transport.get_feature() {
-            Ok(reply) => {
-                self.recorder.record(
-                    TraceKind::HidRx,
-                    Some(Cmd::SetUacMode as u8),
-                    &reply,
-                    "feature",
-                );
-                proto::parse_reply(Cmd::SetUacMode, &reply)?;
-                Ok(UacSwitchAck::Replied)
-            }
-            Err(HidError::Disconnected) => Ok(UacSwitchAck::DisconnectedAfterWrite),
-            Err(HidError::Io(e)) if Self::is_disconnect_io_error(&e) => {
-                Ok(UacSwitchAck::DisconnectedAfterWrite)
-            }
-            Err(e) => Err(e),
+        self.send_reenum_cmd_once(Cmd::SetUacMode, &[u8::from(uac1)])
+    }
+
+    /// Single-shot `Cmd::SetGameMode (164)` send for re-enumerating `Spatial71` transitions.
+    /// Never blindly retries after `write_output` succeeds; tolerates USB disconnect
+    /// during `get_feature` so callers can verify via re-enumeration and `game_mode()` readback.
+    pub fn send_game_mode_once(
+        &mut self,
+        mode: GameMode,
+        allow_untested_fw: bool,
+    ) -> Result<UacSwitchAck, HidError> {
+        self.ensure_write_allowed(allow_untested_fw)?;
+        if mode != GameMode::Off && self.eq_enabled()? {
+            let _ = self.query_write(Cmd::SetEqEnable, &[0])?;
         }
+        self.send_reenum_cmd_once(Cmd::SetGameMode, &[mode as u8])
     }
 
     pub fn ns_process(&mut self) -> Result<bool, HidError> {
@@ -1661,6 +1726,68 @@ mod tests {
             UacSwitchAck::Replied
         );
         assert_eq!(c3.transport.writes, 1);
+    }
+
+    #[test]
+    fn send_game_mode_once_disables_eq_and_tolerates_disconnect() {
+        let mut mock = MockTransport::new(vec![
+            mk_reply(Cmd::GetEqEnable, &[1]),
+            mk_reply(Cmd::SetEqEnable, &[0]),
+            mk_reply(Cmd::SetGameMode, &[2]),
+        ]);
+        mock.replies.pop_back(); // simulate immediate USB disconnect on get_feature
+        let mut c = C3Client::new(mock);
+        c.cached_fw = Some(FirmwareVersion {
+            major: 1,
+            minor: 6,
+            patch: 1,
+        });
+        assert_eq!(
+            c.send_game_mode_once(GameMode::Spatial71, false).unwrap(),
+            UacSwitchAck::DisconnectedAfterWrite
+        );
+        assert_eq!(c.transport.sent.len(), 3);
+        assert_eq!(c.transport.sent[1][2], Cmd::SetEqEnable as u8);
+        assert_eq!(c.transport.sent[2][2], Cmd::SetGameMode as u8);
+        assert_eq!(c.transport.sent[2][3], GameMode::Spatial71 as u8);
+
+        // Switching to GameMode::Off does NOT query or disable HW EQ first.
+        let mut c_off = C3Client::new(MockTransport::new(vec![mk_reply(Cmd::SetGameMode, &[0])]));
+        c_off.cached_fw = Some(FirmwareVersion {
+            major: 1,
+            minor: 6,
+            patch: 1,
+        });
+        assert_eq!(
+            c_off.send_game_mode_once(GameMode::Off, false).unwrap(),
+            UacSwitchAck::Replied
+        );
+        assert_eq!(c_off.transport.sent.len(), 1);
+        assert_eq!(c_off.transport.sent[0][2], Cmd::SetGameMode as u8);
+
+        let err = HidError::GuardedSwitchFailed {
+            op: "SetGameMode(164)",
+            fallbacks_left_muted: vec![51, 52],
+            source: Box::new(HidError::UnsupportedInUac2("Spatial 7.1")),
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("SetGameMode(164)"));
+        assert!(msg.contains("requires UAC 1.0 mode"));
+        assert!(msg.contains("wpctl set-mute 51 0 ; wpctl set-mute 52 0"));
+        assert!(std::error::Error::source(&err).is_some());
+        assert!(
+            HidError::VolumeVerifyMismatch {
+                expected: VolumeAtten::HalfDb(24),
+                actual: VolumeAtten::HalfDb(10),
+            }
+            .to_string()
+            .contains("readback mismatch")
+        );
+        assert!(
+            HidError::NoCustomEqSlot
+                .to_string()
+                .contains("no writable custom EQ slot")
+        );
     }
 
     #[test]
