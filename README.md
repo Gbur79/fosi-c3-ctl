@@ -36,13 +36,14 @@ fosi-c3 panic
 
 <img width="432" height="88" alt="image" src="https://github.com/user-attachments/assets/12fcf11b-d789-4476-87b9-9d8cc84588b0" />
 
-## Audit Status (`v0.1.1`)
+## Audit Status (`v0.1.2`)
 - **Audited & Hardened:**
+  - `crates/fosi-c3-core/src/hid.rs` & `proto.rs` (lock & stamp symlink/FIFO/UID guards, `O_NOFOLLOW`/char-device hidraw open, `O_CLOEXEC`, bounded sysfs reads, single-write `Set*` commands, `send_game_mode_once`, `panic_safe_drop`, `set_gain(High)` readback, EQ finite/bounds validation, `ProbeOutcome::Error`, structured `HidError` variants, cancellable `StampWatcherHandle`)
+  - `crates/fosi-c3-core/src/pipewire_hygiene.rs`, `exec.rs`, `audio.rs` (timeout-bounded PipeWire/ALSA subprocesses, fail-closed `wpctl status` check, two-phase mute readback & post-settle verification, reported unmute failures, unified guarded UAC & Spatial 7.1 switching, hardware-only sink matching, atomic symlink-safe config writes, dangling-symlink-safe removal, SPA-JSON title sanitization, finite preamp/filter validation)
   - `crates/fosi-c3-tray` (event loop, worker serialization, `switch_busy`/`mic_busy`/`panic_busy`, update-state SSOT merge, child reaping, DBusMenu `_` escaping, error reporting, clean `shutdown().wait()`, unused `libc` removal)
-  - `crates/fosi-c3-core/src/hid.rs` (lock & stamp symlink/FIFO/UID guards, atomic temp creation, `O_CLOEXEC` on `/dev/hidrawN`, cancellable `StampWatcherHandle` with `poll` error break)
   - `crates/fosi-c3-core/src/mic.rs` (`timeout -k 2` bounds, `rate_hz == 0` guard, chunked writes, `EINTR` retry, `SIGTERM` forwarding to `timeout`)
-  - `crates/fosi-c3-gui/src/main.rs` (watcher handle retention only)
-- **Pending Future Audit:** remaining `hid.rs` protocol/transport logic, `pipewire_hygiene.rs`, full `fosi-c3-gui`, `audio.rs`, `doctor.rs`, `peq.rs`, `update.rs`, and `fosi-c3` CLI.
+  - `crates/fosi-c3` CLI & `crates/fosi-c3-gui/src/main.rs` (all entering/leaving Spatial 7.1 transitions routed through guarded helpers, explicit `ProbeOutcome::Error`, watcher handle retention)
+- **Pending Future Audit:** `update.rs`, remaining full `fosi-c3-gui` / `main.slint`, `doctor.rs`, `peq.rs`, and remaining CLI/parser/tooling reviews.
 
 ## License
 MIT

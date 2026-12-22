@@ -1124,7 +1124,7 @@ dependencies = [
 
 [[package]]
 name = "fosi-c3-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libc",
  "serde",
@@ -1134,7 +1134,7 @@ dependencies = [
 
 [[package]]
 name = "fosi-c3-gui"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "fosi-c3-core",
  "libc",
@@ -1144,7 +1144,7 @@ dependencies = [
 
 [[package]]
 name = "fosi-c3-tray"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "fosi-c3-core",
  "ksni",
