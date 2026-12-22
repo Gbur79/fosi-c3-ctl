@@ -819,6 +819,49 @@ fn apply_app_update_view(ui: &MainWindow, view: &AppUpdateView) {
     ui.set_app_update_tooltip(view.tooltip.clone().into());
 }
 
+fn sibling_tray_path(self_exe: &Path) -> Option<PathBuf> {
+    Some(self_exe.parent()?.join("fosi-c3-tray"))
+}
+
+fn should_spawn_tray(no_tray_flag: bool, tray_pids: &[u32], tray_exists: bool) -> bool {
+    !no_tray_flag && tray_pids.is_empty() && tray_exists
+}
+
+fn ensure_tray_running(no_tray_flag: bool) {
+    if no_tray_flag {
+        return;
+    }
+    let Ok(self_exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(tray_bin) = sibling_tray_path(&self_exe) else {
+        return;
+    };
+    let tray_pids = find_own_uid_pids_at(
+        Path::new("/proc"),
+        "fosi-c3-tray",
+        current_euid(),
+        std::process::id(),
+    );
+    if !should_spawn_tray(no_tray_flag, &tray_pids, tray_bin.is_file()) {
+        return;
+    }
+    match fosi_c3_core::exec::new_self_command(&tray_bin) {
+        Ok(mut cmd) => {
+            use std::os::unix::process::CommandExt;
+            use std::process::Stdio;
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0);
+            if let Err(e) = cmd.spawn() {
+                eprintln!("fosi-c3-gui: failed to start fosi-c3-tray: {e}");
+            }
+        }
+        Err(e) => eprintln!("fosi-c3-gui: refusing fosi-c3-tray auto-launch: {e}"),
+    }
+}
+
 fn main() {
     if let Err(msg) = check_not_root(current_euid()) {
         eprintln!("error: fosi-c3-gui: {msg} (root breaks user PipeWire/D-Bus/Wayland sessions)");
@@ -835,6 +878,8 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let no_tray = std::env::args().skip(1).any(|a| a == "--no-tray");
+    ensure_tray_running(no_tray);
 
     let ui = match MainWindow::new() {
         Ok(w) => w,
@@ -1773,5 +1818,18 @@ mod tests {
         assert_eq!(ui.get_mic_label().as_str(), "55% PW");
         assert_eq!(shared.vol_last_hw_raw.load(Ordering::Acquire), 0xAA);
         assert!(!ui.get_peq_clipping());
+    }
+
+    #[test]
+    fn tray_auto_launch_helpers_respect_flag_running_pids_and_sibling_path() {
+        assert_eq!(
+            sibling_tray_path(Path::new("/home/u/.local/bin/fosi-c3-gui")),
+            Some(PathBuf::from("/home/u/.local/bin/fosi-c3-tray"))
+        );
+        assert_eq!(sibling_tray_path(Path::new("/")), None);
+        assert!(should_spawn_tray(false, &[], true));
+        assert!(!should_spawn_tray(true, &[], true));
+        assert!(!should_spawn_tray(false, &[4242], true));
+        assert!(!should_spawn_tray(false, &[], false));
     }
 }
