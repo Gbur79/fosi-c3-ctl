@@ -847,13 +847,200 @@ fn handle_eq(flags: &GlobalFlags) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+fn format_root_warning(euid: u32) -> Option<String> {
+    check_not_root(euid)
+        .err()
+        .map(|msg| format!("warning: fosi-c3: {msg}"))
+}
+
 fn main() {
-    if let Err(msg) = check_not_root(current_euid()) {
-        eprintln!("warning: fosi-c3: {msg}");
+    if let Some(warn) = format_root_warning(current_euid()) {
+        eprintln!("{warn}");
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Err(err) = run(&args) {
         eprintln!("error: {err}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fosi_c3_core::flight::{FlightRecorder, TraceKind};
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_globals_defaults_and_boolean_flags() {
+        let empty = parse_globals(&args(&[])).unwrap();
+        assert!(!empty.json);
+        assert!(!empty.force);
+        assert!(!empty.dry_run);
+        assert!(!empty.allow_untested_fw);
+        assert!(empty.device.is_none());
+        assert!(empty.record_hid.is_none());
+        assert!(empty.target.is_none());
+        assert!(empty.rest.is_empty());
+
+        let parsed = parse_globals(&args(&[
+            "--json",
+            "--force",
+            "--dry-run",
+            "--allow-untested-fw",
+            "status",
+        ]))
+        .unwrap();
+        assert!(parsed.json);
+        assert!(parsed.force);
+        assert!(parsed.dry_run);
+        assert!(parsed.allow_untested_fw);
+        assert_eq!(parsed.rest, vec!["status"]);
+    }
+
+    #[test]
+    fn parse_globals_parses_value_flags_and_preserves_rest() {
+        let parsed = parse_globals(&args(&[
+            "--device",
+            "/dev/hidraw9",
+            "--record-hid",
+            "trace.jsonl",
+            "eq",
+            "import",
+            "--target",
+            "pw-hybrid",
+            "profile.txt",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.device.as_deref(), Some(Path::new("/dev/hidraw9")));
+        assert_eq!(parsed.record_hid.as_deref(), Some(Path::new("trace.jsonl")));
+        assert_eq!(parsed.target.as_deref(), Some("pw-hybrid"));
+        assert_eq!(parsed.rest, vec!["eq", "import", "profile.txt"]);
+    }
+
+    #[test]
+    fn parse_globals_errors_on_missing_flag_values() {
+        assert!(parse_globals(&args(&["--device"])).is_err());
+        assert!(parse_globals(&args(&["--record-hid"])).is_err());
+        assert!(parse_globals(&args(&["--target"])).is_err());
+        assert!(
+            parse_globals(&args(&["--device"]))
+                .err()
+                .unwrap()
+                .contains("--device")
+        );
+        assert!(
+            parse_globals(&args(&["--record-hid"]))
+                .err()
+                .unwrap()
+                .contains("--record-hid")
+        );
+        assert!(
+            parse_globals(&args(&["--target"]))
+                .err()
+                .unwrap()
+                .contains("--target")
+        );
+    }
+
+    #[test]
+    fn parse_vol_arg_handles_mute_and_off_case_insensitive() {
+        let cur = VolumeAtten::HalfDb(40);
+        assert_eq!(parse_vol_arg("mute", cur), Ok(VolumeAtten::Mute));
+        assert_eq!(parse_vol_arg(" MUTE ", cur), Ok(VolumeAtten::Mute));
+        assert_eq!(parse_vol_arg("off", cur), Ok(VolumeAtten::Mute));
+        assert_eq!(parse_vol_arg("Off", cur), Ok(VolumeAtten::Mute));
+    }
+
+    #[test]
+    fn parse_vol_arg_parses_hex_and_rejects_invalid_or_out_of_range() {
+        let cur = VolumeAtten::HalfDb(40);
+        assert_eq!(parse_vol_arg("0x00", cur), Ok(VolumeAtten::HalfDb(0)));
+        assert_eq!(parse_vol_arg("0x64", cur), Ok(VolumeAtten::HalfDb(0x64)));
+        assert_eq!(parse_vol_arg("0xaa", cur), Ok(VolumeAtten::HalfDb(0xAA)));
+        assert_eq!(parse_vol_arg("0XFF", cur), Ok(VolumeAtten::Mute));
+        assert!(parse_vol_arg("0xab", cur).is_err());
+        assert!(parse_vol_arg("0xzz", cur).is_err());
+    }
+
+    #[test]
+    fn parse_vol_arg_parses_db_and_rejects_invalid_or_out_of_range() {
+        let cur = VolumeAtten::HalfDb(40);
+        assert_eq!(parse_vol_arg("0dB", cur), Ok(VolumeAtten::HalfDb(0)));
+        assert_eq!(parse_vol_arg("-12.5db", cur), Ok(VolumeAtten::HalfDb(25)));
+        assert_eq!(parse_vol_arg("-85.0dB", cur), Ok(VolumeAtten::HalfDb(0xAA)));
+        assert!(parse_vol_arg("0.5db", cur).is_err());
+        assert!(parse_vol_arg("-85.5db", cur).is_err());
+        assert!(parse_vol_arg("NaNdb", cur).is_err());
+        assert!(parse_vol_arg("badDB", cur).is_err());
+    }
+
+    #[test]
+    fn parse_vol_arg_parses_relative_steps_from_value_and_mute() {
+        let cur = VolumeAtten::HalfDb(40);
+        assert_eq!(parse_vol_arg("+4", cur), Ok(VolumeAtten::HalfDb(36)));
+        assert_eq!(parse_vol_arg("-4", cur), Ok(VolumeAtten::HalfDb(44)));
+        assert_eq!(
+            parse_vol_arg("+1", VolumeAtten::Mute),
+            Ok(VolumeAtten::HalfDb(0xAA))
+        );
+        assert_eq!(
+            parse_vol_arg("-10", VolumeAtten::HalfDb(0xA8)),
+            Ok(VolumeAtten::Mute)
+        );
+        assert!(parse_vol_arg("+bad", cur).is_err());
+        assert!(parse_vol_arg("-bad", cur).is_err());
+    }
+
+    #[test]
+    fn parse_vol_arg_parses_decimal_raw_and_boundaries() {
+        let cur = VolumeAtten::HalfDb(40);
+        assert_eq!(parse_vol_arg("0", cur), Ok(VolumeAtten::HalfDb(0)));
+        assert_eq!(parse_vol_arg("170", cur), Ok(VolumeAtten::HalfDb(170)));
+        assert_eq!(parse_vol_arg("255", cur), Ok(VolumeAtten::Mute));
+        assert!(parse_vol_arg("171", cur).is_err());
+        assert!(parse_vol_arg("256", cur).is_err());
+        assert!(parse_vol_arg("abc", cur).is_err());
+    }
+
+    #[test]
+    fn format_root_warning_warns_only_for_euid_zero() {
+        let warn = format_root_warning(0).expect("euid=0 must warn");
+        assert!(warn.starts_with("warning: fosi-c3:"));
+        assert!(warn.contains("euid=0"));
+        assert!(format_root_warning(1000).is_none());
+    }
+
+    #[test]
+    fn run_help_variants_and_empty_args_succeed() {
+        for argv in [&[][..], &["-h"][..], &["--help"][..], &["help"][..]] {
+            assert!(run(&args(argv)).is_ok(), "help failed for {argv:?}");
+        }
+    }
+
+    #[test]
+    fn run_rejects_unknown_command_and_missing_required_args() {
+        assert!(run(&args(&["no-such-cmd"])).is_err());
+        assert!(run(&args(&["uac", "set"])).is_err());
+        assert!(run(&args(&["uac", "set", "3"])).is_err());
+        assert!(run(&args(&["mode"])).is_err());
+        assert!(run(&args(&["mode", "invalid"])).is_err());
+        assert!(run(&args(&["pipewire", "invalid"])).is_err());
+        assert!(run(&args(&["dump-trace"])).is_err());
+        assert!(run(&args(&["mic-check", "--secs"])).is_err());
+        assert!(run(&args(&["mic-check", "--bogus"])).is_err());
+    }
+
+    #[test]
+    fn run_dump_trace_reads_jsonl_fixture_in_text_and_json_modes() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let mut rec = FlightRecorder::new(4);
+        rec.record(TraceKind::HidTx, Some(0x01), &[0x01, 0x02], "probe");
+        rec.dump_jsonl(tmp.path()).unwrap();
+        let path_str = tmp.path().to_str().unwrap();
+        assert!(run(&args(&["dump-trace", path_str])).is_ok());
+        assert!(run(&args(&["--json", "dump-trace", path_str])).is_ok());
     }
 }

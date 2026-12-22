@@ -171,6 +171,7 @@ if (( (run_cov || run_cov_diff) && ! mutants_only )); then
         if (( ${#cov_args[@]} == 0 )); then printf 'COV_DIFF: SKIP (no crate .rs or manifest changes)\n'
         else run_step "llvm-cov-diff" env "${cov_env[@]}" timeout -k 10 "$test_timeout_secs" cargo llvm-cov "${cov_args[@]}" --locked --offline --summary-only; fi
     fi
+    (( ! quiet )) || { grep -E '^TOTAL[[:space:]]' "$log" | tail -n 1 || true; }
 fi
 
 if (( run_mutants )); then

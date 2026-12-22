@@ -1520,4 +1520,237 @@ mod tests {
         assert!(!send_sigterm_if_valid(0));
         assert!(!send_sigterm_if_valid(u32::MAX));
     }
+
+    fn gui_test_pw(
+        source_available: bool,
+        source_volume: Option<f64>,
+    ) -> fosi_c3_core::audio::PipeWireSnapshot {
+        fosi_c3_core::audio::PipeWireSnapshot {
+            clock_rate: Some(48_000),
+            allowed_rates: vec![48_000],
+            quantum: Some(1024),
+            sinks: vec![],
+            fosi_sink_id: None,
+            default_sink_is_fosi: false,
+            default_source_present: source_available,
+            fosi_source_present: source_available,
+            fosi_source_id: source_available.then_some(42),
+            fosi_source_volume: source_volume,
+            fosi_source_muted: false,
+            has_user_peq_conf: false,
+            has_user_rates_conf: false,
+        }
+    }
+
+    fn gui_test_status(uac_name: &str, muted: bool, vol: VolumeAtten) -> DeviceStatus {
+        use fosi_c3_core::proto::{
+            EqPresetCount, EqPresetMeta, FirmwareVersion, LedInfo, LedStatus, SampleFormat, UacMode,
+        };
+        DeviceStatus {
+            device_path: PathBuf::from("/dev/hidraw0"),
+            vendor_id: 0x152A,
+            product_id: 0x8977,
+            firmware: FirmwareVersion {
+                major: 1,
+                minor: 6,
+                patch: 1,
+            },
+            write_certified: true,
+            uac_mode: UacMode {
+                index: if uac_name.contains('1') { 1 } else { 0 },
+                name: uac_name.into(),
+            },
+            uac_modes_available: vec![],
+            sample_format: SampleFormat {
+                rate_hz: 48_000,
+                format_code: 0,
+            },
+            volume: vol,
+            muted,
+            gain: GainMode::High,
+            game_mode: GameMode::FpsStepSense,
+            eq_enabled: true,
+            eq_count: EqPresetCount {
+                total: 15,
+                predefined: 13,
+            },
+            active_preset: EqPresetMeta {
+                index: 13,
+                preamp_db: 0,
+                name: "user 1".into(),
+                readonly: false,
+            },
+            led_info: LedInfo {
+                index: 0,
+                name: "Main".into(),
+            },
+            led_enabled: true,
+            led_status: LedStatus {
+                index: 0,
+                mode: 0,
+                raw_rgb: [0, 0, 0],
+            },
+            ns_process: Some(true),
+        }
+    }
+
+    fn ensure_headless_platform() {
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+        use slint::platform::{Platform, PlatformError, WindowAdapter};
+
+        struct HeadlessPlatform;
+        impl Platform for HeadlessPlatform {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+                let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+                window.set_size(slint::PhysicalSize::new(880, 584));
+                Ok(window)
+            }
+        }
+
+        // `GLOBAL_CONTEXT` is thread_local! in Slint 1.19+; never guard with process-wide Once.
+        let _ = slint::platform::set_platform(Box::new(HeadlessPlatform));
+    }
+
+    #[test]
+    fn headless_slint_apply_snapshot_and_update_view_bind_state() {
+        use fosi_c3_core::doctor::{AdviceCategory, DiagnosticItem};
+        use fosi_c3_core::proto::FilterType;
+        use slint::Model;
+
+        ensure_headless_platform();
+        let ui = MainWindow::new().expect("headless MainWindow creation");
+
+        assert!(!ui.get_connected());
+        assert_eq!(ui.get_uac_label().as_str(), "OFFLINE");
+        assert!(!ui.get_app_update_clickable());
+
+        let shared = SharedSliderState::new();
+        let band = EqBand {
+            index: 0,
+            filter_type: FilterType::Peak,
+            freq_hz: 1000.0,
+            q: 1.0,
+            bandwidth: 1.0,
+            gain_db: 6.0,
+        };
+        let connected = Snapshot {
+            status: Some(gui_test_status("UAC1.0", false, VolumeAtten::HalfDb(20))),
+            bands: vec![band],
+            hw_params_text: "S24_LE 48000 Hz".into(),
+            fosi_source_available: true,
+            fosi_source_volume: Some(0.75),
+            report: DoctorReport {
+                schema_version: 1,
+                grade: "B".into(),
+                calls_grade: "A".into(),
+                music_grade: "B".into(),
+                items: vec![DiagnosticItem {
+                    id: "double_attenuation".into(),
+                    category: AdviceCategory::System,
+                    severity: Severity::Warn,
+                    title: "Double attenuation".into(),
+                    detail: "Lower HW volume first".into(),
+                    fix_hint: Some("Stage unity".into()),
+                }],
+            },
+            banner: "Connected".into(),
+            vol_cap_warning: true,
+            stale_busy: false,
+        };
+        apply_snapshot(&ui, connected, &shared);
+
+        assert!(ui.get_connected());
+        assert!(ui.get_is_uac1());
+        assert_eq!(ui.get_uac_label().as_str(), "UAC 1.0");
+        assert_eq!(ui.get_hw_params_label().as_str(), "S24_LE 48000 Hz");
+        assert_eq!(ui.get_calls_grade().as_str(), "A");
+        assert_eq!(ui.get_music_grade().as_str(), "B");
+        assert_eq!(ui.get_status_banner().as_str(), "Connected");
+        assert!(ui.get_vol_cap_warning());
+        assert_eq!(ui.get_vol_db_label().as_str(), "-10.0 dB");
+        assert!(ui.get_fosi_source_available());
+        assert_eq!(ui.get_mic_label().as_str(), "75% PW");
+        assert!(ui.get_nr_available());
+        assert!(ui.get_nr_enabled());
+        assert!(ui.get_high_gain());
+        assert!(ui.get_eq_enabled());
+        assert!(ui.get_fps_active());
+        assert!(ui.get_peq_clipping());
+        assert_eq!(ui.get_warn_count(), 1);
+        assert_eq!(ui.get_diagnostics().row_count(), 1);
+        let row = ui.get_diagnostics().row_data(0).expect("diag row 0");
+        assert!(row.fixable);
+        assert_eq!(row.fix_label.as_str(), "Stage Unity");
+        assert_eq!(ui.get_peq_bands().row_count(), 1);
+        assert_eq!(ui.get_peq_image().size().width, PLOT_WIDTH as u32);
+        assert_eq!(ui.get_peq_image().size().height, PLOT_HEIGHT as u32);
+
+        let update_view = format_app_update_view(
+            "0.1.0",
+            Some("v0.2.0"),
+            Some("https://github.com/example/fosi-c3-ctl/releases/tag/v0.2.0"),
+            InstallOrigin::Standalone,
+        );
+        apply_app_update_view(&ui, &update_view);
+        assert_eq!(ui.get_app_version_label(), update_view.chip_label.as_str());
+        assert_eq!(ui.get_app_update_clickable(), update_view.clickable);
+        assert_eq!(ui.get_app_update_tooltip(), update_view.tooltip.as_str());
+
+        let offline = resolve_snapshot_from_probe(
+            None,
+            ProbeOutcome::Ok {
+                status: None,
+                bands: vec![],
+                holders: vec![],
+            },
+            "stream closed".into(),
+            true,
+            None,
+            &gui_test_pw(false, None),
+            String::new(),
+        );
+        apply_snapshot(&ui, offline, &shared);
+        assert!(!ui.get_connected());
+        assert_eq!(ui.get_uac_label().as_str(), "OFFLINE");
+        assert!(!ui.get_fosi_source_available());
+    }
+
+    #[test]
+    fn headless_slint_respects_drag_locks_muted_accent_and_switch_busy() {
+        ensure_headless_platform();
+        let ui = MainWindow::new().expect("headless MainWindow creation");
+        let shared = SharedSliderState::new();
+        shared.vol_drag_active.store(true, Ordering::Release);
+        shared.mic_drag_active.store(true, Ordering::Release);
+        shared.switch_busy.store(true, Ordering::Release);
+        ui.set_vol_db_label("-33.0 dB".into());
+        ui.set_mic_label("55% PW".into());
+
+        let snap = Snapshot {
+            status: Some(gui_test_status("UAC2.0", true, VolumeAtten::Mute)),
+            bands: vec![],
+            hw_params_text: "S32_LE 96000 Hz".into(),
+            fosi_source_available: false,
+            fosi_source_volume: None,
+            report: DoctorReport {
+                schema_version: 1,
+                grade: "A".into(),
+                calls_grade: "A".into(),
+                music_grade: "A".into(),
+                items: vec![],
+            },
+            banner: String::new(),
+            vol_cap_warning: false,
+            stale_busy: false,
+        };
+        apply_snapshot(&ui, snap, &shared);
+
+        assert!(ui.get_switch_busy());
+        assert!(ui.get_muted());
+        assert_eq!(ui.get_accent_color(), Color::from_rgb_u8(0xEF, 0x44, 0x44));
+        assert_eq!(ui.get_vol_db_label().as_str(), "-33.0 dB");
+        assert_eq!(ui.get_mic_label().as_str(), "55% PW");
+        assert_eq!(shared.vol_last_hw_raw.load(Ordering::Acquire), 0xAA);
+        assert!(!ui.get_peq_clipping());
+    }
 }

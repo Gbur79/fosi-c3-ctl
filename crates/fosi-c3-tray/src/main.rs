@@ -999,4 +999,270 @@ mod tests {
         assert!(slot.lock().unwrap().is_none());
         reap_child_slot(&slot);
     }
+
+    #[test]
+    fn menu_switch_busy_disables_mode_and_uac_items_and_wiring_sends_actions() {
+        let (tx_busy, _rx_busy) = mpsc::channel();
+        let tray_busy = FosiTray {
+            state: TrayState {
+                status: Some(sample_status("UAC1.0", false)),
+                hw_params_label: "idle".into(),
+                report: DoctorReport {
+                    schema_version: 1,
+                    grade: "A".into(),
+                    calls_grade: "A".into(),
+                    music_grade: "A".into(),
+                    items: vec![],
+                },
+                stale_busy: false,
+                app_latest_tag: None,
+                app_release_url: None,
+            },
+            action_tx: tx_busy,
+            switch_busy: Arc::new(AtomicBool::new(true)),
+        };
+        for target_label in [
+            MODE_WORK_CALL_LABEL,
+            MODE_MUSIC_HIFI_LABEL,
+            SWITCH_UAC2_ONLY_LABEL,
+        ] {
+            let item = tray_busy
+                .menu()
+                .into_iter()
+                .find_map(|m| match m {
+                    MenuItem::Standard(s) if s.label == target_label => Some(s),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing menu item {target_label}"));
+            assert!(!item.enabled, "{target_label} must be disabled when busy");
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let mut tray = FosiTray {
+            state: tray_busy.state.clone(),
+            action_tx: tx,
+            switch_busy: Arc::new(AtomicBool::new(false)),
+        };
+        let mut items = tray.menu();
+        let click_std = |items: &mut [MenuItem<FosiTray>], target: &mut FosiTray, label: &str| {
+            let item = items
+                .iter_mut()
+                .find_map(|m| match m {
+                    MenuItem::Standard(s) if s.label == label => Some(s),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing standard item {label}"));
+            assert!(item.enabled, "{label} should be enabled");
+            (item.activate)(target);
+        };
+        let click_chk = |items: &mut [MenuItem<FosiTray>], target: &mut FosiTray, label: &str| {
+            let item = items
+                .iter_mut()
+                .find_map(|m| match m {
+                    MenuItem::Checkmark(c) if c.label == label => Some(c),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing checkmark item {label}"));
+            (item.activate)(target);
+        };
+
+        click_chk(&mut items, &mut tray, "Mute");
+        assert!(matches!(rx.try_recv(), Ok(TrayAction::ToggleMute)));
+        click_chk(&mut items, &mut tray, "High Gain");
+        assert!(matches!(rx.try_recv(), Ok(TrayAction::ToggleGain)));
+        click_chk(&mut items, &mut tray, "EQ (CLASIC)");
+        assert!(matches!(rx.try_recv(), Ok(TrayAction::ToggleEq)));
+        click_chk(&mut items, &mut tray, "StepSense FPS");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(TrayAction::SetGameMode(GameMode::FpsStepSense))
+        ));
+        click_chk(&mut items, &mut tray, "Main LED");
+        assert!(matches!(rx.try_recv(), Ok(TrayAction::ToggleLed)));
+        click_std(&mut items, &mut tray, MODE_WORK_CALL_LABEL);
+        assert!(matches!(rx.try_recv(), Ok(TrayAction::WorkCallMode)));
+        click_std(&mut items, &mut tray, MODE_MUSIC_HIFI_LABEL);
+        assert!(matches!(rx.try_recv(), Ok(TrayAction::MusicHiFiMode)));
+        click_std(&mut items, &mut tray, SWITCH_UAC2_ONLY_LABEL);
+        assert!(matches!(rx.try_recv(), Ok(TrayAction::SwitchUac(false))));
+        click_std(&mut items, &mut tray, "Open SPIDER S Panel…");
+        assert!(matches!(rx.try_recv(), Ok(TrayAction::OpenGui)));
+        click_std(&mut items, &mut tray, "Safe Drop (-50 dB)");
+        assert!(matches!(rx.try_recv(), Ok(TrayAction::Panic)));
+        click_std(&mut items, &mut tray, "Refresh");
+        assert!(matches!(rx.try_recv(), Ok(TrayAction::Refresh)));
+        click_std(&mut items, &mut tray, "Quit");
+        assert!(matches!(rx.try_recv(), Ok(TrayAction::Quit)));
+    }
+
+    #[test]
+    fn menu_wires_advisor_fix_items_and_escapes_underscores() {
+        use fosi_c3_core::doctor::{AdviceCategory, DiagnosticItem};
+
+        let (tx, rx) = mpsc::channel();
+        let mut tray = FosiTray {
+            state: TrayState {
+                status: Some(sample_status("UAC1.0", false)),
+                hw_params_label: "S32_LE 96000 Hz".into(),
+                report: DoctorReport {
+                    schema_version: 1,
+                    grade: "D".into(),
+                    calls_grade: "D".into(),
+                    music_grade: "C".into(),
+                    items: vec![
+                        DiagnosticItem {
+                            id: "uac1_mic_hidden_by_profile".into(),
+                            category: AdviceCategory::Calls,
+                            severity: Severity::Warn,
+                            title: "Mic hidden".into(),
+                            detail: "d".into(),
+                            fix_hint: None,
+                        },
+                        DiagnosticItem {
+                            id: "pw_allowed_rates".into(),
+                            category: AdviceCategory::Music,
+                            severity: Severity::Warn,
+                            title: "Rates".into(),
+                            detail: "d".into(),
+                            fix_hint: None,
+                        },
+                        DiagnosticItem {
+                            id: "double_attenuation".into(),
+                            category: AdviceCategory::System,
+                            severity: Severity::Critical,
+                            title: "Unity".into(),
+                            detail: "d".into(),
+                            fix_hint: None,
+                        },
+                        DiagnosticItem {
+                            id: "double_eq".into(),
+                            category: AdviceCategory::Music,
+                            severity: Severity::Warn,
+                            title: "Double EQ".into(),
+                            detail: "d".into(),
+                            fix_hint: None,
+                        },
+                        DiagnosticItem {
+                            id: "info_only".into(),
+                            category: AdviceCategory::System,
+                            severity: Severity::Warn,
+                            title: "Manual check".into(),
+                            detail: "d".into(),
+                            fix_hint: None,
+                        },
+                    ],
+                },
+                stale_busy: false,
+                app_latest_tag: None,
+                app_release_url: None,
+            },
+            action_tx: tx,
+            switch_busy: Arc::new(AtomicBool::new(false)),
+        };
+
+        let mut items = tray.menu();
+        let header_has_escaped = items.iter().any(|m| match m {
+            MenuItem::Standard(s) => s.label.contains("S32__LE 96000 Hz") && !s.enabled,
+            _ => false,
+        });
+        assert!(
+            header_has_escaped,
+            "DBusMenu mnemonic underscore must be doubled"
+        );
+
+        let expected = [
+            ("* Fix: Mic hidden", TrayAction::EnableDuplex),
+            ("* Fix: Rates", TrayAction::TuneRates),
+            ("! Fix: Unity", TrayAction::StageUnity),
+            ("* Fix: Double EQ", TrayAction::DisableEq),
+        ];
+        for (label, want) in expected {
+            let item = items
+                .iter_mut()
+                .find_map(|m| match m {
+                    MenuItem::Standard(s) if s.label == label => Some(s),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing fix item {label}"));
+            assert!(item.enabled);
+            (item.activate)(&mut tray);
+            let got = rx.try_recv().expect("expected TrayAction");
+            assert_eq!(std::mem::discriminant(&got), std::mem::discriminant(&want));
+        }
+
+        let manual = items
+            .iter()
+            .find_map(|m| match m {
+                MenuItem::Standard(s) if s.label == "* Manual check" => Some(s),
+                _ => None,
+            })
+            .expect("missing unfixable advisor item");
+        assert!(!manual.enabled);
+    }
+
+    #[test]
+    fn tray_status_icon_and_activate_callbacks_match_state() {
+        let (tx, rx) = mpsc::channel();
+        let make_tray = |status: Option<DeviceStatus>, calls: &str, music: &str| FosiTray {
+            state: TrayState {
+                status,
+                hw_params_label: "idle".into(),
+                report: DoctorReport {
+                    schema_version: 1,
+                    grade: "A".into(),
+                    calls_grade: calls.into(),
+                    music_grade: music.into(),
+                    items: vec![],
+                },
+                stale_busy: false,
+                app_latest_tag: None,
+                app_release_url: None,
+            },
+            action_tx: tx.clone(),
+            switch_busy: Arc::new(AtomicBool::new(false)),
+        };
+
+        let mut disconnected = make_tray(None, "D", "A");
+        assert_eq!(disconnected.id(), "fosi-c3-tray");
+        assert_eq!(disconnected.category(), Category::Hardware);
+        assert_eq!(disconnected.status(), Status::NeedsAttention);
+        assert!(disconnected.icon_name().is_empty());
+        assert!(!disconnected.icon_pixmap().is_empty());
+        disconnected.activate(0, 0);
+        assert!(matches!(rx.try_recv(), Ok(TrayAction::OpenGui)));
+        disconnected.secondary_activate(0, 0);
+        assert!(matches!(rx.try_recv(), Ok(TrayAction::Panic)));
+
+        let muted = make_tray(Some(sample_status("UAC2.0", true)), "A", "D");
+        assert_eq!(muted.status(), Status::NeedsAttention);
+        assert!(!muted.icon_pixmap().is_empty());
+
+        let uac1 = make_tray(Some(sample_status("UAC1.0", false)), "A", "B");
+        assert_eq!(uac1.status(), Status::Active);
+        assert!(!uac1.icon_pixmap().is_empty());
+
+        let uac2 = make_tray(Some(sample_status("UAC2.0", false)), "B", "A");
+        assert_eq!(uac2.status(), Status::Active);
+        assert!(!uac2.icon_pixmap().is_empty());
+    }
+
+    #[test]
+    fn handle_action_quit_refresh_switch_busy_guard_and_root_guard() {
+        let busy = Arc::new(AtomicBool::new(false));
+        assert!(handle_action(TrayAction::Refresh, &busy));
+        assert!(!handle_action(TrayAction::Quit, &busy));
+
+        // When switch_busy is already set, mode/UAC switches must short-circuit without clearing it.
+        busy.store(true, Ordering::Release);
+        assert!(handle_action(TrayAction::SwitchUac(true), &busy));
+        assert!(busy.load(Ordering::Acquire));
+        assert!(handle_action(TrayAction::WorkCallMode, &busy));
+        assert!(busy.load(Ordering::Acquire));
+        assert!(handle_action(TrayAction::MusicHiFiMode, &busy));
+        assert!(busy.load(Ordering::Acquire));
+
+        let err = check_not_root(0).expect_err("euid=0 must be rejected");
+        assert!(err.contains("euid=0"));
+        assert!(check_not_root(1000).is_ok());
+    }
 }
