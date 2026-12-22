@@ -170,12 +170,39 @@ pub fn mic_test_hint(is_uac1: bool, fosi_source_available: bool) -> &'static str
     }
 }
 
+pub const MIC_MAX_DURATION_SECS: u64 = 10;
+pub const MIC_TIMEOUT_GRACE_SECS: u64 = 5;
+
+/// Computes the hard subprocess timeout for `record_s16le_stereo_ram`.
+pub fn record_timeout_secs(secs: u64) -> u64 {
+    secs.clamp(1, MIC_MAX_DURATION_SECS) + MIC_TIMEOUT_GRACE_SECS
+}
+
+/// Computes the hard subprocess timeout for `playback_s16le_stereo_ram`.
+pub fn playback_timeout_secs(sample_count: usize, rate_hz: u32) -> u64 {
+    let frames = (sample_count / 2) as u64;
+    let rate = u64::from(rate_hz.max(1));
+    let secs = frames.div_ceil(rate).clamp(1, MIC_MAX_DURATION_SECS);
+    secs + MIC_TIMEOUT_GRACE_SECS
+}
+
 /// Records `secs` seconds strictly into RAM via `pw-record` (zero disk writes, 100% private).
 pub fn record_s16le_stereo_ram(secs: u64, rate_hz: u32) -> io::Result<Vec<i16>> {
-    let clamped = secs.clamp(1, 10);
+    if rate_hz == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "sample rate must be > 0",
+        ));
+    }
+    let clamped = secs.clamp(1, MIC_MAX_DURATION_SECS);
+    let timeout_arg = record_timeout_secs(clamped).to_string();
     let target_bytes = (clamped as usize) * (rate_hz as usize) * 2 * 2; // stereo i16
-    let mut child = new_std_command("pw-record")?
+    let mut child = new_std_command("timeout")?
         .args([
+            "-k",
+            "2",
+            &timeout_arg,
+            "pw-record",
             "--format",
             "s16",
             "--rate",
@@ -189,19 +216,41 @@ pub fn record_s16le_stereo_ram(secs: u64, rate_hz: u32) -> io::Result<Vec<i16>> 
         .spawn()?;
 
     let mut raw = Vec::with_capacity(target_bytes);
+    let mut read_err = None;
     if let Some(mut stdout) = child.stdout.take() {
         let mut buf = [0u8; 4096];
         while raw.len() < target_bytes {
             let need = (target_bytes - raw.len()).min(buf.len());
-            let n = stdout.read(&mut buf[..need])?;
-            if n == 0 {
-                break;
+            match stdout.read(&mut buf[..need]) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    read_err = Some(e);
+                    break;
+                }
             }
-            raw.extend_from_slice(&buf[..n]);
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    let reached_target = raw.len() >= target_bytes;
+    if (reached_target || read_err.is_some())
+        && let Ok(pid) = libc::pid_t::try_from(child.id())
+        && pid > 0
+    {
+        // Send SIGTERM (not SIGKILL via Child::kill) so GNU `timeout -k 2` forwards
+        // termination to `pw-record` and reaps it cleanly instead of orphaning it.
+        // SAFETY: `child` has not been waited yet, so `pid` is live and cannot be recycled.
+        let _ = unsafe { libc::kill(pid, libc::SIGTERM) };
+    }
+    let status = child.wait()?;
+    if let Some(e) = read_err {
+        return Err(e);
+    }
+    if !reached_target && !status.success() {
+        return Err(io::Error::other(format!(
+            "pw-record failed or timed out (status: {status})"
+        )));
+    }
 
     let mut samples = Vec::with_capacity(raw.len() / 2);
     for chunk in raw.chunks_exact(2) {
@@ -212,8 +261,22 @@ pub fn record_s16le_stereo_ram(secs: u64, rate_hz: u32) -> io::Result<Vec<i16>> 
 
 /// Plays recorded RAM samples back through PipeWire default sink (`--hear`).
 pub fn playback_s16le_stereo_ram(samples: &[i16], rate_hz: u32) -> io::Result<()> {
-    let mut child = new_std_command("pw-play")?
+    if rate_hz == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "sample rate must be > 0",
+        ));
+    }
+    if samples.is_empty() {
+        return Ok(());
+    }
+    let timeout_arg = playback_timeout_secs(samples.len(), rate_hz).to_string();
+    let mut child = new_std_command("timeout")?
         .args([
+            "-k",
+            "2",
+            &timeout_arg,
+            "pw-play",
             "--format",
             "s16",
             "--rate",
@@ -225,12 +288,29 @@ pub fn playback_s16le_stereo_ram(samples: &[i16], rate_hz: u32) -> io::Result<()
         .stdin(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
+    let mut write_err = None;
     if let Some(mut stdin) = child.stdin.take() {
-        for &s in samples {
-            stdin.write_all(&s.to_le_bytes())?;
+        let mut buf = Vec::with_capacity(2048);
+        for chunk in samples.chunks(1024) {
+            buf.clear();
+            for &s in chunk {
+                buf.extend_from_slice(&s.to_le_bytes());
+            }
+            if let Err(e) = stdin.write_all(&buf) {
+                write_err = Some(e);
+                break;
+            }
         }
     }
-    let _ = child.wait()?;
+    let status = child.wait()?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "pw-play failed or timed out (status: {status})"
+        )));
+    }
+    if let Some(e) = write_err {
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -291,5 +371,26 @@ mod tests {
         assert!(mic_test_hint(true, false).contains("Duplex"));
         assert!(mic_test_hint(false, false).contains("UAC 2.0"));
         assert!(mic_test_hint(false, true).contains("UAC 2.0"));
+    }
+
+    #[test]
+    fn mic_timeouts_and_zero_rate_validation() {
+        assert_eq!(record_timeout_secs(0), 6);
+        assert_eq!(record_timeout_secs(3), 8);
+        assert_eq!(record_timeout_secs(99), 15);
+        assert_eq!(playback_timeout_secs(0, 48_000), 6);
+        assert_eq!(playback_timeout_secs(48_000 * 2 * 3, 48_000), 8);
+        assert_eq!(playback_timeout_secs(48_000 * 2 * 30, 48_000), 15);
+        assert_eq!(playback_timeout_secs(2, 0), 6);
+        assert_eq!(playback_timeout_secs(100, 0), 15);
+        assert_eq!(
+            record_s16le_stereo_ram(1, 0).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            playback_s16le_stereo_ram(&[0, 0], 0).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(playback_s16le_stereo_ram(&[], 48_000).is_ok());
     }
 }

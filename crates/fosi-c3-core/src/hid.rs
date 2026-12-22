@@ -12,6 +12,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Linux `_IOWR('H', 0x07, 64)` = `0xC040_4807`.
@@ -248,32 +249,33 @@ pub fn check_not_root(euid: u32) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn open_lock_file_nofollow(path: &Path, uid: u32) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("unsafe lock file ownership/type at {}", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
 impl SingleInstanceLock {
     pub fn try_acquire(dir: &Path, name: &str) -> SingleInstanceOutcome {
         let uid = current_euid();
         let path = dir.join(format!("{name}-{uid}.lock"));
-        let file = match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&path)
-        {
+        let file = match open_lock_file_nofollow(&path, uid) {
             Ok(f) => f,
             Err(e) => return SingleInstanceOutcome::Error(e),
         };
-        match file.metadata() {
-            Ok(meta) if meta.is_file() && meta.uid() == uid => {}
-            Ok(_) => {
-                return SingleInstanceOutcome::Error(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("unsafe lock file ownership/type at {}", path.display()),
-                ));
-            }
-            Err(e) => return SingleInstanceOutcome::Error(e),
-        }
         // SAFETY: `file` owns a valid open fd for the duration of this call; flock takes an integer fd and flags.
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         match check_posix_rc(rc) {
@@ -293,13 +295,7 @@ pub struct RuntimeLock {
 impl RuntimeLock {
     pub fn acquire(dir: &Path, timeout: Duration) -> Result<Self, HidError> {
         let path = dir.join("fosi-c3.lock");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&path)?;
+        let file = open_lock_file_nofollow(&path, current_euid())?;
 
         let deadline = Instant::now() + timeout;
         loop {
@@ -321,27 +317,62 @@ impl RuntimeLock {
 
 /// Atomically updates `$XDG_RUNTIME_DIR/fosi-c3.stamp` to notify `inotify` watchers (`fosi-c3-tray`).
 pub const STAMP_FILENAME: &str = "fosi-c3.stamp";
+static STAMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn create_stamp_temp_file(path: &Path, uid: u32) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != uid {
+        let _ = fs::remove_file(path);
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("unsafe stamp temp file at {}", path.display()),
+        ));
+    }
+    Ok(file)
+}
 
 pub fn write_stamp_atomic(dir: &Path, op: &str) -> io::Result<()> {
-    let ts = SystemTime::now()
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
+        .unwrap_or_default();
+    let ts_ms = now.as_millis();
+    let ts_nanos = now.as_nanos();
     let pid = std::process::id();
-    let payload = format!("ts={ts}\npid={pid}\nop={op}\n");
-    let tmp = dir.join(format!(".{STAMP_FILENAME}.{pid}"));
+    let uid = current_euid();
+    let payload = format!("ts={ts_ms}\npid={pid}\nop={op}\n");
     let final_path = dir.join(STAMP_FILENAME);
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    f.write_all(payload.as_bytes())?;
-    f.sync_data()?;
-    drop(f);
-    fs::rename(&tmp, &final_path)?;
-    Ok(())
+    let mut last_err = None;
+    for _ in 0..4 {
+        let seq = STAMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".{STAMP_FILENAME}.{pid}.{ts_nanos}.{seq}"));
+        let mut f = match create_stamp_temp_file(&tmp, uid) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let res = (|| -> io::Result<()> {
+            f.write_all(payload.as_bytes())?;
+            f.sync_data()?;
+            drop(f);
+            fs::rename(&tmp, &final_path)?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        return Ok(());
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "stamp collision")))
 }
 
 /// Checks whether a raw Linux `inotify` read buffer contains an event whose NUL-trimmed
@@ -374,50 +405,153 @@ pub fn inotify_buf_mentions_stamp(buf: &[u8], stamp_name: &str) -> bool {
     false
 }
 
+/// Handle that wakes and joins the background `inotify` stamp watcher cleanly on `stop()`/`Drop`.
+pub struct StampWatcherHandle {
+    wake_wr: Option<OwnedFd>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StampWatcherHandle {
+    fn empty() -> Self {
+        Self {
+            wake_wr: None,
+            thread: None,
+        }
+    }
+
+    /// Signals the watcher thread to stop immediately and joins it.
+    pub fn stop(&mut self) {
+        if let Some(wr) = self.wake_wr.take() {
+            let byte = [1u8];
+            // SAFETY: `wr` is a valid open write end of our wakeup pipe; writing 1 byte wakes `poll()`.
+            let _ = unsafe { libc::write(wr.as_raw_fd(), byte.as_ptr().cast(), byte.len()) };
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for StampWatcherHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// Spawns a lightweight background `inotify` watcher for `fosi-c3.stamp` updates in `dir`.
-/// Invokes `on_stamp()` on every matching event; stops cleanly when it returns `false`.
-pub fn spawn_stamp_watcher<F>(dir: PathBuf, mut on_stamp: F)
+/// Invokes `on_stamp()` on every matching event; stops cleanly when it returns `false`
+/// or when the returned [`StampWatcherHandle`] is stopped/dropped.
+pub fn spawn_stamp_watcher<F>(dir: PathBuf, mut on_stamp: F) -> StampWatcherHandle
 where
     F: FnMut() -> bool + Send + 'static,
 {
     let _ = fs::create_dir_all(&dir);
-    std::thread::spawn(move || {
-        let Ok(c_dir) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else {
-            return;
-        };
-        // SAFETY: inotify_init1 takes a bitmask flag and returns a new fd or -1.
-        let Ok(fd) = check_posix_rc(unsafe { libc::inotify_init1(libc::IN_CLOEXEC) }) else {
-            return;
-        };
-        // SAFETY: `fd` is a valid open inotify fd and `c_dir` is a valid NUL-terminated CString alive during the call.
-        let wd = check_posix_rc(unsafe {
-            libc::inotify_add_watch(fd, c_dir.as_ptr(), libc::IN_MOVED_TO | libc::IN_CLOSE_WRITE)
-        });
-        if wd.is_err() {
-            // SAFETY: `fd` is exclusively owned by this thread and closed once on this error path.
-            unsafe { libc::close(fd) };
-            return;
-        }
-        let mut buf = [0u8; 4096];
-        loop {
-            // SAFETY: `fd` is valid and `buf` is a live writable buffer of length `buf.len()`.
-            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-            if n < 0 {
-                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+    let mut pipe_fds = [0 as libc::c_int; 2];
+    // SAFETY: `pipe_fds` points to 2 writable `c_int` slots; flags are valid POSIX pipe2 flags.
+    if let Err(e) = check_posix_rc(unsafe {
+        libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK)
+    }) {
+        eprintln!("fosi-c3: stamp watcher pipe2 failed: {e}");
+        return StampWatcherHandle::empty();
+    }
+    // SAFETY: `pipe2` succeeded and returned two distinct owned fds.
+    let (wake_rd, wake_wr) = unsafe {
+        (
+            OwnedFd::from_raw_fd(pipe_fds[0]),
+            OwnedFd::from_raw_fd(pipe_fds[1]),
+        )
+    };
+    let handle = match std::thread::Builder::new()
+        .name("stamp-watcher".into())
+        .spawn(move || {
+            let Ok(c_dir) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else {
+                return;
+            };
+            // SAFETY: inotify_init1 takes a bitmask flag and returns a new fd or -1.
+            let Ok(raw_fd) = check_posix_rc(unsafe { libc::inotify_init1(libc::IN_CLOEXEC) })
+            else {
+                eprintln!(
+                    "fosi-c3: stamp watcher inotify_init1 failed: {}",
+                    io::Error::last_os_error()
+                );
+                return;
+            };
+            // SAFETY: `check_posix_rc` verified `raw_fd >= 0`; ownership transfers to `OwnedFd`.
+            let inotify_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+            // SAFETY: `inotify_fd` is valid and `c_dir` is a valid NUL-terminated CString alive during the call.
+            if let Err(e) = check_posix_rc(unsafe {
+                libc::inotify_add_watch(
+                    inotify_fd.as_raw_fd(),
+                    c_dir.as_ptr(),
+                    libc::IN_MOVED_TO | libc::IN_CLOSE_WRITE,
+                )
+            }) {
+                eprintln!("fosi-c3: stamp watcher inotify_add_watch failed: {e}");
+                return;
+            }
+            let mut poll_fds = [
+                libc::pollfd {
+                    fd: inotify_fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake_rd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let mut buf = [0u8; 4096];
+            loop {
+                poll_fds[0].revents = 0;
+                poll_fds[1].revents = 0;
+                // SAFETY: `poll_fds` contains 2 valid open descriptors for the duration of this call.
+                let prc = unsafe {
+                    libc::poll(poll_fds.as_mut_ptr(), poll_fds.len() as libc::nfds_t, -1)
+                };
+                if prc < 0 {
+                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if poll_fds[1].revents != 0 {
+                    break;
+                }
+                if (poll_fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                    break;
+                }
+                if (poll_fds[0].revents & libc::POLLIN) == 0 {
                     continue;
                 }
-                break;
+                // SAFETY: `inotify_fd` is valid and `buf` is a live writable buffer of length `buf.len()`.
+                let n = unsafe {
+                    libc::read(inotify_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
+                };
+                if n < 0 {
+                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if n == 0 {
+                    break;
+                }
+                if inotify_buf_mentions_stamp(&buf[..n as usize], STAMP_FILENAME) && !on_stamp() {
+                    break;
+                }
             }
-            if n == 0 {
-                break;
-            }
-            if inotify_buf_mentions_stamp(&buf[..n as usize], STAMP_FILENAME) && !on_stamp() {
-                break;
-            }
+        }) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("fosi-c3: stamp watcher spawn failed: {e}");
+            return StampWatcherHandle::empty();
         }
-        // SAFETY: `fd` is exclusively owned by this thread and closed once on exit.
-        unsafe { libc::close(fd) };
-    });
+    };
+    StampWatcherHandle {
+        wake_wr: Some(wake_wr),
+        thread: Some(handle),
+    }
 }
 
 /// Low-level transport abstraction enabling 100% hermetic unit tests.
@@ -441,7 +575,12 @@ impl LinuxHidTransport {
                 HidError::Io(io::Error::new(io::ErrorKind::InvalidInput, "nul in path"))
             })?;
         // SAFETY: `c_path` is a valid NUL-terminated CString alive during the call; flags do not include O_CREAT.
-        let raw_fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
+        let raw_fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
         let fd = match check_posix_rc(raw_fd) {
             // SAFETY: `check_posix_rc` verified `valid >= 0`, and ownership transfers exclusively to `OwnedFd`.
             Ok(valid) => unsafe { OwnedFd::from_raw_fd(valid) },
@@ -1518,5 +1657,52 @@ mod tests {
         assert!(check_not_root(1000).is_ok());
         assert!(check_not_root(65534).is_ok());
         assert_eq!(current_euid(), unsafe { libc::geteuid() });
+    }
+
+    #[test]
+    fn lock_and_stamp_reject_symlinks_and_watcher_stops_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target.file");
+        fs::write(&target, b"keep").unwrap();
+
+        // RuntimeLock and SingleInstanceLock must refuse symlinks (O_NOFOLLOW).
+        let runtime_link = tmp.path().join("fosi-c3.lock");
+        std::os::unix::fs::symlink(&target, &runtime_link).unwrap();
+        assert!(RuntimeLock::acquire(tmp.path(), Duration::from_millis(50)).is_err());
+
+        let uid = current_euid();
+        let single_link = tmp.path().join(format!("fosi-sym-{uid}.lock"));
+        std::os::unix::fs::symlink(&target, &single_link).unwrap();
+        assert!(matches!(
+            SingleInstanceLock::try_acquire(tmp.path(), "fosi-sym"),
+            SingleInstanceOutcome::Error(_)
+        ));
+
+        // Stamp temp creator must refuse pre-existing symlink or file (create_new + O_NOFOLLOW).
+        let tmp_link = tmp.path().join("stamp.tmp.link");
+        std::os::unix::fs::symlink(&target, &tmp_link).unwrap();
+        assert!(create_stamp_temp_file(&tmp_link, uid).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+
+        // Stamp watcher observes a stamp event and exits promptly when dropped (no extra event needed).
+        let watch_dir = tmp.path().join("watch");
+        fs::create_dir_all(&watch_dir).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut watcher = spawn_stamp_watcher(watch_dir.clone(), move || {
+            let _ = tx.send(());
+            true
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        write_stamp_atomic(&watch_dir, "ping").unwrap();
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("expected stamp watcher event");
+        let start = Instant::now();
+        watcher.stop();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "stamp watcher stop() must wake immediately"
+        );
+        // Second stop() is a safe no-op.
+        watcher.stop();
     }
 }

@@ -9,6 +9,7 @@ Provides a CLI (`fosi-c3`), system tray (`fosi-c3-tray`), and desktop GUI (`fosi
 - Audio Quality Advisor & diagnostics (`fosi-c3 doctor`)
 - Work/Music mode presets with PipeWire profile and volume hygiene
 - Safety guards: hardware volume jump protection, `panic` safe drop (-50 dB), UAC switch mute guard, no DAC firmware flashing
+- Non-blocking tray daemon with serialized worker queue, fast-path safe drop, bounded mic-test timeouts, and symlink-safe runtime lock/stamp files
 - Local udev rule (`packaging/65-fosi-c3-uaccess.rules`) and desktop entry
 
 ## Requirements

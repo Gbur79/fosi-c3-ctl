@@ -957,7 +957,7 @@ fn main() {
 
     let (tx, rx) = mpsc::channel::<GuiAction>();
     let watch_tx = tx.clone();
-    spawn_stamp_watcher(runtime_dir(), move || {
+    let _stamp_watcher = spawn_stamp_watcher(runtime_dir(), move || {
         watch_tx.send(GuiAction::Refresh).is_ok()
     });
     let shared = Arc::new(SharedSliderState::new());

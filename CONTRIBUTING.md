@@ -41,6 +41,7 @@ Targeted options supported by `dev-tools/verify-rust.sh`:
 - **Zero-GL GUI:** `fosi-c3-gui` uses the Slint software renderer exclusively; never enable GL/Vulkan/GBM backends or features.
 - **Zero-Root Execution:** `fosi-c3-gui` and `fosi-c3-tray` refuse to run as `euid=0` because root breaks user PipeWire/D-Bus/Wayland sessions. The `fosi-c3` CLI warns when run as root so users can run diagnostics before installing `packaging/65-fosi-c3-uaccess.rules`.
 - **Hardware Safety:** Preserve ear-safety volume jump limits, safe-drop (`panic`) defaults, and UAC mode-switch mute guards. Never add DAC firmware-flashing or DFU commands.
+- **IPC, Process & Subprocess Hygiene:** Keep runtime locks and atomic stamp files symlink-safe (`O_NOFOLLOW | O_CLOEXEC`, `is_file() && uid == euid`, `create_new` for stamp temps), open `/dev/hidrawN` with `O_CLOEXEC`, retain `StampWatcherHandle` for clean shutdown, reap spawned children non-blockingly, escape `_` (`__`) in dynamic DBusMenu labels, and bound PipeWire `pw-record`/`pw-play` calls with `timeout -k 2`.
 - **No Personal Data / OPSEC:** Never commit hardcoded home directory paths, local IP addresses, hostnames, hardware serials, or internal planning/audit documents. `dev-tools/lint-universalism.sh` enforces these rules automatically.
 
 ## Testing Guidelines
