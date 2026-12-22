@@ -106,7 +106,7 @@ run_step() {
 }
 
 if (( ! mutants_only )); then
-    run_step "shellcheck" shellcheck -S warning dev-tools/verify-rust.sh dev-tools/check-deps.sh dev-tools/test-verify-rust.sh
+    run_step "shellcheck" shellcheck -S warning dev-tools/verify-rust.sh dev-tools/check-deps.sh dev-tools/test-verify-rust.sh dev-tools/install-local.sh
     run_step "fmt" cargo fmt --all -- --check
     run_step "clippy" cargo clippy --workspace --all-targets --locked --offline -- -D warnings
     run_step "test" timeout -k 10 "$test_timeout_secs" cargo test --workspace --locked --offline

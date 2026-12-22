@@ -18,7 +18,7 @@ Provides a CLI (`fosi-c3`), system tray (`fosi-c3-tray`), and desktop GUI (`fosi
 
 ## Build & Install
 ```bash
-cargo build --release --locked --workspace
+./dev-tools/install-local.sh --desktop-shortcut
 sudo cp packaging/65-fosi-c3-uaccess.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
