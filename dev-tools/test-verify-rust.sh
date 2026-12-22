@@ -69,7 +69,7 @@ printf 'pub mod extra;\npub fn b() -> i32 {\n    2\n}\n' > "$r1/crates/fosi-b/sr
 git -C "$r1" add crates/fosi-b/src/lib.rs && git -C "$r1" commit -qm mod_extra
 printf 'pub fn extra(x: i32) -> i32 { x + 1 }\n' > "$r1/crates/fosi-b/src/extra.rs"
 printf 'pub fn skip() {}\n' > "$r1/crates/fosi-b/src/skip.rs.orig"
-out=$(bash "$r1/dev-tools/verify-rust.sh" --mutants-list 2>&1)
+out=$(NO_COLOR=1 CARGO_TERM_COLOR=never bash "$r1/dev-tools/verify-rust.sh" --mutants-list 2>&1)
 [[ "$out" == *"extra.rs"* && "$out" == *"replace extra"* && "$out" != *"skip.rs.orig"* ]] && ok || bad "untracked_mutants_list" "$out"
 
 # 5. Quiet-mode failure log preservation + dynamic shellcheck discovery (SC2034 warning)
