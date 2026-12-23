@@ -57,10 +57,31 @@ pub enum Cmd {
     SetGameMode = 164,
     GetGameMode = 165,
     GetFirmwareVersion = 166,
+    // NOTE: 167/168 (FPS_XMOS_GAME_SELECT) collide with OTA START/DATA (`NO-OTA-COLLISION-001`)
+    // and are permanently excluded from `Cmd`.
+    // Phase 2 reserved opcodes (omitted until CRUD/write guards are implemented):
+    //   183 SetFpsEqMode, 185 SetFpsEqBand, 187 SetFpsEqModeName,
+    //   198 SetFpsPreGain, 200 SetGameConfig, 201 GetGameConfig.
+    SetInputSource = 176,
+    /// TODO(live-verify): WebHID groups `muteSwitch` (177/178) under Microphone alongside
+    /// `nsProcess` (193/194) and `listenSwitch` (179/180), and polls 178 500ms after
+    /// `setListenSwitch(0)`. Verify mic-vs-output mute live before renaming `muted`.
     SetMuteSwitch = 177,
     GetMuteSwitch = 178,
+    SetListenSwitch = 179,
+    GetListenSwitch = 180,
+    SetFpsModuleEnable = 181,
+    GetFpsModuleEnable = 182,
+    GetFpsEqMode = 184,
+    GetFpsEqBand = 186,
+    GetFpsEqModeName = 188,
+    SetFpsDrcMode = 189,
+    GetFpsDrcMode = 190,
     SetNsProcess = 193,
     GetNsProcess = 194,
+    SetNsVoiceMode = 195,
+    GetNsVoiceMode = 196,
+    GetFpsPreGain = 199,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,6 +244,11 @@ impl FirmwareVersion {
         (self.major, self.minor) >= (1, 5)
     }
 
+    /// True if firmware supports the FW 1.6+ 5-level DRC and 35-slot (20 custom) FPS PEQ layout.
+    pub fn supports_game_config_v16(self) -> bool {
+        (self.major, self.minor) >= (1, 6)
+    }
+
     /// True if firmware supports 24-bit/48 kHz in UAC 1.0 (introduced in FW 1.3.13).
     pub fn supports_uac1_24bit(self) -> bool {
         (self.major, self.minor, self.patch) >= (1, 3, 13)
@@ -267,11 +293,193 @@ pub fn preset_display_name(raw: &str) -> &str {
         "猎杀对决" => "Hunt: Showdown",
         "三角洲行动" => "Delta Force",
         "无畏契约" => "VALORANT",
+        "COD使命召唤" => "Call of Duty",
+        "3A 游戏通用" => "3A Game General",
         "user 1" => "Custom 1",
         "user 2" => "Custom 2",
         "user3" => "Custom 3",
         other => other,
     }
+}
+
+pub const FPS_EQ_BANDS: usize = 10;
+
+/// Maximum Blast Suppression (`FPS_DRC_MODE` 189/190) level for the given firmware.
+/// Returns `None` on FW `< 1.5` so level `0` (20%) is never confused with "unsupported".
+pub fn max_drc_level(fw: FirmwareVersion) -> Option<u8> {
+    if !fw.supports_fps_bank_v15() {
+        None
+    } else if fw.supports_game_config_v16() {
+        Some(4)
+    } else {
+        Some(1)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FpsEqLayout {
+    pub total_count: u8,
+    pub custom_count: u8,
+    pub predefined_start: u8,
+}
+
+/// Returns the 10-band FPS PEQ slot layout (`25` on FW 1.5.x, `35` on FW `>= 1.6.0`).
+pub fn fps_eq_layout(fw: FirmwareVersion) -> Option<FpsEqLayout> {
+    if !fw.supports_fps_bank_v15() {
+        None
+    } else if fw.supports_game_config_v16() {
+        Some(FpsEqLayout {
+            total_count: 35,
+            custom_count: 20,
+            predefined_start: 20,
+        })
+    } else {
+        Some(FpsEqLayout {
+            total_count: 25,
+            custom_count: 10,
+            predefined_start: 10,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InputSource {
+    Usb = 0,
+    Opt = 1,
+    Coax = 2,
+}
+
+impl InputSource {
+    pub fn from_wire(b: u8) -> Result<Self, ProtoError> {
+        match b {
+            0 => Ok(Self::Usb),
+            1 => Ok(Self::Opt),
+            2 => Ok(Self::Coax),
+            other => Err(ProtoError::InvalidInputSource(other)),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Usb => "usb",
+            Self::Opt => "opt",
+            Self::Coax => "coax",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VoiceMode {
+    Original = 0,
+    Cartoon = 1,
+    Female = 2,
+    Male = 3,
+    Monster = 4,
+}
+
+impl VoiceMode {
+    pub fn from_wire(b: u8) -> Result<Self, ProtoError> {
+        match b {
+            0 => Ok(Self::Original),
+            1 => Ok(Self::Cartoon),
+            2 => Ok(Self::Female),
+            3 => Ok(Self::Male),
+            4 => Ok(Self::Monster),
+            other => Err(ProtoError::InvalidVoiceMode(other)),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Original => "original",
+            Self::Cartoon => "cartoon",
+            Self::Female => "female",
+            Self::Male => "male",
+            Self::Monster => "monster",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FpsModuleEnable {
+    pub drc: bool,
+    pub fps: bool,
+    pub eq: bool,
+}
+
+impl FpsModuleEnable {
+    pub const fn all_off() -> Self {
+        Self {
+            drc: false,
+            fps: false,
+            eq: false,
+        }
+    }
+
+    pub fn from_wire(bytes: &[u8]) -> Result<Self, ProtoError> {
+        if bytes.len() < 3 {
+            return Err(ProtoError::ShortReply {
+                cmd: Cmd::GetFpsModuleEnable as u8,
+                got: bytes.len(),
+                need: 3,
+            });
+        }
+        Ok(Self {
+            drc: bytes[0] != 0,
+            fps: bytes[1] != 0,
+            eq: bytes[2] != 0,
+        })
+    }
+
+    pub const fn to_wire(self) -> [u8; 3] {
+        [self.drc as u8, self.fps as u8, self.eq as u8]
+    }
+}
+
+/// Filter type for the FW 1.5+/1.6+ 10-band FPS PEQ engine (`185`/`186`).
+/// `0..=2` verified live on FW 1.6.2 slot 34 (`voice`); `3..=6` accepted by WebHID without
+/// live-verified C3 labels, so preserved honestly as `Other(code)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FpsEqFilterType {
+    Peaking,
+    LowShelf,
+    HighShelf,
+    Other(u8),
+}
+
+impl FpsEqFilterType {
+    pub fn from_wire(b: u8) -> Result<Self, ProtoError> {
+        match b {
+            0 => Ok(Self::Peaking),
+            1 => Ok(Self::LowShelf),
+            2 => Ok(Self::HighShelf),
+            3..=6 => Ok(Self::Other(b)),
+            other => Err(ProtoError::InvalidFpsFilterType(other)),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Peaking => "PK",
+            Self::LowShelf => "LS",
+            Self::HighShelf => "HS",
+            Self::Other(3) => "T3",
+            Self::Other(4) => "T4",
+            Self::Other(5) => "T5",
+            Self::Other(_) => "T6",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FpsEqBand {
+    pub band: u8,
+    pub mode: u8,
+    pub enabled: bool,
+    pub filter_type: FpsEqFilterType,
+    pub freq_hz: f32,
+    pub q: f32,
+    pub gain_db: f32,
 }
 
 impl fmt::Display for FirmwareVersion {
@@ -479,6 +687,13 @@ pub enum ProtoError {
     InvalidFilterType(u8),
     InvalidBandCount { got: usize, max: usize },
     InvalidEqBand(String),
+    InvalidInputSource(u8),
+    InvalidVoiceMode(u8),
+    InvalidDrcMode { level: u8, max: u8 },
+    InvalidFpsFilterType(u8),
+    InvalidFpsEqSlot { slot: u8, max: u8 },
+    InvalidFpsEqBand(String),
+    EchoMismatch { cmd: u8, expected: u8, got: u8 },
 }
 
 impl fmt::Display for ProtoError {
@@ -510,6 +725,31 @@ impl fmt::Display for ProtoError {
                 write!(f, "too many EQ bands: got {got}, max {max}")
             }
             Self::InvalidEqBand(detail) => write!(f, "invalid EQ band: {detail}"),
+            Self::InvalidInputSource(v) => {
+                write!(
+                    f,
+                    "unknown input source byte: {v} (allowed 0=usb, 1=opt, 2=coax)"
+                )
+            }
+            Self::InvalidVoiceMode(v) => {
+                write!(f, "unknown voice mode byte: {v} (allowed 0..=4)")
+            }
+            Self::InvalidDrcMode { level, max } => {
+                write!(f, "invalid Blast Suppression DRC level {level} (max {max})")
+            }
+            Self::InvalidFpsFilterType(v) => {
+                write!(f, "unknown FPS PEQ filter type byte: {v} (allowed 0..=6)")
+            }
+            Self::InvalidFpsEqSlot { slot, max } => {
+                write!(f, "invalid FPS PEQ slot {slot} (valid 0..{max})")
+            }
+            Self::InvalidFpsEqBand(detail) => write!(f, "invalid FPS PEQ band: {detail}"),
+            Self::EchoMismatch { cmd, expected, got } => {
+                write!(
+                    f,
+                    "echo mismatch for cmd 0x{cmd:02x}: expected {expected}, got {got}"
+                )
+            }
         }
     }
 }
@@ -1052,5 +1292,111 @@ mod tests {
                 .to_string()
                 .contains("bad")
         );
+    }
+
+    #[test]
+    fn fw162_enums_layouts_and_error_formatting() {
+        let fw14 = FirmwareVersion {
+            major: 1,
+            minor: 4,
+            patch: 7,
+        };
+        let fw15 = FirmwareVersion {
+            major: 1,
+            minor: 5,
+            patch: 13,
+        };
+        let fw16 = FirmwareVersion {
+            major: 1,
+            minor: 6,
+            patch: 2,
+        };
+        assert!(!fw14.supports_game_config_v16());
+        assert!(!fw15.supports_game_config_v16());
+        assert!(fw16.supports_game_config_v16());
+
+        assert_eq!(max_drc_level(fw14), None);
+        assert_eq!(max_drc_level(fw15), Some(1));
+        assert_eq!(max_drc_level(fw16), Some(4));
+
+        assert_eq!(fps_eq_layout(fw14), None);
+        assert_eq!(
+            fps_eq_layout(fw15),
+            Some(FpsEqLayout {
+                total_count: 25,
+                custom_count: 10,
+                predefined_start: 10,
+            })
+        );
+        assert_eq!(
+            fps_eq_layout(fw16),
+            Some(FpsEqLayout {
+                total_count: 35,
+                custom_count: 20,
+                predefined_start: 20,
+            })
+        );
+
+        assert_eq!(InputSource::from_wire(0).unwrap().label(), "usb");
+        assert_eq!(InputSource::from_wire(1).unwrap().label(), "opt");
+        assert_eq!(InputSource::from_wire(2).unwrap().label(), "coax");
+        assert!(matches!(
+            InputSource::from_wire(3),
+            Err(ProtoError::InvalidInputSource(3))
+        ));
+
+        for (b, lbl) in [
+            (0, "original"),
+            (1, "cartoon"),
+            (2, "female"),
+            (3, "male"),
+            (4, "monster"),
+        ] {
+            assert_eq!(VoiceMode::from_wire(b).unwrap().label(), lbl);
+        }
+        assert!(matches!(
+            VoiceMode::from_wire(5),
+            Err(ProtoError::InvalidVoiceMode(5))
+        ));
+
+        let m = FpsModuleEnable::from_wire(&[1, 0, 1]).unwrap();
+        assert_eq!(m.to_wire(), [1, 0, 1]);
+        assert_eq!(FpsModuleEnable::all_off().to_wire(), [0, 0, 0]);
+        assert!(matches!(
+            FpsModuleEnable::from_wire(&[1, 0]),
+            Err(ProtoError::ShortReply {
+                got: 2,
+                need: 3,
+                ..
+            })
+        ));
+
+        assert_eq!(FpsEqFilterType::from_wire(0).unwrap().label(), "PK");
+        assert_eq!(FpsEqFilterType::from_wire(1).unwrap().label(), "LS");
+        assert_eq!(FpsEqFilterType::from_wire(2).unwrap().label(), "HS");
+        assert_eq!(FpsEqFilterType::from_wire(3).unwrap().label(), "T3");
+        assert_eq!(FpsEqFilterType::from_wire(6).unwrap().label(), "T6");
+        assert!(matches!(
+            FpsEqFilterType::from_wire(7),
+            Err(ProtoError::InvalidFpsFilterType(7))
+        ));
+
+        assert_eq!(preset_display_name("COD使命召唤"), "Call of Duty");
+        assert_eq!(preset_display_name("3A 游戏通用"), "3A Game General");
+        for e in [
+            ProtoError::InvalidInputSource(3),
+            ProtoError::InvalidVoiceMode(5),
+            ProtoError::InvalidDrcMode { level: 5, max: 4 },
+            ProtoError::InvalidFpsFilterType(7),
+            ProtoError::InvalidFpsEqSlot { slot: 35, max: 35 },
+            ProtoError::InvalidFpsEqBand("NaN".into()),
+            ProtoError::EchoMismatch {
+                cmd: 186,
+                expected: 1,
+                got: 2,
+            },
+        ] {
+            assert!(!e.to_string().is_empty());
+        }
     }
 }

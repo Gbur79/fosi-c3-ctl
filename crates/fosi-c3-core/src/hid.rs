@@ -1,8 +1,9 @@
 use crate::flight::{FlightRecorder, TraceKind};
 use crate::proto::{
-    self, Capabilities, Cmd, EqBand, EqPresetCount, EqPresetMeta, FirmwareVersion, GainMode,
-    GameMode, LedInfo, LedStatus, ProtoError, REPORT_ID, SafetyError, SampleFormat, UacMode,
-    VolumeAtten, WIRE_LEN,
+    self, Capabilities, Cmd, EqBand, EqPresetCount, EqPresetMeta, FPS_EQ_BANDS, FirmwareVersion,
+    FpsEqBand, FpsEqFilterType, FpsModuleEnable, GainMode, GameMode, InputSource, LedInfo,
+    LedStatus, ProtoError, REPORT_ID, SafetyError, SampleFormat, UacMode, VoiceMode, VolumeAtten,
+    WIRE_LEN,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -54,6 +55,14 @@ pub struct DeviceStatus {
     pub led_status: LedStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ns_process: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_switch: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ns_voice_mode: Option<VoiceMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps_module_enable: Option<FpsModuleEnable>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps_drc_mode: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -986,6 +995,179 @@ impl<T: Transport> C3Client<T> {
         self.ns_process()
     }
 
+    fn ensure_fw15_uac1_write(
+        &mut self,
+        allow_untested_fw: bool,
+        feature: &'static str,
+    ) -> Result<FirmwareVersion, HidError> {
+        let fw = self.ensure_write_allowed(allow_untested_fw)?;
+        if !fw.supports_fps_bank_v15() {
+            return Err(HidError::Safety(SafetyError::UntestedFirmware(fw)));
+        }
+        if !self.current_uac_mode()?.is_uac1() {
+            return Err(HidError::UnsupportedInUac2(feature));
+        }
+        Ok(fw)
+    }
+
+    /// Reads Mic Monitor / Sidetone (`GET_LISTEN_SWITCH` = 180).
+    pub fn listen_switch(&mut self) -> Result<bool, HidError> {
+        let d = self.query(Cmd::GetListenSwitch, &[])?;
+        let val = *d.first().ok_or(ProtoError::ShortReply {
+            cmd: Cmd::GetListenSwitch as u8,
+            got: 0,
+            need: 1,
+        })?;
+        Ok(val != 0)
+    }
+
+    /// Sets Mic Monitor / Sidetone (`SET_LISTEN_SWITCH` = 179) with readback verification.
+    /// Note: WebHID polls `GET_MUTE_SWITCH` (178) 500ms after turning monitor off because the
+    /// firmware may couple monitor/mute state internally.
+    pub fn set_listen_switch(
+        &mut self,
+        on: bool,
+        allow_untested_fw: bool,
+    ) -> Result<bool, HidError> {
+        let _fw = self.ensure_fw15_uac1_write(allow_untested_fw, "Mic Monitor (FW 179)")?;
+        let _ = self.query_write(Cmd::SetListenSwitch, &[u8::from(on)])?;
+        self.listen_switch()
+    }
+
+    /// Reads Voice Change mode (`GET_NS_VOICE_MODE` = 196).
+    pub fn ns_voice_mode(&mut self) -> Result<VoiceMode, HidError> {
+        let d = self.query(Cmd::GetNsVoiceMode, &[])?;
+        let raw = *d.first().ok_or(ProtoError::ShortReply {
+            cmd: Cmd::GetNsVoiceMode as u8,
+            got: 0,
+            need: 1,
+        })?;
+        Ok(VoiceMode::from_wire(raw)?)
+    }
+
+    /// Sets Voice Change mode (`SET_NS_VOICE_MODE` = 195) with readback verification.
+    pub fn set_ns_voice_mode(
+        &mut self,
+        mode: VoiceMode,
+        allow_untested_fw: bool,
+    ) -> Result<VoiceMode, HidError> {
+        let _fw = self.ensure_fw15_uac1_write(allow_untested_fw, "Voice Change (FW 195)")?;
+        let _ = self.query_write(Cmd::SetNsVoiceMode, &[mode as u8])?;
+        self.ns_voice_mode()
+    }
+
+    /// Reads independent FPS DSP module enables (`GET_FPS_MODULE_ENABLE` = 182): `[drc, fps, eq]`.
+    pub fn fps_module_enable(&mut self) -> Result<FpsModuleEnable, HidError> {
+        let d = self.query(Cmd::GetFpsModuleEnable, &[])?;
+        Ok(FpsModuleEnable::from_wire(&d)?)
+    }
+
+    /// Sets independent FPS DSP module enables (`SET_FPS_MODULE_ENABLE` = 181).
+    pub fn set_fps_module_enable(
+        &mut self,
+        flags: FpsModuleEnable,
+        allow_untested_fw: bool,
+    ) -> Result<FpsModuleEnable, HidError> {
+        let _fw = self.ensure_fw15_uac1_write(allow_untested_fw, "FPS Module Enable (FW 181)")?;
+        let _ = self.query_write(Cmd::SetFpsModuleEnable, &flags.to_wire())?;
+        self.fps_module_enable()
+    }
+
+    /// Reads Blast Suppression DRC level (`GET_FPS_DRC_MODE` = 190).
+    pub fn fps_drc_mode(&mut self) -> Result<u8, HidError> {
+        let d = self.query(Cmd::GetFpsDrcMode, &[])?;
+        let raw = *d.first().ok_or(ProtoError::ShortReply {
+            cmd: Cmd::GetFpsDrcMode as u8,
+            got: 0,
+            need: 1,
+        })?;
+        Ok(raw)
+    }
+
+    /// Sets Blast Suppression DRC level (`SET_FPS_DRC_MODE` = 189), bounded by `max_drc_level(fw)`.
+    pub fn set_fps_drc_mode(&mut self, level: u8, allow_untested_fw: bool) -> Result<u8, HidError> {
+        let fw =
+            self.ensure_fw15_uac1_write(allow_untested_fw, "Blast Suppression DRC (FW 189)")?;
+        let max =
+            proto::max_drc_level(fw).ok_or(HidError::Safety(SafetyError::UntestedFirmware(fw)))?;
+        if level > max {
+            return Err(ProtoError::InvalidDrcMode { level, max }.into());
+        }
+        let _ = self.query_write(Cmd::SetFpsDrcMode, &[level])?;
+        self.fps_drc_mode()
+    }
+
+    /// Write-only input source switch (`SET_INPUT_SOURCE` = 176: `0=USB, 1=OPT, 2=COAX`).
+    /// No `GET` opcode exists; switching away from `USB` cuts host audio.
+    pub fn set_input_source(
+        &mut self,
+        src: InputSource,
+        allow_untested_fw: bool,
+    ) -> Result<(), HidError> {
+        let fw = self.ensure_write_allowed(allow_untested_fw)?;
+        if !fw.supports_fps_bank_v15() {
+            return Err(HidError::Safety(SafetyError::UntestedFirmware(fw)));
+        }
+        let _ = self.query_write(Cmd::SetInputSource, &[src as u8])?;
+        Ok(())
+    }
+
+    fn ensure_valid_fps_slot(&mut self, slot: u8) -> Result<FirmwareVersion, HidError> {
+        let fw = match self.cached_fw {
+            Some(f) => f,
+            None => self.firmware_version()?,
+        };
+        let layout =
+            proto::fps_eq_layout(fw).ok_or(HidError::Safety(SafetyError::UntestedFirmware(fw)))?;
+        if slot >= layout.total_count {
+            return Err(ProtoError::InvalidFpsEqSlot {
+                slot,
+                max: layout.total_count,
+            }
+            .into());
+        }
+        Ok(fw)
+    }
+
+    /// Read-only active 10-band FPS PEQ slot index (`GET_FPS_EQ_MODE` = 184).
+    pub fn fps_eq_mode(&mut self) -> Result<u8, HidError> {
+        let d = self.query(Cmd::GetFpsEqMode, &[])?;
+        Ok(*d.first().ok_or(ProtoError::ShortReply {
+            cmd: Cmd::GetFpsEqMode as u8,
+            got: 0,
+            need: 1,
+        })?)
+    }
+
+    /// Read-only 10-band FPS PEQ preset name (`GET_FPS_EQ_MODE_NAME` = 188).
+    /// Slices at the first NUL byte and uses lossy UTF-8 decoding for 16-byte CJK names.
+    pub fn fps_eq_mode_name(&mut self, slot: u8) -> Result<String, HidError> {
+        self.ensure_valid_fps_slot(slot)?;
+        let d = self.query(Cmd::GetFpsEqModeName, &[slot])?;
+        Ok(parse_fps_eq_mode_name(&d, slot)?)
+    }
+
+    /// Read-only 10-band FPS PEQ pre-gain in dB (`GET_FPS_PRE_GAIN` = 199).
+    pub fn fps_eq_pre_gain(&mut self, slot: u8) -> Result<f32, HidError> {
+        self.ensure_valid_fps_slot(slot)?;
+        let d = self.query(Cmd::GetFpsPreGain, &[slot])?;
+        Ok(parse_fps_eq_pre_gain(&d, slot)?)
+    }
+
+    /// Read-only 10-band FPS PEQ band (`GET_FPS_EQ_BAND` = 186).
+    pub fn fps_eq_band(&mut self, band: u8, slot: u8) -> Result<FpsEqBand, HidError> {
+        if usize::from(band) >= FPS_EQ_BANDS {
+            return Err(ProtoError::InvalidFpsEqBand(format!(
+                "band {band} out of range (max {})",
+                FPS_EQ_BANDS - 1
+            ))
+            .into());
+        }
+        self.ensure_valid_fps_slot(slot)?;
+        let d = self.query(Cmd::GetFpsEqBand, &[band, slot])?;
+        Ok(parse_fps_eq_band(&d, band, slot)?)
+    }
+
     pub fn firmware_version(&mut self) -> Result<FirmwareVersion, HidError> {
         let d = self.query(Cmd::GetFirmwareVersion, &[])?;
         let fw = FirmwareVersion::from_wire(&d)?;
@@ -1069,11 +1251,14 @@ impl<T: Transport> C3Client<T> {
         vol_res.and(gain_res).map(|_| ())
     }
 
+    /// TODO(live-verify): WebHID groups `muteSwitch` (177/178) under Microphone rather than
+    /// output; keep existing `muted`/`mute` semantics unchanged until verified live.
     pub fn mute(&mut self) -> Result<bool, HidError> {
         let d = self.query(Cmd::GetMuteSwitch, &[])?;
         Ok(d.first().copied().unwrap_or(0) != 0)
     }
 
+    /// TODO(live-verify): Verify live whether `SET_MUTE_SWITCH` (177) mutes mic, output, or both.
     pub fn set_mute(&mut self, muted: bool, allow_untested_fw: bool) -> Result<(), HidError> {
         self.ensure_write_allowed(allow_untested_fw)?;
         let _ = self.query_write(Cmd::SetMuteSwitch, &[u8::from(muted)])?;
@@ -1302,11 +1487,20 @@ impl<T: Transport> C3Client<T> {
         let led_info = self.led_info_primary()?;
         let led_enabled = self.led_enabled()?;
         let led_status = self.led_status_primary()?;
-        let ns_process = if fw.supports_fps_bank_v15() && uac_mode.is_uac1() {
-            self.ns_process().ok()
-        } else {
-            None
-        };
+        // Live UAC 2.0 probe on FW 1.6.2 returned zeros for the FPS/NS bank, so gate
+        // reads on FW >= 1.5 && UAC 1.0 (D4).
+        let (ns_process, listen_switch, ns_voice_mode, fps_module_enable, fps_drc_mode) =
+            if fw.supports_fps_bank_v15() && uac_mode.is_uac1() {
+                (
+                    self.ns_process().ok(),
+                    self.listen_switch().ok(),
+                    self.ns_voice_mode().ok(),
+                    self.fps_module_enable().ok(),
+                    self.fps_drc_mode().ok(),
+                )
+            } else {
+                (None, None, None, None, None)
+            };
         let info = self.info().clone();
 
         Ok(DeviceStatus {
@@ -1329,8 +1523,97 @@ impl<T: Transport> C3Client<T> {
             led_enabled,
             led_status,
             ns_process,
+            listen_switch,
+            ns_voice_mode,
+            fps_module_enable,
+            fps_drc_mode,
         })
     }
+}
+
+fn parse_fps_eq_mode_name(d: &[u8], slot: u8) -> Result<String, ProtoError> {
+    if d.len() < 17 {
+        return Err(ProtoError::ShortReply {
+            cmd: Cmd::GetFpsEqModeName as u8,
+            got: d.len(),
+            need: 17,
+        });
+    }
+    if d[0] != slot {
+        return Err(ProtoError::EchoMismatch {
+            cmd: Cmd::GetFpsEqModeName as u8,
+            expected: slot,
+            got: d[0],
+        });
+    }
+    let end = d[1..17].iter().position(|&b| b == 0).unwrap_or(16);
+    Ok(String::from_utf8_lossy(&d[1..1 + end]).trim().to_string())
+}
+
+fn parse_fps_eq_pre_gain(d: &[u8], slot: u8) -> Result<f32, ProtoError> {
+    if d.len() < 5 {
+        return Err(ProtoError::ShortReply {
+            cmd: Cmd::GetFpsPreGain as u8,
+            got: d.len(),
+            need: 5,
+        });
+    }
+    if d[0] != slot {
+        return Err(ProtoError::EchoMismatch {
+            cmd: Cmd::GetFpsPreGain as u8,
+            expected: slot,
+            got: d[0],
+        });
+    }
+    let val = f32::from_le_bytes([d[1], d[2], d[3], d[4]]);
+    if !val.is_finite() {
+        return Err(ProtoError::InvalidFpsEqBand(format!(
+            "non-finite pre-gain: {val}"
+        )));
+    }
+    Ok(val)
+}
+
+fn parse_fps_eq_band(d: &[u8], band: u8, slot: u8) -> Result<FpsEqBand, ProtoError> {
+    if d.len() < 16 {
+        return Err(ProtoError::ShortReply {
+            cmd: Cmd::GetFpsEqBand as u8,
+            got: d.len(),
+            need: 16,
+        });
+    }
+    if d[0] != band {
+        return Err(ProtoError::EchoMismatch {
+            cmd: Cmd::GetFpsEqBand as u8,
+            expected: band,
+            got: d[0],
+        });
+    }
+    if d[1] != slot {
+        return Err(ProtoError::EchoMismatch {
+            cmd: Cmd::GetFpsEqBand as u8,
+            expected: slot,
+            got: d[1],
+        });
+    }
+    let filter_type = FpsEqFilterType::from_wire(d[3])?;
+    let freq_hz = f32::from_le_bytes([d[4], d[5], d[6], d[7]]);
+    let q = f32::from_le_bytes([d[8], d[9], d[10], d[11]]);
+    let gain_db = f32::from_le_bytes([d[12], d[13], d[14], d[15]]);
+    if !freq_hz.is_finite() || !q.is_finite() || !gain_db.is_finite() {
+        return Err(ProtoError::InvalidFpsEqBand(format!(
+            "non-finite band {band} params: fc={freq_hz}, q={q}, gain={gain_db}"
+        )));
+    }
+    Ok(FpsEqBand {
+        band,
+        mode: slot,
+        enabled: d[2] != 0,
+        filter_type,
+        freq_hz,
+        q,
+        gain_db,
+    })
 }
 
 fn fd_link_matches_target(link: &Path, target: &Path) -> bool {
@@ -2396,5 +2679,264 @@ mod tests {
             None,
         );
         assert!(matches!(multi_out, ProbeOutcome::Error(_)));
+    }
+
+    #[test]
+    fn fw162_listen_voice_drc_module_input_and_uac2_guards() {
+        let mut uac2 = vec![0u8];
+        uac2.extend_from_slice(b"UAC2.0\0\0");
+        let mut uac1 = vec![1u8];
+        uac1.extend_from_slice(b"UAC1.0\0\0");
+
+        // FW 1.3 rejects listen / voice / drc / module / input writes.
+        let mut c13 = C3Client::new(MockTransport::new(vec![mk_reply(
+            Cmd::GetFirmwareVersion,
+            &[0x01, 0x03, 0x10],
+        )]));
+        assert!(matches!(
+            c13.set_listen_switch(true, false),
+            Err(HidError::Safety(SafetyError::UntestedFirmware(_)))
+        ));
+        assert!(matches!(
+            c13.set_input_source(InputSource::Opt, false),
+            Err(HidError::Safety(SafetyError::UntestedFirmware(_)))
+        ));
+
+        // UAC 2.0 rejects listen / voice / drc / module writes (D4).
+        for op in ["listen", "voice", "drc", "mod"] {
+            let mut c = C3Client::new(MockTransport::new(vec![
+                mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+                mk_reply(Cmd::GetCurrentUacMode, &uac2),
+            ]));
+            let res = match op {
+                "listen" => c.set_listen_switch(true, false).map(|_| ()),
+                "voice" => c.set_ns_voice_mode(VoiceMode::Cartoon, false).map(|_| ()),
+                "drc" => c.set_fps_drc_mode(1, false).map(|_| ()),
+                _ => c
+                    .set_fps_module_enable(
+                        FpsModuleEnable {
+                            drc: true,
+                            fps: false,
+                            eq: false,
+                        },
+                        false,
+                    )
+                    .map(|_| ()),
+            };
+            assert!(
+                matches!(res, Err(HidError::UnsupportedInUac2(_))),
+                "expected UAC2 block for {op}"
+            );
+        }
+
+        // FW 1.5 caps DRC at 1; FW 1.6 allows 4 and rejects 5.
+        let mut c15 = C3Client::new(MockTransport::new(vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x05, 0x13]),
+            mk_reply(Cmd::GetCurrentUacMode, &uac1),
+        ]));
+        assert!(matches!(
+            c15.set_fps_drc_mode(2, true),
+            Err(HidError::Proto(ProtoError::InvalidDrcMode {
+                level: 2,
+                max: 1
+            }))
+        ));
+
+        let mut c16 = C3Client::new(MockTransport::new(vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk_reply(Cmd::GetCurrentUacMode, &uac1),
+            mk_reply(Cmd::SetListenSwitch, &[1]),
+            mk_reply(Cmd::GetListenSwitch, &[1]),
+            mk_reply(Cmd::GetCurrentUacMode, &uac1),
+            mk_reply(Cmd::SetNsVoiceMode, &[3]),
+            mk_reply(Cmd::GetNsVoiceMode, &[3]),
+            mk_reply(Cmd::GetCurrentUacMode, &uac1),
+            mk_reply(Cmd::SetFpsModuleEnable, &[1, 0, 0]),
+            mk_reply(Cmd::GetFpsModuleEnable, &[1, 0, 0]),
+            mk_reply(Cmd::GetCurrentUacMode, &uac1),
+            mk_reply(Cmd::SetFpsDrcMode, &[4]),
+            mk_reply(Cmd::GetFpsDrcMode, &[4]),
+            mk_reply(Cmd::GetCurrentUacMode, &uac1),
+            mk_reply(Cmd::SetInputSource, &[2]),
+        ]));
+        assert!(c16.set_listen_switch(true, false).unwrap());
+        assert_eq!(
+            c16.set_ns_voice_mode(VoiceMode::Male, false).unwrap(),
+            VoiceMode::Male
+        );
+        assert_eq!(
+            c16.set_fps_module_enable(
+                FpsModuleEnable {
+                    drc: true,
+                    fps: false,
+                    eq: false,
+                },
+                false,
+            )
+            .unwrap(),
+            FpsModuleEnable {
+                drc: true,
+                fps: false,
+                eq: false,
+            }
+        );
+        assert_eq!(c16.set_fps_drc_mode(4, false).unwrap(), 4);
+        assert!(matches!(
+            c16.set_fps_drc_mode(5, false),
+            Err(HidError::Proto(ProtoError::InvalidDrcMode {
+                level: 5,
+                max: 4
+            }))
+        ));
+        c16.set_input_source(InputSource::Coax, false).unwrap();
+    }
+
+    #[test]
+    fn fw162_fps_eq_readonly_validation_and_finite_guards() {
+        let mut name_payload = vec![34u8];
+        name_payload.extend_from_slice(b"voice\0ignored");
+        let mut pg_ok = vec![34u8];
+        pg_ok.extend_from_slice(&(-3.0_f32).to_le_bytes());
+        let mut pg_nan = vec![34u8];
+        pg_nan.extend_from_slice(&f32::NAN.to_le_bytes());
+        let mut band_ok = vec![0u8, 34u8, 1u8, 1u8];
+        band_ok.extend_from_slice(&50.0_f32.to_le_bytes());
+        band_ok.extend_from_slice(&0.7_f32.to_le_bytes());
+        band_ok.extend_from_slice(&(-2.5_f32).to_le_bytes());
+        let mut band_inf = vec![0u8, 34u8, 1u8, 0u8];
+        band_inf.extend_from_slice(&f32::INFINITY.to_le_bytes());
+        band_inf.extend_from_slice(&0.7_f32.to_le_bytes());
+        band_inf.extend_from_slice(&0.0_f32.to_le_bytes());
+        let mut band_bad_mode = band_ok.clone();
+        band_bad_mode[1] = 12;
+
+        let mut c = C3Client::new(MockTransport::new(vec![
+            mk_reply(Cmd::GetFpsEqMode, &[34]),
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk_reply(Cmd::GetFpsEqModeName, &name_payload),
+            mk_reply(Cmd::GetFpsPreGain, &pg_ok),
+            mk_reply(Cmd::GetFpsEqBand, &band_ok),
+            mk_reply(Cmd::GetFpsPreGain, &pg_nan),
+            mk_reply(Cmd::GetFpsEqBand, &band_inf),
+            mk_reply(Cmd::GetFpsEqBand, &band_bad_mode),
+        ]));
+        assert_eq!(c.fps_eq_mode().unwrap(), 34);
+        assert_eq!(c.fps_eq_mode_name(34).unwrap(), "voice");
+        assert!((c.fps_eq_pre_gain(34).unwrap() - (-3.0)).abs() < 1e-6);
+        let b = c.fps_eq_band(0, 34).unwrap();
+        assert_eq!(b.filter_type, FpsEqFilterType::LowShelf);
+        assert!(b.enabled);
+        assert!(matches!(
+            c.fps_eq_pre_gain(34),
+            Err(HidError::Proto(ProtoError::InvalidFpsEqBand(_)))
+        ));
+        assert!(matches!(
+            c.fps_eq_band(0, 34),
+            Err(HidError::Proto(ProtoError::InvalidFpsEqBand(_)))
+        ));
+        assert!(matches!(
+            c.fps_eq_band(0, 34),
+            Err(HidError::Proto(ProtoError::EchoMismatch {
+                expected: 34,
+                got: 12,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            c.fps_eq_band(10, 34),
+            Err(HidError::Proto(ProtoError::InvalidFpsEqBand(_)))
+        ));
+        assert!(matches!(
+            c.fps_eq_mode_name(35),
+            Err(HidError::Proto(ProtoError::InvalidFpsEqSlot {
+                slot: 35,
+                max: 35
+            }))
+        ));
+
+        // Exact length boundaries (cap-1 err, cap ok) & per-field non-finite checks.
+        assert!(matches!(
+            parse_fps_eq_mode_name(&[34u8; 16], 34),
+            Err(ProtoError::ShortReply {
+                got: 16,
+                need: 17,
+                ..
+            })
+        ));
+        assert!(
+            parse_fps_eq_mode_name(
+                &[34u8, b'a', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                34
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            parse_fps_eq_pre_gain(&[34u8; 4], 34),
+            Err(ProtoError::ShortReply {
+                got: 4,
+                need: 5,
+                ..
+            })
+        ));
+        assert!(parse_fps_eq_pre_gain(&[34u8, 0, 0, 0, 0], 34).is_ok());
+        assert!(matches!(
+            parse_fps_eq_band(&[0u8; 15], 0, 34),
+            Err(ProtoError::ShortReply {
+                got: 15,
+                need: 16,
+                ..
+            })
+        ));
+        let mut q_nan = band_ok.clone();
+        q_nan[8..12].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(matches!(
+            parse_fps_eq_band(&q_nan, 0, 34),
+            Err(ProtoError::InvalidFpsEqBand(_))
+        ));
+        let mut g_nan = band_ok.clone();
+        g_nan[12..16].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(matches!(
+            parse_fps_eq_band(&g_nan, 0, 34),
+            Err(ProtoError::InvalidFpsEqBand(_))
+        ));
+        assert!(parse_fps_eq_band(&band_ok, 0, 34).is_ok());
+
+        // listen_switch(false) kills Ok(true) mutant.
+        let mut c_ls = C3Client::new(MockTransport::new(vec![mk_reply(
+            Cmd::GetListenSwitch,
+            &[0],
+        )]));
+        assert!(!c_ls.listen_switch().unwrap());
+
+        // status() in FW 1.6.2 + UAC 2.0 leaves all 5 extended fields None (kills && -> ||).
+        let mut uac2 = vec![0u8];
+        uac2.extend_from_slice(b"UAC2.0\0\0");
+        let mut eq_meta = vec![0u8];
+        eq_meta.extend_from_slice(&(-4i32).to_le_bytes());
+        eq_meta.extend_from_slice(b"JAZZ\0\0\0\0\0\0\0\0\0\0\0\0");
+        let mut c_uac2_st = C3Client::new(MockTransport::new(vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk_reply(Cmd::GetCurrentUacMode, &uac2),
+            mk_reply(Cmd::GetUacModeInfo, &[0]),
+            mk_reply(Cmd::GetSampleFormat, &[0x80, 0xbb, 0x00, 0x00, 0]),
+            mk_reply(Cmd::GetVolume, &[20]),
+            mk_reply(Cmd::GetMuteSwitch, &[0]),
+            mk_reply(Cmd::GetGainMode, &[0]),
+            mk_reply(Cmd::GetGameMode, &[0]),
+            mk_reply(Cmd::GetEqEnable, &[0]),
+            mk_reply(Cmd::GetEqModeCount, &[15, 13]),
+            mk_reply(Cmd::GetEqMode, &eq_meta),
+            mk_reply(Cmd::GetLedInfo, &[0, b'L', 0]),
+            mk_reply(Cmd::GetLedSwitch, &[0, 1]),
+            mk_reply(Cmd::GetLedStatus, &[0, 0, 1, 2, 3]),
+            // If `&&` mutates to `||`, status() would read this reply instead of skipping.
+            mk_reply(Cmd::GetNsProcess, &[1]),
+        ]));
+        let st = c_uac2_st.status().unwrap();
+        assert_eq!(st.ns_process, None);
+        assert_eq!(st.listen_switch, None);
+        assert_eq!(st.ns_voice_mode, None);
+        assert_eq!(st.fps_module_enable, None);
+        assert_eq!(st.fps_drc_mode, None);
     }
 }

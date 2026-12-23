@@ -11,8 +11,8 @@ use crate::hid::{
 };
 use crate::peq::ApoFullProfile;
 use crate::proto::{
-    EqBand, FilterType, GainMode, GameMode, STAGE_UNITY_MAX_HIGH_GAIN_ATTEN,
-    STAGE_UNITY_MAX_LOW_GAIN_ATTEN, VolumeAtten,
+    EqBand, FilterType, FpsModuleEnable, GainMode, GameMode, STAGE_UNITY_MAX_HIGH_GAIN_ATTEN,
+    STAGE_UNITY_MAX_LOW_GAIN_ATTEN, VoiceMode, VolumeAtten,
 };
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
@@ -1081,10 +1081,29 @@ fn wrap_post_switch_err(op: &'static str, fallbacks_left_muted: &[u32], err: Hid
     }
 }
 
+/// Optional hardware features applied when entering Work / Call Mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkModeOptions {
+    pub monitor: Option<bool>,
+    pub drc_level: Option<u8>,
+}
+
+/// Returns `true` only if `Custom 1` is empty or still named with a default / Work Mode label,
+/// preventing `apply_work_call_mode` from silently overwriting user-tuned presets (`D2`).
+pub fn should_overwrite_work_eq_slot(existing_name: &str) -> bool {
+    matches!(
+        existing_name.trim().to_ascii_lowercase().as_str(),
+        "" | "voice calls" | "custom 1" | "user 1"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn apply_work_call_mode_with<T, D, M>(
     lock_dir: &Path,
     hidraw_root: &Path,
     allow_untested_fw: bool,
+    has_hybrid_peq: bool,
+    opts: WorkModeOptions,
     deps: &mut D,
     mute_fn: M,
 ) -> Result<SwitchUacOutcome, HidError>
@@ -1095,7 +1114,7 @@ where
 {
     // Check write certification and writable custom EQ slot BEFORE switching UAC mode.
     let mut pre = deps.open_client(hidraw_root)?;
-    pre.ensure_write_allowed(allow_untested_fw)?;
+    let fw = pre.ensure_write_allowed(allow_untested_fw)?;
     let pre_count = pre.eq_count()?;
     drop(pre);
     if pre_count.custom_count() == 0 {
@@ -1109,6 +1128,7 @@ where
     }
 
     let left = outcome.fallbacks_left_muted.clone();
+    let mut notes: Vec<String> = Vec::new();
     let res = (|| -> Result<DeviceStatus, HidError> {
         let mut client = deps.open_client(hidraw_root)?;
         let count = client.eq_count()?;
@@ -1118,44 +1138,128 @@ where
         let slot = count.predefined;
         client.set_gain(GainMode::Low, allow_untested_fw)?;
         client.set_game_mode(GameMode::Off, allow_untested_fw)?;
-        let bands = voice_calls_eq_bands();
-        client.write_custom_eq(
-            slot,
-            "Voice Calls",
-            VOICE_CALLS_PREAMP_DB,
-            &bands,
-            false,
-            allow_untested_fw,
-        )?;
-        client.set_eq_preset(slot, false, allow_untested_fw)?;
-        client.set_eq_enabled(true, allow_untested_fw)?;
+
+        if has_hybrid_peq {
+            // D1: NO-DOUBLE-EQ — actively disable HW EQ and skip writing Custom 1.
+            client.set_eq_enabled(false, allow_untested_fw)?;
+            notes.push("Hybrid PEQ active — HW EQ disabled".into());
+        } else {
+            let meta = client.eq_preset_meta(Some(slot), count.predefined)?;
+            if should_overwrite_work_eq_slot(&meta.name) {
+                let bands = voice_calls_eq_bands();
+                client.write_custom_eq(
+                    slot,
+                    "Voice Calls",
+                    VOICE_CALLS_PREAMP_DB,
+                    &bands,
+                    false,
+                    allow_untested_fw,
+                )?;
+                client.set_eq_preset(slot, false, allow_untested_fw)?;
+                client.set_eq_enabled(true, allow_untested_fw)?;
+                notes.push("Custom 1 Voice EQ -4 dB".into());
+            } else {
+                // D2: preserve user-owned Custom 1 — skip write, preset select, and EQ enable.
+                let label = meta.display_name();
+                notes.push(format!("Custom 1 '{label}' preserved (EQ unchanged)"));
+            }
+        }
+
+        // D1: clear 10-band FPS PEQ if active when --drc is not rewriting cmd 181.
+        if fw.supports_fps_bank_v15()
+            && opts.drc_level.is_none()
+            && let Ok(mod_en) = client.fps_module_enable()
+            && mod_en.eq
+        {
+            let next = FpsModuleEnable {
+                eq: false,
+                ..mod_en
+            };
+            if let Err(e) = client.set_fps_module_enable(next, allow_untested_fw) {
+                notes.push(format!("WARN: failed to clear FPS PEQ: {e}"));
+            }
+        }
+
+        // Best-effort safety reset: never join a work call stuck on Cartoon/Monster voice.
+        if fw.supports_fps_bank_v15()
+            && let Ok(vm) = client.ns_voice_mode()
+            && vm != VoiceMode::Original
+        {
+            match client.set_ns_voice_mode(VoiceMode::Original, allow_untested_fw) {
+                Ok(_) => notes.push(format!("Voice reset {} -> original", vm.label())),
+                Err(e) => notes.push(format!("WARN: voice reset failed: {e}")),
+            }
+        }
+
+        if let Some(on) = opts.monitor {
+            let applied = client.set_listen_switch(on, allow_untested_fw)?;
+            notes.push(format!("Monitor {}", if applied { "ON" } else { "OFF" }));
+        }
+
+        // D3: explicit --drc in Work Mode sets { drc: true, fps: false, eq: false }.
+        if let Some(lvl) = opts.drc_level {
+            let applied_lvl = client.set_fps_drc_mode(lvl, allow_untested_fw)?;
+            client.set_fps_module_enable(
+                FpsModuleEnable {
+                    drc: true,
+                    fps: false,
+                    eq: false,
+                },
+                allow_untested_fw,
+            )?;
+            notes.push(format!("Blast DRC lvl {applied_lvl} (exp.)"));
+        }
+
         client.status()
     })();
     outcome.status = res.map_err(|e| wrap_post_switch_err("Work / Call Mode", &left, e))?;
     let _ = deps.write_stamp(lock_dir, "mode-work");
+    let detail = if notes.is_empty() {
+        String::new()
+    } else {
+        format!(", {}", notes.join(", "))
+    };
     outcome.message = format!(
-        "Work / Call Mode active (UAC 1.0, Low Gain, Custom 1 Voice EQ -4 dB){}",
+        "Work / Call Mode active (UAC 1.0, Low Gain{detail}){}",
         format_muted_suffix(&outcome.fallbacks_left_muted, " | ")
     );
     Ok(outcome)
 }
 
-/// 1-click **Work / Call Mode** (single `RuntimeLock`):
-/// verifies custom EQ slot first, switches safely to UAC 1.0, sets Low Gain, turns off
-/// StepSense/7.1, writes & selects Custom 1 Voice EQ.
-pub fn apply_work_call_mode_at(
+/// 1-click **Work / Call Mode** with optional sidetone monitor & Blast Suppression DRC.
+pub fn apply_work_call_mode_opts_at(
     lock_dir: &Path,
     hidraw_root: &Path,
     allow_untested_fw: bool,
+    opts: WorkModeOptions,
 ) -> Result<SwitchUacOutcome, HidError> {
     let _lock = RuntimeLock::acquire(lock_dir, UAC_LOCK_TIMEOUT)?;
+    let has_hybrid_peq = hybrid_peq_conf_path().is_some_and(|p| p.exists());
     let mut deps = RealSwitchDeps;
     apply_work_call_mode_with(
         lock_dir,
         hidraw_root,
         allow_untested_fw,
+        has_hybrid_peq,
+        opts,
         &mut deps,
         set_pw_sink_mute,
+    )
+}
+
+/// 1-click **Work / Call Mode** (single `RuntimeLock`):
+/// verifies custom EQ slot first, switches safely to UAC 1.0, sets Low Gain, turns off
+/// StepSense/7.1, writes & selects Custom 1 Voice EQ (unless Hybrid PEQ or user preset).
+pub fn apply_work_call_mode_at(
+    lock_dir: &Path,
+    hidraw_root: &Path,
+    allow_untested_fw: bool,
+) -> Result<SwitchUacOutcome, HidError> {
+    apply_work_call_mode_opts_at(
+        lock_dir,
+        hidraw_root,
+        allow_untested_fw,
+        WorkModeOptions::default(),
     )
 }
 
@@ -2046,9 +2150,17 @@ mod tests {
             mk_reply(Cmd::GetEqModeCount, &[4, 4]), // 0 custom slots!
         ]));
         deps.clients.push_back(Ok(c_pre));
-        let err = apply_work_call_mode_with(lock_dir, hd, false, &mut deps, |_, _| {
-            panic!("must not mute PipeWire when custom_count() == 0");
-        })
+        let err = apply_work_call_mode_with(
+            lock_dir,
+            hd,
+            false,
+            false,
+            WorkModeOptions::default(),
+            &mut deps,
+            |_, _| {
+                panic!("must not mute PipeWire when custom_count() == 0");
+            },
+        )
         .unwrap_err();
         assert!(matches!(err, HidError::NoCustomEqSlot));
         assert!(deps.stamps.is_empty());
@@ -2124,11 +2236,15 @@ mod tests {
         let mut r_sw2 = vec![mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(true))];
         r_sw2.extend(mk_status_replies(true, GameMode::Off, 4, 6));
         let c_sw2 = C3Client::new(ScriptedTransport::new(r_sw2));
+        let mut eq_meta_voice = vec![4u8];
+        eq_meta_voice.extend_from_slice(&(-4i32).to_le_bytes());
+        eq_meta_voice.extend_from_slice(b"Voice Calls\0\0\0\0\0");
         let mut r_post = vec![
             mk_reply(Cmd::GetEqModeCount, &[6, 4]),
             mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x01]),
             mk_reply(Cmd::SetGainMode, &[0]),
             mk_reply(Cmd::SetGameMode, &[0]),
+            mk_reply(Cmd::GetEqMode, &eq_meta_voice),
             mk_reply(Cmd::GetEqModeCount, &[6, 4]),
             mk_reply(Cmd::SetModeGainAndName, &[0]),
         ];
@@ -2139,6 +2255,8 @@ mod tests {
         r_post.push(mk_reply(Cmd::SetEqMode, &[4]));
         r_post.push(mk_reply(Cmd::GetGameMode, &[0]));
         r_post.push(mk_reply(Cmd::SetEqEnable, &[1]));
+        r_post.push(mk_reply(Cmd::GetFpsModuleEnable, &[0, 0, 0]));
+        r_post.push(mk_reply(Cmd::GetNsVoiceMode, &[0]));
         r_post.extend(mk_status_replies(true, GameMode::Off, 4, 6));
         let c_post = C3Client::new(ScriptedTransport::new(r_post));
         deps_w.clients.push_back(Ok(c_pre));
@@ -2172,17 +2290,202 @@ mod tests {
             true,
             Some(86),
         )));
-        let out = apply_work_call_mode_with(lock_dir, hd, false, &mut deps_w, |_, m| {
-            if !m {
-                return Err(io::Error::other("still muted"));
-            }
-            Ok(())
-        })
+        let out = apply_work_call_mode_with(
+            lock_dir,
+            hd,
+            false,
+            false,
+            WorkModeOptions::default(),
+            &mut deps_w,
+            |_, m| {
+                if !m {
+                    return Err(io::Error::other("still muted"));
+                }
+                Ok(())
+            },
+        )
         .unwrap();
         assert!(out.message.contains("Work / Call Mode active"));
         assert_eq!(out.fallbacks_left_muted, vec![51]);
         assert!(out.message.contains("wpctl set-mute 51 0"));
         assert_eq!(deps_w.stamps, vec!["uac", "mode-work"]);
+    }
+
+    #[test]
+    fn work_call_enforces_d1_double_eq_d2_custom1_guard_d3_drc_and_voice_reset() {
+        assert!(should_overwrite_work_eq_slot(""));
+        assert!(should_overwrite_work_eq_slot("  user 1 "));
+        assert!(should_overwrite_work_eq_slot("Custom 1"));
+        assert!(should_overwrite_work_eq_slot("Voice Calls"));
+        assert!(!should_overwrite_work_eq_slot("My Headphones"));
+
+        let lock_dir = Path::new("/fake/lock");
+        let hd = Path::new("/fake/hidraw");
+
+        let mk_already_uac1 = || {
+            let mut deps = FakeDeps::new();
+            deps.clients
+                .push_back(Ok(C3Client::new(ScriptedTransport::new(vec![
+                    mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+                    mk_reply(Cmd::GetEqModeCount, &[6, 4]),
+                ]))));
+            let mut r_sw = vec![
+                mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+                mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(true)),
+            ];
+            r_sw.extend(mk_status_replies(true, GameMode::Off, 4, 6));
+            deps.clients
+                .push_back(Ok(C3Client::new(ScriptedTransport::new(r_sw))));
+            deps
+        };
+
+        // D1: has_hybrid_peq=true disables HW EQ, skips Custom 1 write, clears FPS eq, resets voice.
+        let tx_d1 = Rc::new(RefCell::new(Vec::new()));
+        let mut deps_d1 = mk_already_uac1();
+        let mut r_d1 = vec![
+            mk_reply(Cmd::GetEqModeCount, &[6, 4]),
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk_reply(Cmd::SetGainMode, &[0]),
+            mk_reply(Cmd::SetGameMode, &[0]),
+            mk_reply(Cmd::SetEqEnable, &[0]),
+            mk_reply(Cmd::GetFpsModuleEnable, &[0, 0, 1]),
+            mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(true)),
+            mk_reply(Cmd::SetFpsModuleEnable, &[0, 0, 0]),
+            mk_reply(Cmd::GetFpsModuleEnable, &[0, 0, 0]),
+            mk_reply(Cmd::GetNsVoiceMode, &[1]), // Cartoon!
+            mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(true)),
+            mk_reply(Cmd::SetNsVoiceMode, &[0]),
+            mk_reply(Cmd::GetNsVoiceMode, &[0]),
+        ];
+        r_d1.extend(mk_status_replies(true, GameMode::Off, 4, 6));
+        deps_d1
+            .clients
+            .push_back(Ok(C3Client::new(ScriptedTransport::new_logged(
+                r_d1,
+                Rc::clone(&tx_d1),
+            ))));
+        let out_d1 = apply_work_call_mode_with(
+            lock_dir,
+            hd,
+            false,
+            true,
+            WorkModeOptions::default(),
+            &mut deps_d1,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert!(out_d1.message.contains("Hybrid PEQ active"));
+        assert!(out_d1.message.contains("Voice reset cartoon -> original"));
+        assert!(
+            tx_d1
+                .borrow()
+                .iter()
+                .all(|w| w[2] != Cmd::SetModeGainAndName as u8 && w[2] != Cmd::SetEqMode as u8)
+        );
+        assert!(
+            tx_d1
+                .borrow()
+                .iter()
+                .any(|w| w[2] == Cmd::SetEqEnable as u8 && w[3] == 0)
+        );
+        assert!(
+            tx_d1
+                .borrow()
+                .iter()
+                .any(|w| w[2] == Cmd::SetFpsModuleEnable as u8 && w[3..6] == [0, 0, 0])
+        );
+
+        // D2 + D3: user-owned Custom 1 skips write/select/enable; --monitor & --drc write [1,0,0].
+        let tx_d2 = Rc::new(RefCell::new(Vec::new()));
+        let mut deps_d2 = mk_already_uac1();
+        let mut custom_meta = vec![4u8];
+        custom_meta.extend_from_slice(&(-2i32).to_le_bytes());
+        custom_meta.extend_from_slice(b"My Headphones\0\0\0");
+        let mut r_d2 = vec![
+            mk_reply(Cmd::GetEqModeCount, &[6, 4]),
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk_reply(Cmd::SetGainMode, &[0]),
+            mk_reply(Cmd::SetGameMode, &[0]),
+            mk_reply(Cmd::GetEqMode, &custom_meta),
+            mk_reply(Cmd::GetNsVoiceMode, &[0]),
+            mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(true)),
+            mk_reply(Cmd::SetListenSwitch, &[1]),
+            mk_reply(Cmd::GetListenSwitch, &[1]),
+            mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(true)),
+            mk_reply(Cmd::SetFpsDrcMode, &[2]),
+            mk_reply(Cmd::GetFpsDrcMode, &[2]),
+            mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(true)),
+            mk_reply(Cmd::SetFpsModuleEnable, &[1, 0, 0]),
+            mk_reply(Cmd::GetFpsModuleEnable, &[1, 0, 0]),
+        ];
+        r_d2.extend(mk_status_replies(true, GameMode::Off, 4, 6));
+        deps_d2
+            .clients
+            .push_back(Ok(C3Client::new(ScriptedTransport::new_logged(
+                r_d2,
+                Rc::clone(&tx_d2),
+            ))));
+        let out_d2 = apply_work_call_mode_with(
+            lock_dir,
+            hd,
+            false,
+            false,
+            WorkModeOptions {
+                monitor: Some(true),
+                drc_level: Some(2),
+            },
+            &mut deps_d2,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert!(out_d2.message.contains("My Headphones"));
+        assert!(out_d2.message.contains("preserved"));
+        assert!(out_d2.message.contains("Monitor ON"));
+        assert!(out_d2.message.contains("Blast DRC lvl 2"));
+        assert!(tx_d2.borrow().iter().all(|w| {
+            w[2] != Cmd::SetModeGainAndName as u8
+                && w[2] != Cmd::SetEqMode as u8
+                && w[2] != Cmd::SetEqEnable as u8
+        }));
+        assert!(
+            tx_d2
+                .borrow()
+                .iter()
+                .any(|w| w[2] == Cmd::SetFpsModuleEnable as u8 && w[3..6] == [1, 0, 0])
+        );
+
+        // Voice reset failure appends WARN without aborting Work Mode.
+        let mut deps_vr = mk_already_uac1();
+        let mut tr_vr = ScriptedTransport::new(vec![
+            mk_reply(Cmd::GetEqModeCount, &[6, 4]),
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk_reply(Cmd::SetGainMode, &[0]),
+            mk_reply(Cmd::SetGameMode, &[0]),
+            mk_reply(Cmd::SetEqEnable, &[0]),
+            mk_reply(Cmd::GetFpsModuleEnable, &[0, 0, 0]),
+            mk_reply(Cmd::GetNsVoiceMode, &[4]), // Monster
+            mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(true)),
+        ]);
+        tr_vr.fail_write_cmd = Some((Cmd::SetNsVoiceMode as u8, || {
+            HidError::Io(io::Error::other("voice write err"))
+        }));
+        // Append status replies after the failed write.
+        let mut r_vr = tr_vr;
+        for rep in mk_status_replies(true, GameMode::Off, 4, 6) {
+            r_vr.replies.push_back(Ok(rep));
+        }
+        deps_vr.clients.push_back(Ok(C3Client::new(r_vr)));
+        let out_vr = apply_work_call_mode_with(
+            lock_dir,
+            hd,
+            false,
+            true,
+            WorkModeOptions::default(),
+            &mut deps_vr,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert!(out_vr.message.contains("WARN: voice reset failed"));
     }
 
     #[test]

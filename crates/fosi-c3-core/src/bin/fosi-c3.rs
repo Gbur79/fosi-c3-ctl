@@ -1,9 +1,9 @@
 use fosi_c3_core::audio::{probe_alsa_c3, probe_pipewire};
 use fosi_c3_core::doctor::{DoctorInput, Severity, evaluate_doctor, udev_rule_exists};
 use fosi_c3_core::hid::{
-    C3Client, HidError, LinuxHidTransport, ProbeOutcome, RuntimeLock, check_not_root, current_euid,
-    discover_devices_at, probe_holders_and_status_checked, runtime_dir, select_single_device,
-    write_stamp_atomic,
+    C3Client, HidError, LinuxHidTransport, ProbeOutcome, RuntimeLock, Transport, check_not_root,
+    current_euid, discover_devices_at, probe_holders_and_status_checked, runtime_dir,
+    select_single_device, write_stamp_atomic,
 };
 use fosi_c3_core::mic::{
     analyze_pcm_s16le_stereo, playback_s16le_stereo_ram, record_s16le_stereo_ram,
@@ -13,11 +13,15 @@ use fosi_c3_core::peq::{
     worst_case_peak_boost_db,
 };
 use fosi_c3_core::pipewire_hygiene::{
-    apply_music_hifi_mode_at, apply_work_call_mode_at, enable_fosi_duplex_profile,
-    preview_uac_switch_at, remove_pw_hybrid_peq_conf, set_game_mode_locked_at,
-    stage_pipewire_unity, switch_uac_mode_safe_at, tune_pw_allowed_rates, write_pw_hybrid_peq_conf,
+    WorkModeOptions, apply_music_hifi_mode_at, apply_work_call_mode_opts_at,
+    enable_fosi_duplex_profile, preview_uac_switch_at, remove_pw_hybrid_peq_conf,
+    set_game_mode_locked_at, stage_pipewire_unity, switch_uac_mode_safe_at, tune_pw_allowed_rates,
+    write_pw_hybrid_peq_conf,
 };
-use fosi_c3_core::proto::{GainMode, GameMode, VolumeAtten};
+use fosi_c3_core::proto::{
+    FPS_EQ_BANDS, FpsModuleEnable, GainMode, GameMode, InputSource, VoiceMode, VolumeAtten,
+    fps_eq_layout, preset_display_name,
+};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -92,8 +96,8 @@ fn open_client(
     Ok((lock, C3Client::new(transport)))
 }
 
-fn print_help() {
-    println!(
+fn format_help_text() -> String {
+    format!(
         "fosi-c3 {} — Offline Rust controller & Audio Quality Advisor for Fosi Audio C3\n\
          \n\
          USAGE:\n\
@@ -109,13 +113,18 @@ fn print_help() {
          \x20 vol [raw|XdB|mute|+N|-N]       Get or set CS43131 0.5 dB attenuation (0x00..0xAA, mute)\n\
          \x20 panic                          Instant safe drop: Low Gain + -50.0 dB\n\
          \x20 gain [low|high|toggle]         Get or set amplifier gain stage\n\
-         \x20 mute [on|off|toggle]           Get or set hardware mute switch\n\
+         \x20 mute [on|off|toggle]           Get or set hardware mute switch (177/178; verify mic vs output)\n\
          \x20 led [on|off|toggle]            Get or set main LED\n\
          \x20 game [off|fps|spatial]         Get or set gaming DSP mode (mutually exclusive with EQ)\n\
          \x20 uac                            Show current UAC mode & mic availability\n\
          \x20 uac set <1|2> [--dry-run]      Safe UAC 1.0/2.0 switch (NO-HDMI-BLAST-001 guard)\n\
-         \x20 mode <work|music>              1-click Work/Call (Custom 1 EQ) or Music/Hi-Fi mode\n\
-         \x20 nr [on|off|toggle]             Experimental AI NR toggle (FW 193/194, UAC 1.0 only)\n\
+         \x20 mode <work [--monitor] [--drc 0..4]|music>  1-click Work/Call or Music/Hi-Fi mode\n\
+         \x20 nr [on|off|toggle]             AI Noise Reduction (FW 193/194, UAC 1.0 only)\n\
+         \x20 monitor [on|off|toggle]        Mic Monitor / Sidetone (FW 179/180, UAC 1.0 only)\n\
+         \x20 voice [original|cartoon|female|male|monster]  Voice Change (FW 195/196, UAC 1.0 only)\n\
+         \x20 drc [off|0..4]                 Blast Suppression DRC (FW 181/189, UAC 1.0 only, exp.)\n\
+         \x20 input <usb|opt|coax> --yes     Write-only input switch (FW 176; cuts USB audio!)\n\
+         \x20 fps-eq list|show <slot>        Read-only 10-band FPS PEQ inspection (FW 184/186/188/199)\n\
          \x20 eq list                        List all presets + exact f64 clipping headroom audit\n\
          \x20 eq show [slot]                 Show all 8 bands of a preset (default: current)\n\
          \x20 eq enable [on|off|toggle]      Enable/disable hardware EQ\n\
@@ -127,7 +136,7 @@ fn print_help() {
          \x20 eq export [slot]               Export preset in Equalizer APO format\n\
          \x20 dump-trace <file.jsonl>        Inspect a recorded HID Flight Recorder trace",
         fosi_c3_core::VERSION
-    );
+    )
 }
 
 fn parse_vol_arg(arg: &str, cur: VolumeAtten) -> Result<VolumeAtten, String> {
@@ -166,13 +175,13 @@ fn parse_vol_arg(arg: &str, cur: VolumeAtten) -> Result<VolumeAtten, String> {
 fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let flags = parse_globals(args)?;
     let Some(cmd) = flags.rest.first().map(String::as_str) else {
-        print_help();
+        println!("{}", format_help_text());
         return Ok(());
     };
 
     match cmd {
         "-h" | "--help" | "help" => {
-            print_help();
+            println!("{}", format_help_text());
             Ok(())
         }
         "status" => {
@@ -231,6 +240,27 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     st.led_info.name,
                     st.led_status.raw_rgb
                 );
+                if let Some(on) = st.ns_process {
+                    println!("  AI NR       : {}", if on { "ON" } else { "OFF" });
+                }
+                if let Some(on) = st.listen_switch {
+                    println!("  Monitor     : {}", if on { "ON" } else { "OFF" });
+                }
+                if let Some(vm) = st.ns_voice_mode {
+                    println!("  Voice       : {}", vm.label());
+                }
+                if let Some(mod_en) = st.fps_module_enable {
+                    let lvl = st
+                        .fps_drc_mode
+                        .map(|l| format!(" (lvl {l})"))
+                        .unwrap_or_default();
+                    println!(
+                        "  Blast DRC   : {}{lvl} | FPS={}/PEQ10={}",
+                        if mod_en.drc { "ON" } else { "OFF" },
+                        if mod_en.fps { "ON" } else { "OFF" },
+                        if mod_en.eq { "ON" } else { "OFF" },
+                    );
+                }
             }
             Ok(())
         }
@@ -481,17 +511,18 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(())
         }
-        "mode" => match flags.rest.get(1).map(String::as_str) {
-            Some("work" | "call" | "calls") => {
-                let out = apply_work_call_mode_at(
+        "mode" => match parse_mode_action(&flags.rest[1..])? {
+            ModeAction::Work(opts) => {
+                let out = apply_work_call_mode_opts_at(
                     &runtime_dir(),
                     Path::new("/sys/class/hidraw"),
                     flags.allow_untested_fw,
+                    opts,
                 )?;
                 println!("{}", out.message);
                 Ok(())
             }
-            Some("music" | "hifi" | "hi-fi") => {
+            ModeAction::Music => {
                 let out = apply_music_hifi_mode_at(
                     &runtime_dir(),
                     Path::new("/sys/class/hidraw"),
@@ -500,7 +531,6 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 println!("{}", out.message);
                 Ok(())
             }
-            _ => Err("usage: fosi-c3 mode <work|music>".into()),
         },
         "nr" => {
             let (_lock, mut client) = open_client(flags.device.as_deref())?;
@@ -518,6 +548,88 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 let cur = client.ns_process()?;
                 println!("{}", if cur { "on" } else { "off" });
             }
+            Ok(())
+        }
+        "monitor" => {
+            let (_lock, mut client) = open_client(flags.device.as_deref())?;
+            if let Some(arg) = flags.rest.get(1) {
+                let cur = client.listen_switch()?;
+                let next = resolve_toggle_arg(arg, cur, "usage: fosi-c3 monitor [on|off|toggle]")?;
+                let applied = client.set_listen_switch(next, flags.allow_untested_fw)?;
+                let _ = write_stamp_atomic(&runtime_dir(), "monitor");
+                println!("{}", if applied { "on" } else { "off" });
+            } else {
+                let cur = client.listen_switch()?;
+                println!("{}", if cur { "on" } else { "off" });
+            }
+            Ok(())
+        }
+        "voice" => {
+            let (_lock, mut client) = open_client(flags.device.as_deref())?;
+            if let Some(arg) = flags.rest.get(1) {
+                let mode = parse_voice_mode(arg)?;
+                let applied = client.set_ns_voice_mode(mode, flags.allow_untested_fw)?;
+                let _ = write_stamp_atomic(&runtime_dir(), "voice");
+                println!("{}", applied.label());
+            } else {
+                let cur = client.ns_voice_mode()?;
+                println!("{}", cur.label());
+            }
+            Ok(())
+        }
+        "drc" => {
+            let (_lock, mut client) = open_client(flags.device.as_deref())?;
+            match flags.rest.get(1).map(String::as_str) {
+                None => {
+                    let mod_en = client.fps_module_enable()?;
+                    let lvl = client.fps_drc_mode()?;
+                    println!(
+                        "drc={} level={lvl} (fps={} peq10={})",
+                        if mod_en.drc { "on" } else { "off" },
+                        if mod_en.fps { "on" } else { "off" },
+                        if mod_en.eq { "on" } else { "off" },
+                    );
+                }
+                Some("off") => {
+                    let cur = client.fps_module_enable()?;
+                    let next = drc_module_state(cur, false);
+                    let applied = client.set_fps_module_enable(next, flags.allow_untested_fw)?;
+                    let _ = write_stamp_atomic(&runtime_dir(), "drc");
+                    println!("drc={}", if applied.drc { "on" } else { "off" });
+                }
+                Some(raw) => {
+                    let lvl: u8 = raw.parse().map_err(|_| "usage: fosi-c3 drc [off|0..4]")?;
+                    let cur = client.fps_module_enable()?;
+                    let applied_lvl = client.set_fps_drc_mode(lvl, flags.allow_untested_fw)?;
+                    let applied = client.set_fps_module_enable(
+                        drc_module_state(cur, true),
+                        flags.allow_untested_fw,
+                    )?;
+                    let _ = write_stamp_atomic(&runtime_dir(), "drc");
+                    println!(
+                        "drc={} level={applied_lvl} (exp.)",
+                        if applied.drc { "on" } else { "off" }
+                    );
+                }
+            }
+            Ok(())
+        }
+        "input" => {
+            let src_arg = flags
+                .rest
+                .get(1)
+                .ok_or("usage: fosi-c3 input <usb|opt|coax> --yes")?;
+            let src = parse_input_source(src_arg)?;
+            require_input_confirm(&flags.rest[2..])?;
+            let (_lock, mut client) = open_client(flags.device.as_deref())?;
+            client.set_input_source(src, flags.allow_untested_fw)?;
+            println!("sent input={}", src.label());
+            Ok(())
+        }
+        "fps-eq" => {
+            let (_lock, mut client) = open_client(flags.device.as_deref())?;
+            let out = handle_fps_eq_with(&mut client, &flags.rest[1..])?;
+            print!("{out}");
             Ok(())
         }
         "eq" => handle_eq(&flags),
@@ -663,6 +775,177 @@ fn handle_pipewire(flags: &GlobalFlags) -> Result<(), Box<dyn std::error::Error>
             "unknown pipewire subcommand '{other}' (tune-rates|enable-duplex|stage-unity)"
         )
         .into()),
+    }
+}
+
+fn parse_voice_mode(raw: &str) -> Result<VoiceMode, String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "0" | "original" | "orig" | "off" => Ok(VoiceMode::Original),
+        "1" | "cartoon" => Ok(VoiceMode::Cartoon),
+        "2" | "female" => Ok(VoiceMode::Female),
+        "3" | "male" => Ok(VoiceMode::Male),
+        "4" | "monster" => Ok(VoiceMode::Monster),
+        other => Err(format!(
+            "invalid voice mode '{other}' (original|cartoon|female|male|monster)"
+        )),
+    }
+}
+
+fn parse_input_source(raw: &str) -> Result<InputSource, String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "usb" | "0" => Ok(InputSource::Usb),
+        "opt" | "optical" | "1" => Ok(InputSource::Opt),
+        "coax" | "coa" | "coaxial" | "2" => Ok(InputSource::Coax),
+        other => Err(format!("invalid input source '{other}' (usb|opt|coax)")),
+    }
+}
+
+fn parse_work_mode_args(args: &[String]) -> Result<WorkModeOptions, String> {
+    let mut opts = WorkModeOptions::default();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--monitor" => opts.monitor = Some(true),
+            "--no-monitor" => opts.monitor = Some(false),
+            "--drc" => {
+                let val = it.next().ok_or("missing level for --drc (expected 0..4)")?;
+                let lvl: u8 = val
+                    .parse()
+                    .map_err(|_| format!("invalid --drc level '{val}' (expected 0..4)"))?;
+                if lvl > 4 {
+                    return Err(format!("invalid --drc level '{val}' (expected 0..4)"));
+                }
+                opts.drc_level = Some(lvl);
+            }
+            other => {
+                return Err(format!(
+                    "unknown mode work option '{other}' (--monitor|--no-monitor|--drc <0..4>)"
+                ));
+            }
+        }
+    }
+    Ok(opts)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModeAction {
+    Work(WorkModeOptions),
+    Music,
+}
+
+fn parse_mode_action(args: &[String]) -> Result<ModeAction, String> {
+    match args.first().map(String::as_str) {
+        Some("work" | "call" | "calls") => Ok(ModeAction::Work(parse_work_mode_args(&args[1..])?)),
+        Some("music" | "hifi" | "hi-fi") => Ok(ModeAction::Music),
+        _ => Err("usage: fosi-c3 mode <work [--monitor] [--drc 0..4]|music>".into()),
+    }
+}
+
+fn resolve_toggle_arg(arg: &str, cur: bool, usage: &str) -> Result<bool, String> {
+    match arg {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        "toggle" => Ok(!cur),
+        _ => Err(usage.into()),
+    }
+}
+
+const fn drc_module_state(cur: FpsModuleEnable, enable: bool) -> FpsModuleEnable {
+    FpsModuleEnable { drc: enable, ..cur }
+}
+
+fn has_yes_flag(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--yes")
+}
+
+fn require_input_confirm(args: &[String]) -> Result<(), &'static str> {
+    if has_yes_flag(args) {
+        Ok(())
+    } else {
+        Err("input switch (FW 176) is write-only and may cut USB audio; re-run with --yes")
+    }
+}
+
+fn format_fps_eq_list_line(
+    slot: u8,
+    active: u8,
+    predefined_start: u8,
+    raw_name: &str,
+    pre_gain: f32,
+) -> String {
+    let kind = if slot < predefined_start { "RW" } else { "RO" };
+    let mark = if slot == active { "*" } else { " " };
+    format!(
+        "{mark}[{slot:2}] ({kind}) {:<20} pre_gain={pre_gain:+.2} dB",
+        preset_display_name(raw_name)
+    )
+}
+
+fn handle_fps_eq_with<T: Transport>(
+    client: &mut C3Client<T>,
+    args: &[String],
+) -> Result<String, Box<dyn std::error::Error>> {
+    use std::fmt::Write as _;
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    let fw = client.firmware_version()?;
+    let layout = fps_eq_layout(fw)
+        .ok_or_else(|| format!("10-band FPS PEQ requires FW >= 1.5 (found {fw})"))?;
+    let uac = client.current_uac_mode()?;
+    if !uac.is_uac1() {
+        return Err(
+            "10-band FPS PEQ reads return zeros in UAC 2.0; switch to UAC 1.0 first".into(),
+        );
+    }
+    let mut out = String::new();
+    match sub {
+        "list" => {
+            let active = client.fps_eq_mode()?;
+            let _ = writeln!(
+                out,
+                "FPS PEQ active slot: {active} | Slots: {} ({} RW + {} RO)",
+                layout.total_count,
+                layout.custom_count,
+                layout.total_count - layout.custom_count
+            );
+            for slot in 0..layout.total_count {
+                let raw = client.fps_eq_mode_name(slot)?;
+                let pg = client.fps_eq_pre_gain(slot)?;
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    format_fps_eq_list_line(slot, active, layout.predefined_start, &raw, pg)
+                );
+            }
+            Ok(out)
+        }
+        "show" => {
+            let slot: u8 = args
+                .get(1)
+                .ok_or("usage: fosi-c3 fps-eq show <slot>")?
+                .parse()
+                .map_err(|_| "usage: fosi-c3 fps-eq show <slot>")?;
+            let raw = client.fps_eq_mode_name(slot)?;
+            let pg = client.fps_eq_pre_gain(slot)?;
+            let _ = writeln!(
+                out,
+                "FPS Slot {slot} '{}' | pre_gain={pg:+.2} dB",
+                preset_display_name(&raw)
+            );
+            for b in 0..FPS_EQ_BANDS {
+                let band = client.fps_eq_band(b as u8, slot)?;
+                let _ = writeln!(
+                    out,
+                    "  b{b}: {} {:<2} fc={:8.1} Hz  q={:5.2}  gain={:+6.2} dB",
+                    if band.enabled { "ON " } else { "OFF" },
+                    band.filter_type.label(),
+                    band.freq_hz,
+                    band.q,
+                    band.gain_db
+                );
+            }
+            Ok(out)
+        }
+        _ => Err("usage: fosi-c3 fps-eq <list|show <slot>>".into()),
     }
 }
 
@@ -1049,6 +1332,218 @@ mod tests {
         assert!(run(&args(&["dump-trace"])).is_err());
         assert!(run(&args(&["mic-check", "--secs"])).is_err());
         assert!(run(&args(&["mic-check", "--bogus"])).is_err());
+        assert!(run(&args(&["input", "opt"])).is_err());
+        assert!(run(&args(&["input", "bogus", "--yes"])).is_err());
+        assert!(run(&args(&["mode", "work", "--bogus"])).is_err());
+        assert!(run(&args(&["mode", "work", "--drc"])).is_err());
+        assert!(run(&args(&["mode", "work", "--drc", "5"])).is_err());
+    }
+
+    #[test]
+    fn fw162_cli_parsers_validate_voice_input_and_work_options() {
+        assert_eq!(parse_voice_mode("original").unwrap(), VoiceMode::Original);
+        assert_eq!(parse_voice_mode("Cartoon").unwrap(), VoiceMode::Cartoon);
+        assert_eq!(parse_voice_mode("2").unwrap(), VoiceMode::Female);
+        assert_eq!(parse_voice_mode("male").unwrap(), VoiceMode::Male);
+        assert_eq!(parse_voice_mode("monster").unwrap(), VoiceMode::Monster);
+        assert!(parse_voice_mode("alien").is_err());
+
+        assert_eq!(parse_input_source("usb").unwrap(), InputSource::Usb);
+        assert_eq!(parse_input_source("OPT").unwrap(), InputSource::Opt);
+        assert_eq!(parse_input_source("coa").unwrap(), InputSource::Coax);
+        assert!(parse_input_source("hdmi").is_err());
+
+        assert_eq!(
+            parse_work_mode_args(&[]).unwrap(),
+            WorkModeOptions::default()
+        );
+        assert_eq!(
+            parse_work_mode_args(&args(&["--monitor", "--drc", "2"])).unwrap(),
+            WorkModeOptions {
+                monitor: Some(true),
+                drc_level: Some(2),
+            }
+        );
+        assert_eq!(
+            parse_work_mode_args(&args(&["--no-monitor"])).unwrap(),
+            WorkModeOptions {
+                monitor: Some(false),
+                drc_level: None,
+            }
+        );
+        assert!(
+            parse_work_mode_args(&args(&["--drc", "4"]))
+                .unwrap()
+                .drc_level
+                == Some(4)
+        );
+        assert!(parse_work_mode_args(&args(&["--drc", "5"])).is_err());
+        assert!(parse_work_mode_args(&args(&["--drc", "abc"])).is_err());
+        assert!(parse_work_mode_args(&args(&["--drc"])).is_err());
+        assert!(parse_work_mode_args(&args(&["--bad"])).is_err());
+
+        let help = format_help_text();
+        assert!(help.contains("monitor") && help.contains("drc") && help.contains("fps-eq"));
+
+        assert_eq!(
+            parse_mode_action(&args(&["work", "--monitor"])).unwrap(),
+            ModeAction::Work(WorkModeOptions {
+                monitor: Some(true),
+                drc_level: None,
+            })
+        );
+        assert_eq!(
+            parse_mode_action(&args(&["call"])).unwrap(),
+            ModeAction::Work(WorkModeOptions::default())
+        );
+        assert_eq!(
+            parse_mode_action(&args(&["music"])).unwrap(),
+            ModeAction::Music
+        );
+        assert_eq!(
+            parse_mode_action(&args(&["hifi"])).unwrap(),
+            ModeAction::Music
+        );
+        assert!(parse_mode_action(&args(&["bad"])).is_err());
+
+        assert!(resolve_toggle_arg("on", false, "u").unwrap());
+        assert!(!resolve_toggle_arg("off", true, "u").unwrap());
+        assert!(resolve_toggle_arg("toggle", false, "u").unwrap());
+        assert!(!resolve_toggle_arg("toggle", true, "u").unwrap());
+        assert!(resolve_toggle_arg("bad", false, "u").is_err());
+
+        let cur = FpsModuleEnable {
+            drc: false,
+            fps: true,
+            eq: true,
+        };
+        assert_eq!(
+            drc_module_state(cur, true),
+            FpsModuleEnable {
+                drc: true,
+                fps: true,
+                eq: true,
+            }
+        );
+        assert_eq!(
+            drc_module_state(
+                FpsModuleEnable {
+                    drc: true,
+                    fps: true,
+                    eq: false,
+                },
+                false,
+            ),
+            FpsModuleEnable {
+                drc: false,
+                fps: true,
+                eq: false,
+            }
+        );
+
+        assert!(!has_yes_flag(&[]));
+        assert!(!has_yes_flag(&args(&["--no"])));
+        assert!(has_yes_flag(&args(&["--yes"])));
+        assert!(require_input_confirm(&[]).is_err());
+        assert!(require_input_confirm(&args(&["--yes"])).is_ok());
+
+        let rw_line = format_fps_eq_list_line(19, 19, 20, "custom", -1.5);
+        assert!(rw_line.starts_with('*') && rw_line.contains("(RW)"));
+        let ro_line = format_fps_eq_list_line(20, 19, 20, "voice", -3.0);
+        assert!(ro_line.starts_with(' ') && ro_line.contains("(RO)"));
+
+        struct SeqTransport {
+            info: fosi_c3_core::hid::HidDeviceInfo,
+            replies: std::collections::VecDeque<[u8; 64]>,
+        }
+        impl SeqTransport {
+            fn new(replies: Vec<[u8; 64]>) -> Self {
+                Self {
+                    info: fosi_c3_core::hid::HidDeviceInfo {
+                        dev_path: PathBuf::from("/dev/hidraw9"),
+                        vendor_id: 0x152B,
+                        product_id: 0x21C1,
+                        hid_name: "Fosi Test".into(),
+                        has_vendor_ff83: true,
+                        report_desc_len: 83,
+                    },
+                    replies: replies.into(),
+                }
+            }
+        }
+        impl Transport for SeqTransport {
+            fn info(&self) -> &fosi_c3_core::hid::HidDeviceInfo {
+                &self.info
+            }
+            fn write_output(&mut self, _pkt: &[u8; 64]) -> Result<(), HidError> {
+                Ok(())
+            }
+            fn get_feature(&mut self) -> Result<[u8; 64], HidError> {
+                self.replies.pop_front().ok_or(HidError::Disconnected)
+            }
+            fn sleep(&mut self, _dur: Duration) {}
+        }
+        let mk = |cmd: fosi_c3_core::proto::Cmd, payload: &[u8]| -> [u8; 64] {
+            let mut b = [0u8; 64];
+            b[0] = 0x01;
+            b[1] = 0x77;
+            b[2] = cmd as u8;
+            b[3..3 + payload.len()].copy_from_slice(payload);
+            b
+        };
+        use fosi_c3_core::proto::Cmd;
+        // UAC 2.0 rejects handle_fps_eq_with.
+        let mut uac2 = vec![0u8];
+        uac2.extend_from_slice(b"UAC2.0\0\0");
+        let mut c_u2 = C3Client::new(SeqTransport::new(vec![
+            mk(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk(Cmd::GetCurrentUacMode, &uac2),
+        ]));
+        assert!(handle_fps_eq_with(&mut c_u2, &args(&["list"])).is_err());
+
+        // list succeeds on FW 1.5 (25 slots) and prints * active & RW/RO boundaries.
+        let mut uac1 = vec![1u8];
+        uac1.extend_from_slice(b"UAC1.0\0\0");
+        let mut list_r = vec![
+            mk(Cmd::GetFirmwareVersion, &[0x01, 0x05, 0x13]),
+            mk(Cmd::GetCurrentUacMode, &uac1),
+            mk(Cmd::GetFpsEqMode, &[9]),
+        ];
+        for s in 0..25u8 {
+            let mut nm = vec![s];
+            nm.extend_from_slice(b"slot\0");
+            list_r.push(mk(Cmd::GetFpsEqModeName, &nm));
+            let mut pg = vec![s];
+            pg.extend_from_slice(&0.0_f32.to_le_bytes());
+            list_r.push(mk(Cmd::GetFpsPreGain, &pg));
+        }
+        let mut c_list = C3Client::new(SeqTransport::new(list_r));
+        let list_txt = handle_fps_eq_with(&mut c_list, &args(&["list"])).unwrap();
+        assert!(list_txt.contains("*[ 9] (RW)"));
+        assert!(list_txt.contains(" [10] (RO)"));
+
+        // show succeeds on slot 24.
+        let mut nm24 = vec![24u8];
+        nm24.extend_from_slice(b"voice\0");
+        let mut pg24 = vec![24u8];
+        pg24.extend_from_slice(&(-3.0_f32).to_le_bytes());
+        let mut show_r = vec![
+            mk(Cmd::GetFirmwareVersion, &[0x01, 0x05, 0x13]),
+            mk(Cmd::GetCurrentUacMode, &uac1),
+            mk(Cmd::GetFpsEqModeName, &nm24),
+            mk(Cmd::GetFpsPreGain, &pg24),
+        ];
+        for b in 0..10u8 {
+            let mut bp = vec![b, 24u8, 1u8, 0u8];
+            bp.extend_from_slice(&1000.0_f32.to_le_bytes());
+            bp.extend_from_slice(&1.0_f32.to_le_bytes());
+            bp.extend_from_slice(&0.0_f32.to_le_bytes());
+            show_r.push(mk(Cmd::GetFpsEqBand, &bp));
+        }
+        let mut c_show = C3Client::new(SeqTransport::new(show_r));
+        let show_txt = handle_fps_eq_with(&mut c_show, &args(&["show", "24"])).unwrap();
+        assert!(show_txt.contains("FPS Slot 24 'voice'"));
+        assert!(show_txt.contains("b9: ON  PK"));
     }
 
     #[test]

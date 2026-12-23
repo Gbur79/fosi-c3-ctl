@@ -1143,6 +1143,10 @@ mod tests {
                 raw_rgb: [0, 0, 0],
             },
             ns_process: None,
+            listen_switch: None,
+            ns_voice_mode: None,
+            fps_module_enable: None,
+            fps_drc_mode: None,
         }
     }
 

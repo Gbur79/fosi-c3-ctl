@@ -1472,6 +1472,10 @@ mod tests {
                 raw_rgb: [0, 0, 0],
             },
             ns_process: None,
+            listen_switch: None,
+            ns_voice_mode: None,
+            fps_module_enable: None,
+            fps_drc_mode: None,
         };
         let init = resolve_snapshot_from_probe(
             None,
@@ -1657,6 +1661,10 @@ mod tests {
                 raw_rgb: [0, 0, 0],
             },
             ns_process: Some(true),
+            listen_switch: None,
+            ns_voice_mode: None,
+            fps_module_enable: None,
+            fps_drc_mode: None,
         }
     }
 
