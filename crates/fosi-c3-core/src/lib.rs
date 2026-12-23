@@ -7,6 +7,7 @@ pub mod icon;
 pub mod mic;
 pub mod peq;
 pub mod pipewire_hygiene;
+pub mod profiles;
 pub mod proto;
 pub mod reducer;
 pub mod update;

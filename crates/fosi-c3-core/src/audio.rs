@@ -266,11 +266,14 @@ pub fn parse_wpctl_status(text: &str) -> (Vec<SinkSummary>, bool, bool) {
     )
 }
 
-/// Returns `true` if a PipeWire sink description or object name refers to the Fosi C3
-/// `filter-chain` PEQ virtual sink rather than the physical hardware sink.
+/// Returns `true` if a PipeWire sink description or object name refers to a Fosi C3
+/// `filter-chain` virtual sink (Hybrid PEQ or Comms Clarity) rather than the physical hardware sink.
 pub fn is_fosi_filter_chain_sink_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.contains("hybrid peq") || lower.contains("effect_input.fosi_c3_peq")
+    lower.contains("hybrid peq")
+        || lower.contains("effect_input.fosi_c3_peq")
+        || lower.contains("fosi c3 comms")
+        || lower.contains("effect_input.fosi_c3_comms")
 }
 
 /// Returns `true` if a PipeWire sink description or object name refers to the physical
@@ -313,6 +316,34 @@ pub(crate) fn resolve_config_home_from(
 pub(crate) fn resolve_config_home() -> Option<PathBuf> {
     resolve_config_home_from(
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+/// Resolves the XDG state directory, ignoring empty or relative `XDG_STATE_HOME` / `HOME`.
+pub(crate) fn resolve_state_home_from(
+    xdg: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if let Some(raw) = xdg {
+        let p = PathBuf::from(raw);
+        if !raw.is_empty() && p.is_absolute() {
+            return Some(p);
+        }
+    }
+    if let Some(raw) = home {
+        let p = PathBuf::from(raw);
+        if !raw.is_empty() && p.is_absolute() {
+            return Some(p.join(".local/state"));
+        }
+    }
+    None
+}
+
+/// Resolves the active user's absolute state directory per XDG Base Directory rules.
+pub(crate) fn resolve_state_home() -> Option<PathBuf> {
+    resolve_state_home_from(
+        std::env::var_os("XDG_STATE_HOME").as_deref(),
         std::env::var_os("HOME").as_deref(),
     )
 }
@@ -607,8 +638,15 @@ Audio
         assert!(is_fosi_filter_chain_sink_name(
             "Fosi C3 Hybrid PEQ (MMX 330 Pro)"
         ));
+        assert!(is_fosi_filter_chain_sink_name(
+            "Fosi C3 Comms Clarity (MMX 330 PRO)"
+        ));
+        assert!(is_fosi_filter_chain_sink_name("effect_input.fosi_c3_comms"));
         assert!(!is_fosi_hardware_sink_name(
             "Fosi C3 Hybrid PEQ (MMX 330 Pro)"
+        ));
+        assert!(!is_fosi_hardware_sink_name(
+            "Fosi C3 Comms Clarity (MMX 330 PRO)"
         ));
         assert!(is_fosi_hardware_sink_name("Fosi Audio C3 Analog Stereo"));
 
@@ -655,5 +693,25 @@ Audio
             None
         );
         assert_eq!(resolve_config_home_from(None, Some(OsStr::new(""))), None);
+        assert_eq!(
+            resolve_state_home_from(
+                Some(OsStr::new("relative/state")),
+                Some(OsStr::new("/home/u"))
+            ),
+            Some(PathBuf::from("/home/u/.local/state"))
+        );
+        assert_eq!(
+            resolve_state_home_from(Some(OsStr::new("")), Some(OsStr::new("/home/u"))),
+            Some(PathBuf::from("/home/u/.local/state"))
+        );
+        assert_eq!(
+            resolve_state_home_from(Some(OsStr::new("/abs/state")), Some(OsStr::new("/home/u"))),
+            Some(PathBuf::from("/abs/state"))
+        );
+        assert_eq!(
+            resolve_state_home_from(Some(OsStr::new("rel")), Some(OsStr::new("rel-home"))),
+            None
+        );
+        assert_eq!(resolve_state_home_from(None, Some(OsStr::new(""))), None);
     }
 }

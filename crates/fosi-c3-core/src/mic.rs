@@ -172,6 +172,114 @@ pub fn mic_test_hint(is_uac1: bool, fosi_source_available: bool) -> &'static str
 
 pub const MIC_MAX_DURATION_SECS: u64 = 10;
 pub const MIC_TIMEOUT_GRACE_SECS: u64 = 5;
+pub const MIC_HPF_MIN_HZ: f64 = 80.0;
+pub const MIC_HPF_MAX_HZ: f64 = 100.0;
+pub const MIC_LOW_VOLUME_THRESHOLD: f64 = 0.30;
+
+/// PipeWire mono microphone hygiene filter specification for Work / Call mode.
+///
+/// PipeWire's RBJ `bq_highpass` is a 2nd-order filter (12 dB/octave; Butterworth at `Q = 0.71`).
+/// Forcing `channels = 1` (`MONO`) prevents dead-channel stereo capture from the C3's 2ch UAC 1.0 stream.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MicHygieneSpec {
+    pub channels: u8,
+    pub hpf_hz: f64,
+    pub hpf_q: f64,
+    pub notch_hz: Option<f64>,
+    pub notch_gain_db: f64,
+    pub notch_q: f64,
+}
+
+/// Reference mono microphone hygiene spec for beyerdynamic MMX 330 PRO:
+/// `channels = 1`, HPF `95 Hz` (`Q = 0.71`, 12 dB/oct), sibilance trim `6.5 kHz -2.5 dB Q=2.0`.
+pub fn mmx_330_pro_mic_hygiene() -> MicHygieneSpec {
+    MicHygieneSpec {
+        channels: 1,
+        hpf_hz: 95.0,
+        hpf_q: 0.71,
+        notch_hz: Some(6_500.0),
+        notch_gain_db: -2.5,
+        notch_q: 2.0,
+    }
+}
+
+/// Validates a mono microphone hygiene specification (fail-closed on stereo, out-of-range HPF, or non-finite values).
+pub fn validate_mic_hygiene(spec: &MicHygieneSpec) -> Result<(), String> {
+    if spec.channels != 1 {
+        return Err(format!(
+            "mic hygiene requires mono (channels = 1), got {}",
+            spec.channels
+        ));
+    }
+    if !spec.hpf_hz.is_finite() || !(MIC_HPF_MIN_HZ..=MIC_HPF_MAX_HZ).contains(&spec.hpf_hz) {
+        return Err(format!(
+            "mic HPF {} Hz must be in {MIC_HPF_MIN_HZ}..={MIC_HPF_MAX_HZ} Hz",
+            spec.hpf_hz
+        ));
+    }
+    if !spec.hpf_q.is_finite() || !(0.1..=10.0).contains(&spec.hpf_q) {
+        return Err(format!(
+            "mic HPF Q {} must be finite in 0.1..=10.0",
+            spec.hpf_q
+        ));
+    }
+    if let Some(hz) = spec.notch_hz {
+        if !hz.is_finite() || !(20.0..=20_000.0).contains(&hz) {
+            return Err(format!("mic notch {hz} Hz must be finite in 20..=20000 Hz"));
+        }
+        if !spec.notch_gain_db.is_finite() || !(-12.0..=12.0).contains(&spec.notch_gain_db) {
+            return Err(format!(
+                "mic notch gain {} dB must be finite in -12..=12 dB",
+                spec.notch_gain_db
+            ));
+        }
+        if !spec.notch_q.is_finite() || !(0.1..=10.0).contains(&spec.notch_q) {
+            return Err(format!(
+                "mic notch Q {} must be finite in 0.1..=10.0",
+                spec.notch_q
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Non-destructive Work/Call microphone readiness notice (never auto-raises volume).
+pub fn evaluate_mic_readiness(source_volume: Option<f64>, source_muted: bool) -> Option<String> {
+    if source_muted {
+        return Some("C3 mic is muted in PipeWire (unmute before joining a call)".into());
+    }
+    if let Some(vol) = source_volume
+        && vol.is_finite()
+        && vol < MIC_LOW_VOLUME_THRESHOLD
+    {
+        let pct = (vol.max(0.0) * 100.0).round() as u32;
+        return Some(format!(
+            "C3 mic input volume is low ({pct}% < 30%) — consider raising it to ~75%"
+        ));
+    }
+    None
+}
+
+/// Detects double noise-reduction (C3 HW AI NR vs PipeWire RNNoise / conferencing app)
+/// and double acoustic echo cancellation (PipeWire AEC vs conferencing app AEC).
+pub fn check_nr_aec_conflicts(
+    hw_ai_nr: bool,
+    pw_rnnoise: bool,
+    app_nr: bool,
+    pw_aec: bool,
+    app_aec: bool,
+) -> Vec<&'static str> {
+    let mut warnings = Vec::new();
+    let nr_count = u8::from(hw_ai_nr) + u8::from(pw_rnnoise) + u8::from(app_nr);
+    if nr_count >= 2 {
+        warnings.push("DOUBLE-NR: multiple noise-reduction stages enabled (AI NR / RNNoise / app) — keep only one");
+    }
+    if pw_aec && app_aec {
+        warnings
+            .push("DOUBLE-AEC: both PipeWire echo-cancel and app AEC are enabled — keep only one");
+    }
+    warnings
+}
 
 /// Computes the hard subprocess timeout for `record_s16le_stereo_ram`.
 pub fn record_timeout_secs(secs: u64) -> u64 {
@@ -392,5 +500,140 @@ mod tests {
             io::ErrorKind::InvalidInput
         );
         assert!(playback_s16le_stereo_ram(&[], 48_000).is_ok());
+    }
+
+    #[test]
+    fn mic_hygiene_spec_validation_readiness_and_conflicts() {
+        let mmx = mmx_330_pro_mic_hygiene();
+        assert_eq!(mmx.channels, 1);
+        assert_eq!(mmx.hpf_hz, 95.0);
+        assert_eq!(mmx.notch_hz, Some(6_500.0));
+        assert_eq!(mmx.notch_gain_db, -2.5);
+        assert_eq!(mmx.notch_q, 2.0);
+        assert!(validate_mic_hygiene(&mmx).is_ok());
+
+        assert!(
+            validate_mic_hygiene(&MicHygieneSpec {
+                channels: 2,
+                ..mmx.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_mic_hygiene(&MicHygieneSpec {
+                hpf_hz: 79.9,
+                ..mmx.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_mic_hygiene(&MicHygieneSpec {
+                hpf_hz: 100.1,
+                ..mmx.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_mic_hygiene(&MicHygieneSpec {
+                hpf_hz: f64::NAN,
+                ..mmx.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_mic_hygiene(&MicHygieneSpec {
+                hpf_q: 0.0,
+                ..mmx.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_mic_hygiene(&MicHygieneSpec {
+                notch_hz: Some(15.0),
+                ..mmx.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_mic_hygiene(&MicHygieneSpec {
+                notch_gain_db: -13.0,
+                ..mmx.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_mic_hygiene(&MicHygieneSpec {
+                notch_q: 11.0,
+                ..mmx.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_mic_hygiene(&MicHygieneSpec {
+                notch_hz: None,
+                ..mmx
+            })
+            .is_ok()
+        );
+        assert!(
+            validate_mic_hygiene(&MicHygieneSpec {
+                channels: 1,
+                hpf_hz: 80.0,
+                hpf_q: 0.71,
+                notch_hz: None,
+                notch_gain_db: 0.0,
+                notch_q: 1.0,
+            })
+            .is_ok()
+        );
+        assert!(
+            validate_mic_hygiene(&MicHygieneSpec {
+                channels: 1,
+                hpf_hz: 100.0,
+                hpf_q: 0.71,
+                notch_hz: None,
+                notch_gain_db: 0.0,
+                notch_q: 1.0,
+            })
+            .is_ok()
+        );
+
+        assert!(
+            evaluate_mic_readiness(Some(0.75), true)
+                .unwrap()
+                .contains("muted")
+        );
+        assert!(
+            evaluate_mic_readiness(Some(0.20), false)
+                .unwrap()
+                .contains("20%")
+        );
+        assert_eq!(evaluate_mic_readiness(Some(0.30), false), None);
+        assert_eq!(evaluate_mic_readiness(Some(0.74), false), None);
+        assert_eq!(evaluate_mic_readiness(Some(f64::NAN), false), None);
+        assert_eq!(evaluate_mic_readiness(None, false), None);
+
+        assert!(check_nr_aec_conflicts(false, false, false, false, false).is_empty());
+        assert!(check_nr_aec_conflicts(true, false, false, true, false).is_empty());
+        assert_eq!(
+            check_nr_aec_conflicts(true, true, false, false, false).len(),
+            1
+        );
+        assert_eq!(
+            check_nr_aec_conflicts(true, false, true, false, false).len(),
+            1
+        );
+        assert_eq!(
+            check_nr_aec_conflicts(false, true, true, false, false).len(),
+            1
+        );
+        assert_eq!(
+            check_nr_aec_conflicts(false, false, false, true, true).len(),
+            1
+        );
+        assert_eq!(
+            check_nr_aec_conflicts(true, true, false, true, true).len(),
+            2
+        );
     }
 }

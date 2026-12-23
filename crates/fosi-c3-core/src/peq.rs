@@ -1,6 +1,7 @@
-use crate::proto::{EQ_BANDS, EqBand, FilterType};
+use crate::proto::{EQ_BANDS, EqBand, FilterType, GainMode};
 use std::f64::consts::PI;
 use std::fmt;
+use std::path::Path;
 
 pub const FREQ_MIN_HZ: f64 = 20.0;
 pub const FREQ_MAX_HZ: f64 = 20_000.0;
@@ -10,6 +11,25 @@ pub const Q_MIN: f64 = 0.1;
 pub const Q_MAX: f64 = 10.0;
 pub const PREAMP_MIN_DB: i32 = -50;
 pub const PREAMP_MAX_DB: i32 = 0;
+
+fn eval_biquad_coeffs_db(b: [f64; 3], a: [f64; 3], test_freq_hz: f64, fs_hz: f64) -> f64 {
+    let [b0, b1, b2] = b;
+    let [a0, a1, a2] = a;
+    // Half-angle trig identity avoids catastrophic cancellation near DC.
+    let w = 2.0 * PI * test_freq_hz / fs_hz;
+    let s = (0.5 * w).sin();
+    let phi = s * s; // sin^2(w/2)
+
+    let num = ((b0 + b1 + b2) * 0.5).powi(2) - (b0 * b1 + 4.0 * b0 * b2 + b1 * b2) * phi
+        + 4.0 * b0 * b2 * phi * phi;
+    let den = ((a0 + a1 + a2) * 0.5).powi(2) - (a0 * a1 + 4.0 * a0 * a2 + a1 * a2) * phi
+        + 4.0 * a0 * a2 * phi * phi;
+    // Scale factor 4 cancels between numerator and denominator.
+    if den <= 0.0 || num <= 0.0 {
+        return 0.0;
+    }
+    10.0 * (num / den).log10()
+}
 
 /// Evaluates RBJ peaking EQ magnitude response in dB using `f64` precision
 /// and a half-angle `sin^2(w/2)` form that stays accurate at low `f0 / fs` (e.g. 20 Hz @ 384 kHz).
@@ -36,20 +56,97 @@ pub fn peaking_response_db(
     let a1 = -2.0 * cos_w0;
     let a2 = 1.0 - alpha / a;
 
-    // Half-angle trig identity avoids catastrophic cancellation near DC.
-    let w = 2.0 * PI * test_freq_hz / fs_hz;
-    let s = (0.5 * w).sin();
-    let phi = s * s; // sin^2(w/2)
+    eval_biquad_coeffs_db([b0, b1, b2], [a0, a1, a2], test_freq_hz, fs_hz)
+}
 
-    let num = ((b0 + b1 + b2) * 0.5).powi(2) - (b0 * b1 + 4.0 * b0 * b2 + b1 * b2) * phi
-        + 4.0 * b0 * b2 * phi * phi;
-    let den = ((a0 + a1 + a2) * 0.5).powi(2) - (a0 * a1 + 4.0 * a0 * a2 + a1 * a2) * phi
-        + 4.0 * a0 * a2 * phi * phi;
-    // Scale factor 4 cancels between numerator and denominator.
-    if den <= 0.0 || num <= 0.0 {
+/// Evaluates RBJ biquad magnitude response in dB for all PipeWire `bq_*` node types.
+/// `HighPass` (`bq_highpass`) and `LowPass` (`bq_lowpass`) are 2nd-order filters (12 dB/oct;
+/// maximally flat Butterworth alignment at `Q = 0.7071 ≈ 0.71`).
+pub fn biquad_response_db(node: &PwFilterNode, test_freq_hz: f64, fs_hz: f64) -> f64 {
+    if node.freq_hz <= 0.0 || node.q <= 0.0 || test_freq_hz <= 0.0 || node.freq_hz >= fs_hz * 0.5 {
         return 0.0;
     }
-    10.0 * (num / den).log10()
+    let w0 = 2.0 * PI * node.freq_hz / fs_hz;
+    let alpha = w0.sin() / (2.0 * node.q);
+    let cos_w0 = w0.cos();
+    match node.kind {
+        PwFilterKind::Peaking => {
+            peaking_response_db(node.freq_hz, node.q, node.gain_db, test_freq_hz, fs_hz)
+        }
+        PwFilterKind::HighPass => {
+            let b0 = (1.0 + cos_w0) * 0.5;
+            let b1 = -(1.0 + cos_w0);
+            let b2 = b0;
+            let a0 = 1.0 + alpha;
+            let a1 = -2.0 * cos_w0;
+            let a2 = 1.0 - alpha;
+            eval_biquad_coeffs_db([b0, b1, b2], [a0, a1, a2], test_freq_hz, fs_hz)
+        }
+        PwFilterKind::LowPass => {
+            let b0 = (1.0 - cos_w0) * 0.5;
+            let b1 = 1.0 - cos_w0;
+            let b2 = b0;
+            let a0 = 1.0 + alpha;
+            let a1 = -2.0 * cos_w0;
+            let a2 = 1.0 - alpha;
+            eval_biquad_coeffs_db([b0, b1, b2], [a0, a1, a2], test_freq_hz, fs_hz)
+        }
+        PwFilterKind::LowShelf => {
+            if node.gain_db == 0.0 {
+                return 0.0;
+            }
+            let a = 10.0_f64.powf(node.gain_db / 40.0);
+            let s = 2.0 * a.sqrt() * alpha;
+            let b0 = a * ((a + 1.0) - (a - 1.0) * cos_w0 + s);
+            let b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w0);
+            let b2 = a * ((a + 1.0) - (a - 1.0) * cos_w0 - s);
+            let a0 = (a + 1.0) + (a - 1.0) * cos_w0 + s;
+            let a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cos_w0);
+            let a2 = (a + 1.0) + (a - 1.0) * cos_w0 - s;
+            eval_biquad_coeffs_db([b0, b1, b2], [a0, a1, a2], test_freq_hz, fs_hz)
+        }
+        PwFilterKind::HighShelf => {
+            if node.gain_db == 0.0 {
+                return 0.0;
+            }
+            let a = 10.0_f64.powf(node.gain_db / 40.0);
+            let s = 2.0 * a.sqrt() * alpha;
+            let b0 = a * ((a + 1.0) + (a - 1.0) * cos_w0 + s);
+            let b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0);
+            let b2 = a * ((a + 1.0) + (a - 1.0) * cos_w0 - s);
+            let a0 = (a + 1.0) - (a - 1.0) * cos_w0 + s;
+            let a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cos_w0);
+            let a2 = (a + 1.0) - (a - 1.0) * cos_w0 - s;
+            eval_biquad_coeffs_db([b0, b1, b2], [a0, a1, a2], test_freq_hz, fs_hz)
+        }
+    }
+}
+
+/// Computes worst-case positive boost (in dB) for a PipeWire `bq_*` chain across a 512-point
+/// log grid (10 Hz..24 kHz) unioned with every filter's exact center/corner frequency.
+pub fn worst_case_pw_peak_boost_db(filters: &[PwFilterNode], sample_rates: &[f64]) -> f64 {
+    if filters.is_empty() || sample_rates.is_empty() {
+        return 0.0;
+    }
+    let mut freqs = Vec::with_capacity(512 + filters.len());
+    for i in 0..512 {
+        let ratio = i as f64 / 511.0;
+        freqs.push(10.0 * (2400.0_f64).powf(ratio));
+    }
+    for f in filters {
+        freqs.push(f.freq_hz);
+    }
+    let mut max_db = 0.0_f64;
+    for &fs in sample_rates {
+        for &tf in &freqs {
+            let sum_db: f64 = filters
+                .iter()
+                .map(|node| biquad_response_db(node, tf, fs))
+                .sum();
+            max_db = max_db.max(sum_db);
+        }
+    }
+    max_db
 }
 
 /// Computes worst-case positive boost (in dB) across a 512-point log grid (10 Hz..24 kHz)
@@ -99,11 +196,16 @@ pub struct ApoProfile {
     pub bands: [EqBand; EQ_BANDS],
 }
 
+/// PipeWire RBJ biquad filter node kind.
+/// `HighPass` (`bq_highpass`) and `LowPass` (`bq_lowpass`) are 2nd-order filters (12 dB/octave;
+/// Butterworth maximally flat at `Q = 0.7071 ≈ 0.71`) and omit the `Gain` control parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PwFilterKind {
     Peaking,
     LowShelf,
     HighShelf,
+    HighPass,
+    LowPass,
 }
 
 impl PwFilterKind {
@@ -112,7 +214,14 @@ impl PwFilterKind {
             Self::Peaking => "bq_peaking",
             Self::LowShelf => "bq_lowshelf",
             Self::HighShelf => "bq_highshelf",
+            Self::HighPass => "bq_highpass",
+            Self::LowPass => "bq_lowpass",
         }
+    }
+
+    /// Returns `true` if this PipeWire biquad node accepts a `Gain` control parameter.
+    pub fn uses_gain(self) -> bool {
+        !matches!(self, Self::HighPass | Self::LowPass)
     }
 }
 
@@ -177,6 +286,8 @@ pub fn parse_apo_full(text: &str) -> Result<ApoFullProfile, PeqError> {
             "PK" | "PEQ" => PwFilterKind::Peaking,
             "LSC" | "LS" => PwFilterKind::LowShelf,
             "HSC" | "HS" => PwFilterKind::HighShelf,
+            "HP" | "HPQ" => PwFilterKind::HighPass,
+            "LP" | "LPQ" => PwFilterKind::LowPass,
             other => {
                 return Err(PeqError::UnsupportedFilter {
                     line: line_no,
@@ -188,10 +299,14 @@ pub fn parse_apo_full(text: &str) -> Result<ApoFullProfile, PeqError> {
             line: line_no,
             detail: "filter missing Fc".to_string(),
         })?;
-        let gain = parse_kv_f64(&tokens[2..], "gain").ok_or_else(|| PeqError::MissingField {
-            line: line_no,
-            detail: "filter missing Gain".to_string(),
-        })?;
+        let gain = if kind.uses_gain() {
+            parse_kv_f64(&tokens[2..], "gain").ok_or_else(|| PeqError::MissingField {
+                line: line_no,
+                detail: "filter missing Gain".to_string(),
+            })?
+        } else {
+            parse_kv_f64(&tokens[2..], "gain").unwrap_or(0.0)
+        };
         let q = parse_kv_f64(&tokens[2..], "q").unwrap_or(0.71);
         validate_band(line_no, fc, gain, q)?;
         filters.push(PwFilterNode {
@@ -383,6 +498,434 @@ pub fn safe_import_preamp_db(apo_preamp: Option<f64>, bands: &[EqBand]) -> i32 {
     from_file.min(min_for_peak)
 }
 
+/// Validates a `PwFilterNode` (finite & within safe range).
+pub fn validate_pw_filter(line: usize, node: &PwFilterNode) -> Result<(), PeqError> {
+    let gain = if node.kind.uses_gain() {
+        node.gain_db
+    } else {
+        0.0
+    };
+    validate_band(line, node.freq_hz, gain, node.q)
+}
+
+/// Computes safe floating-point preamp headroom for a PipeWire `bq_*` cascade (Stage 3).
+/// Rejects non-finite baseline preamp or filter coefficients (fail-closed).
+pub fn compute_cascade_preamp_db(
+    base_preamp_db: Option<f64>,
+    filters: &[PwFilterNode],
+) -> Result<f64, PeqError> {
+    for (idx, f) in filters.iter().enumerate() {
+        validate_pw_filter(idx + 1, f)?;
+    }
+    let base = match base_preamp_db {
+        Some(v) if !v.is_finite() => {
+            return Err(PeqError::OutOfRange {
+                line: 0,
+                detail: "non-finite cascade base preamp".to_string(),
+            });
+        }
+        Some(v) => v.min(0.0).clamp(f64::from(PREAMP_MIN_DB), 0.0),
+        None => 0.0,
+    };
+    let peak = worst_case_pw_peak_boost_db(filters, &[44_100.0, 48_000.0, 96_000.0]);
+    let required = f64::from(safe_hardware_preamp_db(peak));
+    Ok(base.min(required))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriverType {
+    Iem,
+    ClosedBack,
+    OpenBack,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeadphoneSpec {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub alias_of: Option<&'static str>,
+    pub aliases: &'static [&'static str],
+    pub driver_type: DriverType,
+    pub impedance_ohm: u16,
+    pub has_mic: bool,
+    pub recommended_gain: GainMode,
+}
+
+/// Static deterministic headphone catalog (offline runtime; zero LLM guesses).
+/// First reference preset: `beyerdynamic MMX 330 PRO` (alias `DT 900 PRO X`, 48 Ω, Low Gain, Open-back).
+pub const BUILTIN_HEADPHONES: &[HeadphoneSpec] = &[HeadphoneSpec {
+    id: "beyerdynamic-mmx-330-pro",
+    display_name: "beyerdynamic MMX 330 PRO",
+    alias_of: Some("beyerdynamic DT 900 PRO X"),
+    aliases: &[
+        "mmx 330 pro",
+        "mmx330pro",
+        "beyerdynamic mmx 330 pro",
+        "dt 900 pro x",
+        "dt900prox",
+        "beyerdynamic dt 900 pro x",
+    ],
+    driver_type: DriverType::OpenBack,
+    impedance_ohm: 48,
+    has_mic: true,
+    recommended_gain: GainMode::Low,
+}];
+
+/// Case-insensitive lookup by `id`, `display_name`, `alias_of`, or known alias.
+pub fn find_headphone_spec(query: &str) -> Option<&'static HeadphoneSpec> {
+    let norm = query.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+        return None;
+    }
+    BUILTIN_HEADPHONES.iter().find(|spec| {
+        spec.id.eq_ignore_ascii_case(&norm)
+            || spec.display_name.eq_ignore_ascii_case(&norm)
+            || spec.alias_of.is_some_and(|a| a.eq_ignore_ascii_case(&norm))
+            || spec.aliases.iter().any(|a| a.eq_ignore_ascii_case(&norm))
+    })
+}
+
+/// Stage 1+2 Comms Clarity filter curve for `beyerdynamic MMX 330 PRO` (alias `DT 900 PRO X`):
+/// - HPF 100 Hz Q=0.71 (`bq_highpass`, 12 dB/oct Butterworth)
+/// - 250 Hz -2.0 dB Q=1.2
+/// - 1750 Hz -1.5 dB Q=1.0
+/// - 3300 Hz +3.5 dB Q=1.8 (ANSI S3.5 SII presence band)
+/// - 6500 Hz -4.5 dB Q=2.5 (sibilance reduction)
+/// - 8200 Hz -3.0 dB Q=3.5 (treble glare control)
+/// - LPF 9500 Hz Q=0.71 (`bq_lowpass`, 12 dB/oct Butterworth)
+pub fn mmx_330_pro_comms_filters() -> Vec<PwFilterNode> {
+    vec![
+        PwFilterNode {
+            kind: PwFilterKind::HighPass,
+            freq_hz: 100.0,
+            gain_db: 0.0,
+            q: 0.71,
+        },
+        PwFilterNode {
+            kind: PwFilterKind::Peaking,
+            freq_hz: 250.0,
+            gain_db: -2.0,
+            q: 1.2,
+        },
+        PwFilterNode {
+            kind: PwFilterKind::Peaking,
+            freq_hz: 1_750.0,
+            gain_db: -1.5,
+            q: 1.0,
+        },
+        PwFilterNode {
+            kind: PwFilterKind::Peaking,
+            freq_hz: 3_300.0,
+            gain_db: 3.5,
+            q: 1.8,
+        },
+        PwFilterNode {
+            kind: PwFilterKind::Peaking,
+            freq_hz: 6_500.0,
+            gain_db: -4.5,
+            q: 2.5,
+        },
+        PwFilterNode {
+            kind: PwFilterKind::Peaking,
+            freq_hz: 8_200.0,
+            gain_db: -3.0,
+            q: 3.5,
+        },
+        PwFilterNode {
+            kind: PwFilterKind::LowPass,
+            freq_hz: 9_500.0,
+            gain_db: 0.0,
+            q: 0.71,
+        },
+    ]
+}
+
+/// Default ANSI S3.5 Speech Intelligibility Index (SII) Stage 2 overlay for generic / AutoEQ profiles.
+pub fn default_ansi_s35_sii_overlay() -> Vec<PwFilterNode> {
+    vec![
+        PwFilterNode {
+            kind: PwFilterKind::HighPass,
+            freq_hz: 90.0,
+            gain_db: 0.0,
+            q: 0.71,
+        },
+        PwFilterNode {
+            kind: PwFilterKind::Peaking,
+            freq_hz: 250.0,
+            gain_db: -1.5,
+            q: 1.2,
+        },
+        PwFilterNode {
+            kind: PwFilterKind::Peaking,
+            freq_hz: 2_800.0,
+            gain_db: 2.5,
+            q: 1.4,
+        },
+        PwFilterNode {
+            kind: PwFilterKind::LowPass,
+            freq_hz: 9_000.0,
+            gain_db: 0.0,
+            q: 0.71,
+        },
+    ]
+}
+
+pub const COMMS_PREAMP_MMX_330_PRO_DB: f64 = -4.0;
+pub const COMMS_COMP_RATIO_MIN: f64 = 3.0;
+pub const COMMS_COMP_RATIO_MAX: f64 = 4.0;
+pub const COMMS_COMP_ATTACK_MIN_MS: f64 = 5.0;
+pub const COMMS_COMP_ATTACK_MAX_MS: f64 = 10.0;
+pub const COMMS_COMP_RELEASE_MIN_MS: f64 = 100.0;
+pub const COMMS_COMP_RELEASE_MAX_MS: f64 = 150.0;
+
+/// Stage 4 optional dynamics compressor settings for Work / Call Comms Clarity.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CompressorConfig {
+    pub ratio: f64,
+    pub attack_ms: f64,
+    pub release_ms: f64,
+    pub threshold_db: f64,
+    pub makeup_db: f64,
+}
+
+impl Default for CompressorConfig {
+    fn default() -> Self {
+        Self {
+            ratio: 3.0,
+            attack_ms: 8.0,
+            release_ms: 120.0,
+            threshold_db: -18.0,
+            makeup_db: 0.0,
+        }
+    }
+}
+
+/// Validates Stage 4 Comms Clarity compressor bounds (`Ratio 3:1..4:1`, `Attack 5..10 ms`, `Release 100..150 ms`).
+pub fn validate_comms_compressor(cfg: &CompressorConfig) -> Result<(), PeqError> {
+    if !cfg.ratio.is_finite() || !(COMMS_COMP_RATIO_MIN..=COMMS_COMP_RATIO_MAX).contains(&cfg.ratio)
+    {
+        return Err(PeqError::OutOfRange {
+            line: 0,
+            detail: format!(
+                "compressor ratio {} not in {COMMS_COMP_RATIO_MIN}..={COMMS_COMP_RATIO_MAX}",
+                cfg.ratio
+            ),
+        });
+    }
+    if !cfg.attack_ms.is_finite()
+        || !(COMMS_COMP_ATTACK_MIN_MS..=COMMS_COMP_ATTACK_MAX_MS).contains(&cfg.attack_ms)
+    {
+        return Err(PeqError::OutOfRange {
+            line: 0,
+            detail: format!(
+                "compressor attack {} ms not in {COMMS_COMP_ATTACK_MIN_MS}..={COMMS_COMP_ATTACK_MAX_MS}",
+                cfg.attack_ms
+            ),
+        });
+    }
+    if !cfg.release_ms.is_finite()
+        || !(COMMS_COMP_RELEASE_MIN_MS..=COMMS_COMP_RELEASE_MAX_MS).contains(&cfg.release_ms)
+    {
+        return Err(PeqError::OutOfRange {
+            line: 0,
+            detail: format!(
+                "compressor release {} ms not in {COMMS_COMP_RELEASE_MIN_MS}..={COMMS_COMP_RELEASE_MAX_MS}",
+                cfg.release_ms
+            ),
+        });
+    }
+    if !cfg.threshold_db.is_finite() || !(-60.0..=0.0).contains(&cfg.threshold_db) {
+        return Err(PeqError::OutOfRange {
+            line: 0,
+            detail: format!(
+                "compressor threshold {} dB not in -60..=0",
+                cfg.threshold_db
+            ),
+        });
+    }
+    if !cfg.makeup_db.is_finite() || !(0.0..=12.0).contains(&cfg.makeup_db) {
+        return Err(PeqError::OutOfRange {
+            line: 0,
+            detail: format!("compressor makeup {} dB not in 0..=12", cfg.makeup_db),
+        });
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompressorPlugin {
+    LspLv2Stereo,
+    SwhLadspaSc4,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AudioPluginAvailability {
+    pub has_lsp_compressor: bool,
+    pub has_swh_compressor: bool,
+    pub has_rnnoise: bool,
+}
+
+impl AudioPluginAvailability {
+    pub fn preferred_compressor(&self) -> Option<CompressorPlugin> {
+        if self.has_lsp_compressor {
+            Some(CompressorPlugin::LspLv2Stereo)
+        } else if self.has_swh_compressor {
+            Some(CompressorPlugin::SwhLadspaSc4)
+        } else {
+            None
+        }
+    }
+}
+
+/// Pure filesystem scanner for LADSPA/LV2 compressor & RNNoise plugins (zero subprocesses).
+pub fn detect_audio_plugins_at(
+    ladspa_dirs: &[&Path],
+    lv2_dirs: &[&Path],
+) -> AudioPluginAvailability {
+    let mut out = AudioPluginAvailability::default();
+    for dir in lv2_dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.contains("lsp-plugins.lv2") || name.contains("compressor_stereo") {
+                out.has_lsp_compressor = true;
+            }
+            if name.contains("rnnoise") {
+                out.has_rnnoise = true;
+            }
+        }
+    }
+    for dir in ladspa_dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.starts_with("sc4") && name.ends_with(".so") {
+                out.has_swh_compressor = true;
+            }
+            if name.contains("rnnoise") && name.ends_with(".so") {
+                out.has_rnnoise = true;
+            }
+        }
+    }
+    out
+}
+
+/// Probes standard Linux LADSPA/LV2 plugin directories (read-only).
+pub fn detect_audio_plugins() -> AudioPluginAvailability {
+    detect_audio_plugins_at(
+        &[
+            Path::new("/usr/lib/ladspa"),
+            Path::new("/usr/local/lib/ladspa"),
+        ],
+        &[Path::new("/usr/lib/lv2"), Path::new("/usr/local/lib/lv2")],
+    )
+}
+
+/// Input specification for the deterministic 4-stage offline Comms Clarity cascade.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommsCascadeRequest {
+    pub headphone_query: Option<String>,
+    pub stage1_autoeq: Option<ApoFullProfile>,
+    pub enable_stage2_comms_clarity: bool,
+    pub compressor: Option<CompressorConfig>,
+}
+
+/// Resolved, validated 4-stage Comms Clarity plan ready for PipeWire `filter-chain` rendering.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommsCascadePlan {
+    pub title: String,
+    pub headphone: Option<&'static HeadphoneSpec>,
+    pub recommended_gain: GainMode,
+    pub preamp_db: f64,
+    pub filters: Vec<PwFilterNode>,
+    pub compressor: Option<CompressorConfig>,
+    pub compressor_plugin: Option<CompressorPlugin>,
+    pub warnings: Vec<String>,
+}
+
+/// Builds a deterministic, offline 4-stage Comms Clarity cascade:
+/// - Stage 1: AutoEQ / built-in headphone alias preset (`beyerdynamic MMX 330 PRO` -> `DT 900 PRO X`)
+/// - Stage 2: ANSI S3.5 SII Comms Clarity shaping (built into MMX 330 PRO preset to avoid double HPF/boost)
+/// - Stage 3: Auto preamp headroom across 44.1 / 48 / 96 kHz + finite validation
+/// - Stage 4: Optional LADSPA/LV2 compressor (`Ratio 3:1..4:1`, `Attack 5..10 ms`, `Release 100..150 ms`)
+///   with graceful fallback when plugins are not installed on the host.
+pub fn build_comms_clarity_cascade(
+    req: &CommsCascadeRequest,
+    plugins: &AudioPluginAvailability,
+) -> Result<CommsCascadePlan, PeqError> {
+    let mut warnings = Vec::new();
+    let headphone = req.headphone_query.as_deref().and_then(find_headphone_spec);
+    if let Some(q) = req.headphone_query.as_deref()
+        && headphone.is_none()
+        && !q.trim().is_empty()
+    {
+        warnings.push(format!(
+            "Unknown headphone '{q}' — falling back to generic curve / provided AutoEQ"
+        ));
+    }
+
+    let mut filters = Vec::new();
+    let mut base_preamp = None;
+    let mut title = "Generic Comms Clarity".to_string();
+    let recommended_gain = headphone
+        .map(|h| h.recommended_gain)
+        .unwrap_or(GainMode::Low);
+
+    if let Some(autoeq) = &req.stage1_autoeq {
+        base_preamp = autoeq.preamp_db;
+        filters.extend(autoeq.filters.iter().cloned());
+        title = headphone
+            .map(|h| format!("{} + Comms Clarity", h.display_name))
+            .unwrap_or_else(|| "AutoEQ + Comms Clarity".to_string());
+        if req.enable_stage2_comms_clarity {
+            filters.extend(default_ansi_s35_sii_overlay());
+        }
+    } else if let Some(spec) = headphone {
+        title = spec.display_name.to_string();
+        if spec.id == "beyerdynamic-mmx-330-pro" && req.enable_stage2_comms_clarity {
+            // Exact combined Stage 1 + Stage 2 tuning (single HPF/LPF, no double boost).
+            base_preamp = Some(COMMS_PREAMP_MMX_330_PRO_DB);
+            filters.extend(mmx_330_pro_comms_filters());
+        } else if req.enable_stage2_comms_clarity {
+            filters.extend(default_ansi_s35_sii_overlay());
+        }
+    } else if req.enable_stage2_comms_clarity {
+        filters.extend(default_ansi_s35_sii_overlay());
+    }
+
+    let preamp_db = compute_cascade_preamp_db(base_preamp, &filters)?;
+
+    let (compressor, compressor_plugin) = match req.compressor {
+        Some(cfg) => {
+            validate_comms_compressor(&cfg)?;
+            let plugin = plugins.preferred_compressor();
+            if plugin.is_none() {
+                warnings.push(
+                    "Stage 4 compressor skipped: no lsp-plugins/swh-plugins detected on host (graceful fallback)"
+                        .to_string(),
+                );
+            }
+            (Some(cfg), plugin)
+        }
+        None => (None, None),
+    };
+
+    Ok(CommsCascadePlan {
+        title,
+        headphone,
+        recommended_gain,
+        preamp_db,
+        filters,
+        compressor,
+        compressor_plugin,
+        warnings,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,5 +1029,247 @@ mod tests {
         assert_eq!(full.filters.len(), 10);
         assert_eq!(full.filters[0].kind, PwFilterKind::LowShelf);
         assert_eq!(full.filters[1].kind, PwFilterKind::HighShelf);
+    }
+
+    #[test]
+    fn parse_apo_full_accepts_hp_lp_and_biquad_response_matches_expectations() {
+        let apo = "\
+Filter 1: ON HP Fc 100 Hz Q 0.71\n\
+Filter 2: ON LPQ Fc 9500 Hz Q 0.71\n\
+Filter 3: ON PK Fc 3300 Hz Gain 3.5 dB Q 1.8\n";
+        let full = parse_apo_full(apo).unwrap();
+        assert_eq!(full.filters.len(), 3);
+        assert_eq!(full.filters[0].kind, PwFilterKind::HighPass);
+        assert!(!full.filters[0].kind.uses_gain());
+        assert_eq!(full.filters[0].kind.pw_label(), "bq_highpass");
+        assert_eq!(full.filters[1].kind, PwFilterKind::LowPass);
+        assert!(!full.filters[1].kind.uses_gain());
+        assert_eq!(full.filters[1].kind.pw_label(), "bq_lowpass");
+        assert!(full.filters[2].kind.uses_gain());
+
+        // 12 dB/oct RBJ Butterworth HPF @ 100 Hz -> ~-3 dB at 100 Hz, ~-12 dB at 50 Hz, ~0 dB at 1 kHz.
+        let hpf = &full.filters[0];
+        let at_fc = biquad_response_db(hpf, 100.0, 48_000.0);
+        let at_oct_below = biquad_response_db(hpf, 50.0, 48_000.0);
+        let passband = biquad_response_db(hpf, 1_000.0, 48_000.0);
+        assert!((at_fc - (-3.0)).abs() < 0.2, "HPF @ Fc got {at_fc}");
+        assert!(
+            (at_oct_below - (-12.3)).abs() < 0.6,
+            "HPF @ Fc/2 got {at_oct_below}"
+        );
+        assert!(passband.abs() < 0.1, "HPF passband got {passband}");
+
+        // LPF @ 9500 Hz -> ~-3 dB at 9500 Hz, ~0 dB at 1 kHz.
+        let lpf = &full.filters[1];
+        assert!((biquad_response_db(lpf, 9_500.0, 48_000.0) - (-3.0)).abs() < 0.5);
+        assert!(biquad_response_db(lpf, 1_000.0, 48_000.0).abs() < 0.1);
+
+        // LowShelf & HighShelf respond positively to boost.
+        let ls = PwFilterNode {
+            kind: PwFilterKind::LowShelf,
+            freq_hz: 100.0,
+            gain_db: 4.0,
+            q: 0.71,
+        };
+        let hs = PwFilterNode {
+            kind: PwFilterKind::HighShelf,
+            freq_hz: 8_000.0,
+            gain_db: 3.0,
+            q: 0.71,
+        };
+        assert!(biquad_response_db(&ls, 30.0, 48_000.0) > 3.5);
+        assert!(biquad_response_db(&hs, 16_000.0, 48_000.0) > 2.5);
+        assert_eq!(biquad_response_db(&ls, 100.0, 100.0), 0.0);
+    }
+
+    #[test]
+    fn mmx_330_pro_alias_and_four_stage_comms_cascade_work_offline() {
+        let by_name = find_headphone_spec("beyerdynamic MMX 330 PRO").unwrap();
+        let by_alias = find_headphone_spec("DT 900 PRO X").unwrap();
+        assert_eq!(by_name.id, by_alias.id);
+        assert_eq!(by_name.impedance_ohm, 48);
+        assert_eq!(by_name.driver_type, DriverType::OpenBack);
+        assert_eq!(by_name.recommended_gain, GainMode::Low);
+        assert!(by_name.has_mic);
+        assert!(find_headphone_spec("").is_none());
+        assert!(find_headphone_spec("nonexistent-can").is_none());
+
+        // Without plugins -> graceful fallback warning, compressor_plugin = None.
+        let req = CommsCascadeRequest {
+            headphone_query: Some("DT 900 PRO X".into()),
+            stage1_autoeq: None,
+            enable_stage2_comms_clarity: true,
+            compressor: Some(CompressorConfig::default()),
+        };
+        let plan = build_comms_clarity_cascade(&req, &AudioPluginAvailability::default()).unwrap();
+        assert_eq!(plan.recommended_gain, GainMode::Low);
+        assert_eq!(plan.filters.len(), 7);
+        assert_eq!(plan.preamp_db, -4.0);
+        assert_eq!(plan.compressor_plugin, None);
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("graceful fallback"))
+        );
+
+        // Verify exact MMX 330 PRO filter curve from user spec.
+        assert_eq!(plan.filters[0].kind, PwFilterKind::HighPass);
+        assert_eq!(plan.filters[0].freq_hz, 100.0);
+        assert_eq!(plan.filters[3].freq_hz, 3_300.0);
+        assert_eq!(plan.filters[3].gain_db, 3.5);
+        assert_eq!(plan.filters[6].kind, PwFilterKind::LowPass);
+        assert_eq!(plan.filters[6].freq_hz, 9_500.0);
+
+        // With LSP plugin -> selected over SWH.
+        let both = AudioPluginAvailability {
+            has_lsp_compressor: true,
+            has_swh_compressor: true,
+            has_rnnoise: false,
+        };
+        let plan_lsp = build_comms_clarity_cascade(&req, &both).unwrap();
+        assert_eq!(
+            plan_lsp.compressor_plugin,
+            Some(CompressorPlugin::LspLv2Stereo)
+        );
+        assert!(plan_lsp.warnings.is_empty());
+
+        // Stage 2 disabled -> MMX 330 PRO preset does not inject Comms Clarity filters.
+        let plan_no_s2 = build_comms_clarity_cascade(
+            &CommsCascadeRequest {
+                enable_stage2_comms_clarity: false,
+                compressor: None,
+                ..req.clone()
+            },
+            &AudioPluginAvailability::default(),
+        )
+        .unwrap();
+        assert!(plan_no_s2.filters.is_empty());
+        assert_eq!(plan_no_s2.preamp_db, 0.0);
+
+        // With SWH only -> selected cleanly.
+        let swh_only = AudioPluginAvailability {
+            has_lsp_compressor: false,
+            has_swh_compressor: true,
+            has_rnnoise: true,
+        };
+        assert_eq!(
+            swh_only.preferred_compressor(),
+            Some(CompressorPlugin::SwhLadspaSc4)
+        );
+
+        // AutoEQ Stage 1 + Stage 2 overlay + non-finite rejection.
+        let autoeq_req = CommsCascadeRequest {
+            headphone_query: Some("unknown".into()),
+            stage1_autoeq: Some(ApoFullProfile {
+                preamp_db: Some(-1.0),
+                filters: vec![PwFilterNode {
+                    kind: PwFilterKind::Peaking,
+                    freq_hz: 2_800.0,
+                    gain_db: 4.0,
+                    q: 1.5,
+                }],
+            }),
+            enable_stage2_comms_clarity: true,
+            compressor: None,
+        };
+        let auto_plan =
+            build_comms_clarity_cascade(&autoeq_req, &AudioPluginAvailability::default()).unwrap();
+        assert_eq!(auto_plan.filters.len(), 5);
+        assert!(auto_plan.preamp_db <= -6.0);
+        assert!(
+            auto_plan
+                .warnings
+                .iter()
+                .any(|w| w.contains("Unknown headphone"))
+        );
+
+        // Compressor validation boundaries.
+        let def_c = CompressorConfig::default();
+        assert!(validate_comms_compressor(&def_c).is_ok());
+        assert!(
+            validate_comms_compressor(&CompressorConfig {
+                ratio: 2.9,
+                ..def_c
+            })
+            .is_err()
+        );
+        assert!(
+            validate_comms_compressor(&CompressorConfig {
+                ratio: 4.1,
+                ..def_c
+            })
+            .is_err()
+        );
+        assert!(
+            validate_comms_compressor(&CompressorConfig {
+                attack_ms: 4.9,
+                ..def_c
+            })
+            .is_err()
+        );
+        assert!(
+            validate_comms_compressor(&CompressorConfig {
+                attack_ms: 10.1,
+                ..def_c
+            })
+            .is_err()
+        );
+        assert!(
+            validate_comms_compressor(&CompressorConfig {
+                release_ms: 99.9,
+                ..def_c
+            })
+            .is_err()
+        );
+        assert!(
+            validate_comms_compressor(&CompressorConfig {
+                release_ms: 150.1,
+                ..def_c
+            })
+            .is_err()
+        );
+        assert!(
+            validate_comms_compressor(&CompressorConfig {
+                threshold_db: 1.0,
+                ..def_c
+            })
+            .is_err()
+        );
+        assert!(
+            validate_comms_compressor(&CompressorConfig {
+                makeup_db: 13.0,
+                ..def_c
+            })
+            .is_err()
+        );
+        assert!(compute_cascade_preamp_db(Some(f64::NAN), &[]).is_err());
+    }
+
+    #[test]
+    fn detect_audio_plugins_at_finds_lsp_swh_and_rnnoise_hermetically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ladspa = tmp.path().join("ladspa");
+        let lv2 = tmp.path().join("lv2");
+        std::fs::create_dir_all(&ladspa).unwrap();
+        std::fs::create_dir_all(&lv2).unwrap();
+
+        let empty = detect_audio_plugins_at(&[&ladspa], &[&lv2]);
+        assert!(!empty.has_lsp_compressor);
+        assert!(!empty.has_swh_compressor);
+        assert!(!empty.has_rnnoise);
+        assert_eq!(empty.preferred_compressor(), None);
+
+        std::fs::write(ladspa.join("sc4_1882.so"), b"").unwrap();
+        std::fs::write(ladspa.join("librnnoise_ladspa.so"), b"").unwrap();
+        std::fs::create_dir(lv2.join("lsp-plugins.lv2")).unwrap();
+
+        let found = detect_audio_plugins_at(&[&ladspa], &[&lv2]);
+        assert!(found.has_lsp_compressor);
+        assert!(found.has_swh_compressor);
+        assert!(found.has_rnnoise);
+        assert_eq!(
+            found.preferred_compressor(),
+            Some(CompressorPlugin::LspLv2Stereo)
+        );
     }
 }

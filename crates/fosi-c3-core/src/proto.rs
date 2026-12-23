@@ -324,6 +324,8 @@ pub const GAME_CONFIG_WIRE_LEN: usize = 57;
 /// `d[0]=slot`, `d[1]=game_mode_raw` (0/1 observed), `d[2]=reserved` (preserved verbatim),
 /// `d[3]=fps_en`, `d[4]=drc_en`, `d[5]=drc_level` (`0..=4`), `d[6]=eq_en`,
 /// `d[7..27]=tag[20]`, `d[27..57]=desc[30]`.
+/// Read-only probe 2026-12-23 (`hid-probe.py get 201`): slots 0x00/0x10 had `d[1..=3]=01 00 01`,
+/// slots 0x0f/0x13 had `00 00 00`; `d[2]` semantics remain unverified without a live write.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameConfig {
     pub slot: u8,

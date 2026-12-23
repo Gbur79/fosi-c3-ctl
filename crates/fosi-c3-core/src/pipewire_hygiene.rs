@@ -9,7 +9,15 @@ use crate::hid::{
     current_euid, discover_devices_at, format_unmute_hint, select_single_device,
     write_stamp_atomic,
 };
-use crate::peq::ApoFullProfile;
+use crate::mic::{MicHygieneSpec, check_nr_aec_conflicts, validate_mic_hygiene};
+use crate::peq::{
+    ApoFullProfile, CommsCascadePlan, CompressorPlugin, validate_comms_compressor,
+    validate_pw_filter,
+};
+use crate::profiles::{
+    WorkCallSnapshot, capture_work_snapshot, clear_work_snapshot_at, load_work_snapshot_at,
+    save_work_snapshot_at,
+};
 use crate::proto::{
     EqBand, FilterType, FpsModuleEnable, GainMode, GameMode, STAGE_UNITY_MAX_HIGH_GAIN_ATTEN,
     STAGE_UNITY_MAX_LOW_GAIN_ATTEN, VoiceMode, VolumeAtten,
@@ -65,7 +73,25 @@ pub fn hybrid_peq_conf_path() -> Option<PathBuf> {
     Some(hybrid_peq_conf_path_at(&resolve_config_home()?))
 }
 
-fn write_file_atomic_nofollow(path: &Path, content: &str) -> io::Result<()> {
+pub fn comms_clarity_conf_path_at(config_home: &Path) -> PathBuf {
+    pw_conf_dir_at(config_home).join("61-fosi-c3-comms.conf")
+}
+
+pub fn comms_clarity_conf_path() -> Option<PathBuf> {
+    Some(comms_clarity_conf_path_at(&resolve_config_home()?))
+}
+
+/// Returns `true` if either `60-fosi-c3-peq.conf` or `61-fosi-c3-comms.conf` exists.
+pub fn has_active_pw_eq_conf_at(config_home: &Path) -> bool {
+    hybrid_peq_conf_path_at(config_home).exists()
+        || comms_clarity_conf_path_at(config_home).exists()
+}
+
+pub(crate) fn write_file_atomic_nofollow_mode(
+    path: &Path,
+    content: &str,
+    mode: u32,
+) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -111,7 +137,7 @@ fn write_file_atomic_nofollow(path: &Path, content: &str) -> io::Result<()> {
         let mut f = match OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o644)
+            .mode(mode)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&tmp)
         {
@@ -150,6 +176,10 @@ fn write_file_atomic_nofollow(path: &Path, content: &str) -> io::Result<()> {
         return Ok(());
     }
     Err(last_err.unwrap_or_else(|| io::Error::other("could not allocate temp config file")))
+}
+
+fn write_file_atomic_nofollow(path: &Path, content: &str) -> io::Result<()> {
+    write_file_atomic_nofollow_mode(path, content, 0o644)
 }
 
 pub fn render_allowed_rates_conf() -> String {
@@ -263,21 +293,35 @@ pub fn render_pw_hybrid_peq_conf_for_target(
         names.push("eq_preamp".to_string());
     }
     for (i, f) in profile.filters.iter().enumerate() {
-        if !f.freq_hz.is_finite() || !f.q.is_finite() || !f.gain_db.is_finite() {
+        if !f.freq_hz.is_finite()
+            || !f.q.is_finite()
+            || (f.kind.uses_gain() && !f.gain_db.is_finite())
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("non-finite filter parameter at band {}", i + 1),
             ));
         }
         let name = format!("eq_band_{}", i + 1);
-        let _ = writeln!(
-            nodes,
-            "                    {{ type = builtin name = {name} label = {} control = {{ \"Freq\" = {:.2} \"Q\" = {:.3} \"Gain\" = {:.2} }} }}",
-            f.kind.pw_label(),
-            f.freq_hz,
-            f.q,
-            f.gain_db
-        );
+        if f.kind.uses_gain() {
+            let _ = writeln!(
+                nodes,
+                "                    {{ type = builtin name = {name} label = {} control = {{ \"Freq\" = {:.2} \"Q\" = {:.3} \"Gain\" = {:.2} }} }}",
+                f.kind.pw_label(),
+                f.freq_hz,
+                f.q,
+                f.gain_db
+            );
+        } else {
+            // RBJ bq_highpass / bq_lowpass are 2nd-order filters (12 dB/oct; Butterworth at Q=0.71) without Gain.
+            let _ = writeln!(
+                nodes,
+                "                    {{ type = builtin name = {name} label = {} control = {{ \"Freq\" = {:.2} \"Q\" = {:.3} }} }}",
+                f.kind.pw_label(),
+                f.freq_hz,
+                f.q
+            );
+        }
         names.push(name);
     }
 
@@ -389,6 +433,360 @@ pub fn remove_pw_hybrid_peq_conf_at(
 
 pub fn remove_pw_hybrid_peq_conf(dry_run: bool) -> io::Result<Option<PathBuf>> {
     remove_pw_hybrid_peq_conf_at(&require_config_home()?, dry_run)
+}
+
+/// Removes `61-fosi-c3-comms.conf` without following symlinks (safe for dangling symlinks).
+pub fn remove_pw_comms_clarity_conf_at(
+    config_home: &Path,
+    dry_run: bool,
+) -> io::Result<Option<PathBuf>> {
+    let path = comms_clarity_conf_path_at(config_home);
+    if dry_run {
+        return match fs::symlink_metadata(&path) {
+            Ok(_) => Ok(Some(path)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        };
+    }
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(Some(path)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn remove_pw_comms_clarity_conf(dry_run: bool) -> io::Result<Option<PathBuf>> {
+    remove_pw_comms_clarity_conf_at(&require_config_home()?, dry_run)
+}
+
+/// Mutual-exclusion inputs checked before activating Work / Call Comms Clarity.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CommsHygieneCheck {
+    pub hw_eq_enabled: bool,
+    pub hw_fps_eq_enabled: bool,
+    pub pw_hybrid_peq_active: bool,
+    pub pw_comms_clarity_active: bool,
+    pub hw_ai_nr: bool,
+    pub pw_rnnoise: bool,
+    pub app_nr: bool,
+    pub pw_aec: bool,
+    pub app_aec: bool,
+    pub game_mode: Option<GameMode>,
+}
+
+/// Evaluates all Work / Call double-processing & spatial-DSP conflicts:
+/// `NO-DOUBLE-EQ`, `DOUBLE-NR`, `DOUBLE-AEC`, and Spatial 7.1 / StepSense OFF.
+pub fn check_comms_hygiene_conflicts(check: &CommsHygieneCheck) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let pw_eq = check.pw_hybrid_peq_active || check.pw_comms_clarity_active;
+    let hw_eq = check.hw_eq_enabled || check.hw_fps_eq_enabled;
+    if pw_eq && hw_eq {
+        warnings.push(
+            "NO-DOUBLE-EQ: disable C3 hardware EQ (8-band & 10-band FPS PEQ) while PipeWire filter-chain is active"
+                .to_string(),
+        );
+    }
+    if check.pw_hybrid_peq_active && check.pw_comms_clarity_active {
+        warnings.push(
+            "NO-DOUBLE-EQ: both 60-fosi-c3-peq.conf and 61-fosi-c3-comms.conf exist — keep only one active"
+                .to_string(),
+        );
+    }
+    for msg in check_nr_aec_conflicts(
+        check.hw_ai_nr,
+        check.pw_rnnoise,
+        check.app_nr,
+        check.pw_aec,
+        check.app_aec,
+    ) {
+        warnings.push(msg.to_string());
+    }
+    if let Some(gm) = check.game_mode
+        && gm != GameMode::Off
+    {
+        warnings.push(format!(
+            "WORK-CALL-DSP: {} must be OFF in Work/Call Comms Clarity mode",
+            gm.label()
+        ));
+    }
+    warnings
+}
+
+/// Generates a Work / Call PipeWire `filter-chain` config (`61-fosi-c3-comms.conf`):
+/// - Output sink (`bq_*` parameterized nodes; `bq_highpass`/`bq_lowpass` = 12 dB/oct RBJ biquad without `Gain`)
+/// - Optional Stage 4 compressor module (ONLY when plugin is detected; graceful fallback comment otherwise)
+/// - Optional mono microphone hygiene source (`audio.channels = 1`, `MONO`, HPF 80..100 Hz + optional notch).
+pub fn render_pw_comms_clarity_conf_for_target(
+    plan: &CommsCascadePlan,
+    target_sink: Option<&str>,
+    target_source: Option<&str>,
+    mic_hygiene: Option<&MicHygieneSpec>,
+) -> io::Result<String> {
+    if !plan.preamp_db.is_finite() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("non-finite cascade preamp: {}", plan.preamp_db),
+        ));
+    }
+    let preamp = plan.preamp_db.min(0.0);
+    let safe_title = sanitize_pw_title(&plan.title);
+
+    let sink_target_line = match target_sink {
+        Some(obj) => {
+            if !is_safe_pw_object_name(obj) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unsafe PipeWire target sink name: {obj}"),
+                ));
+            }
+            format!("\x20           target.object = \"{obj}\"\n")
+        }
+        None => String::new(),
+    };
+
+    let source_target_line = match target_source {
+        Some(obj) => {
+            if !is_safe_pw_object_name(obj) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unsafe PipeWire target source name: {obj}"),
+                ));
+            }
+            format!("\x20           target.object = \"{obj}\"\n")
+        }
+        None => String::new(),
+    };
+
+    let mut eq_nodes = String::new();
+    let mut eq_names = Vec::new();
+    if preamp < 0.0 {
+        let _ = writeln!(
+            eq_nodes,
+            "                    {{ type = builtin name = eq_preamp label = bq_highshelf control = {{ \"Freq\" = 0.0 \"Q\" = 1.0 \"Gain\" = {preamp:.2} }} }}"
+        );
+        eq_names.push("eq_preamp".to_string());
+    }
+    for (i, f) in plan.filters.iter().enumerate() {
+        validate_pw_filter(i + 1, f)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        let name = format!("eq_band_{}", i + 1);
+        if f.kind.uses_gain() {
+            let _ = writeln!(
+                eq_nodes,
+                "                    {{ type = builtin name = {name} label = {} control = {{ \"Freq\" = {:.2} \"Q\" = {:.3} \"Gain\" = {:.2} }} }}",
+                f.kind.pw_label(),
+                f.freq_hz,
+                f.q,
+                f.gain_db
+            );
+        } else {
+            let _ = writeln!(
+                eq_nodes,
+                "                    {{ type = builtin name = {name} label = {} control = {{ \"Freq\" = {:.2} \"Q\" = {:.3} }} }}",
+                f.kind.pw_label(),
+                f.freq_hz,
+                f.q
+            );
+        }
+        eq_names.push(name);
+    }
+    if eq_names.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Comms Clarity filter-chain requires at least one filter or preamp node",
+        ));
+    }
+    let mut eq_links = String::new();
+    for pair in eq_names.windows(2) {
+        let _ = writeln!(
+            eq_links,
+            "                    {{ output = \"{}:Out\" input = \"{}:In\" }}",
+            pair[0], pair[1]
+        );
+    }
+
+    let has_comp = plan.compressor.is_some() && plan.compressor_plugin.is_some();
+    let eq_target_line = if has_comp {
+        "\x20           target.object = \"effect_input.fosi_c3_comms_comp\"\n".to_string()
+    } else {
+        sink_target_line.clone()
+    };
+
+    let comp_section = match (plan.compressor, plan.compressor_plugin) {
+        (Some(cfg), Some(CompressorPlugin::LspLv2Stereo)) => {
+            validate_comms_compressor(&cfg)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+            let thresh_lin = 10.0_f64.powf(cfg.threshold_db / 20.0);
+            let makeup_lin = 10.0_f64.powf(cfg.makeup_db / 20.0);
+            format!(
+                "    # Stage 4 optional compressor (lsp-plugins LV2 stereo; downstream of Comms Clarity EQ -> physical C3 sink)\n\
+                 \x20   {{ name = libpipewire-module-filter-chain\n\
+                 \x20     args = {{\n\
+                 \x20       node.description = \"Fosi C3 Comms Compressor ({safe_title})\"\n\
+                 \x20       media.name       = \"Fosi C3 Comms Compressor ({safe_title})\"\n\
+                 \x20       filter.graph = {{\n\
+                 \x20           nodes = [\n\
+                 \x20               {{ type = lv2 name = comp plugin = \"http://lsp-plug.in/plugins/lv2/compressor_stereo\" control = {{ \"at\" = {:.1} \"rt\" = {:.1} \"cr\" = {:.2} \"al\" = {:.4} \"mk\" = {:.4} }} }}\n\
+                 \x20           ]\n\
+                 \x20       }}\n\
+                 \x20       audio.channels = 2\n\
+                 \x20       audio.position = [ FL FR ]\n\
+                 \x20       capture.props = {{\n\
+                 \x20           node.name        = \"effect_input.fosi_c3_comms_comp\"\n\
+                 \x20           media.class      = Audio/Sink\n\
+                 \x20           priority.session = 0\n\
+                 \x20       }}\n\
+                 \x20       playback.props = {{\n\
+                 \x20           node.name    = \"effect_output.fosi_c3_comms_comp\"\n\
+                 \x20           node.passive = true\n\
+                 {sink_target_line}\
+                 \x20       }}\n\
+                 \x20     }}\n\
+                 \x20   }}\n",
+                cfg.attack_ms, cfg.release_ms, cfg.ratio, thresh_lin, makeup_lin
+            )
+        }
+        (Some(cfg), Some(CompressorPlugin::SwhLadspaSc4)) => {
+            validate_comms_compressor(&cfg)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+            format!(
+                "    # Stage 4 optional compressor (swh-plugins LADSPA sc4_1882; downstream of Comms Clarity EQ -> physical C3 sink)\n\
+                 \x20   {{ name = libpipewire-module-filter-chain\n\
+                 \x20     args = {{\n\
+                 \x20       node.description = \"Fosi C3 Comms Compressor ({safe_title})\"\n\
+                 \x20       media.name       = \"Fosi C3 Comms Compressor ({safe_title})\"\n\
+                 \x20       filter.graph = {{\n\
+                 \x20           nodes = [\n\
+                 \x20               {{ type = ladspa name = comp plugin = sc4_1882 label = sc4 control = {{ \"RMS/peak\" = 0.0 \"Attack time (ms)\" = {:.1} \"Release time (ms)\" = {:.1} \"Threshold level (dB)\" = {:.1} \"Ratio (1:n)\" = {:.2} \"Knee radius (dB)\" = 2.0 \"Makeup gain (dB)\" = {:.1} }} }}\n\
+                 \x20           ]\n\
+                 \x20       }}\n\
+                 \x20       audio.channels = 2\n\
+                 \x20       audio.position = [ FL FR ]\n\
+                 \x20       capture.props = {{\n\
+                 \x20           node.name        = \"effect_input.fosi_c3_comms_comp\"\n\
+                 \x20           media.class      = Audio/Sink\n\
+                 \x20           priority.session = 0\n\
+                 \x20       }}\n\
+                 \x20       playback.props = {{\n\
+                 \x20           node.name    = \"effect_output.fosi_c3_comms_comp\"\n\
+                 \x20           node.passive = true\n\
+                 {sink_target_line}\
+                 \x20       }}\n\
+                 \x20     }}\n\
+                 \x20   }}\n",
+                cfg.attack_ms, cfg.release_ms, cfg.threshold_db, cfg.ratio, cfg.makeup_db
+            )
+        }
+        (Some(_), None) => {
+            "    # Stage 4 compressor skipped: no lsp-plugins/swh-plugins detected on host (graceful fallback)\n"
+                .to_string()
+        }
+        (None, _) => String::new(),
+    };
+
+    let mic_section = match mic_hygiene {
+        Some(spec) => {
+            validate_mic_hygiene(spec)
+                .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+            let mut m_nodes = format!(
+                "                    {{ type = builtin name = mic_hpf label = bq_highpass control = {{ \"Freq\" = {:.2} \"Q\" = {:.3} }} }}\n",
+                spec.hpf_hz, spec.hpf_q
+            );
+            let mut m_links = String::new();
+            if let Some(notch_hz) = spec.notch_hz {
+                let _ = writeln!(
+                    m_nodes,
+                    "                    {{ type = builtin name = mic_notch label = bq_peaking control = {{ \"Freq\" = {:.2} \"Q\" = {:.3} \"Gain\" = {:.2} }} }}",
+                    notch_hz, spec.notch_q, spec.notch_gain_db
+                );
+                m_links.push_str(
+                    "                    { output = \"mic_hpf:Out\" input = \"mic_notch:In\" }\n",
+                );
+            }
+            format!(
+                "    # Mono microphone hygiene (prevents stereo dead-channel capture; bq_highpass = 12 dB/oct RBJ)\n\
+                 \x20   {{ name = libpipewire-module-filter-chain\n\
+                 \x20     args = {{\n\
+                 \x20       node.description = \"Fosi C3 Mic Mono ({safe_title})\"\n\
+                 \x20       media.name       = \"Fosi C3 Mic Mono ({safe_title})\"\n\
+                 \x20       filter.graph = {{\n\
+                 \x20           nodes = [\n\
+                 {m_nodes}\
+                 \x20           ]\n\
+                 \x20           links = [\n\
+                 {m_links}\
+                 \x20           ]\n\
+                 \x20       }}\n\
+                 \x20       audio.channels = 1\n\
+                 \x20       audio.position = [ MONO ]\n\
+                 \x20       capture.props = {{\n\
+                 \x20           node.name    = \"effect_input.fosi_c3_mic_mono\"\n\
+                 \x20           node.passive = true\n\
+                 {source_target_line}\
+                 \x20       }}\n\
+                 \x20       playback.props = {{\n\
+                 \x20           node.name   = \"effect_output.fosi_c3_mic_mono\"\n\
+                 \x20           media.class = Audio/Source\n\
+                 \x20       }}\n\
+                 \x20     }}\n\
+                 \x20   }}\n"
+            )
+        }
+        None => String::new(),
+    };
+
+    Ok(format!(
+        "# Generated by fosi-c3 Comms Clarity ({safe_title})\n\
+         # PipeWire bq_highpass / bq_lowpass = 2nd-order RBJ biquad (12 dB/octave; Q=0.71 Butterworth).\n\
+         # Invariants: NO-DOUBLE-EQ (disable C3 HW EQ & FPS PEQ), NO-DOUBLE-NR (AI NR vs RNNoise/Teams),\n\
+         #             NO-DOUBLE-AEC (PipeWire vs app AEC), Spatial 7.1 / StepSense OFF.\n\
+         context.modules = [\n\
+         \x20   {{ name = libpipewire-module-filter-chain\n\
+         \x20     args = {{\n\
+         \x20       node.description = \"Fosi C3 Comms Clarity ({safe_title})\"\n\
+         \x20       media.name       = \"Fosi C3 Comms Clarity ({safe_title})\"\n\
+         \x20       filter.graph = {{\n\
+         \x20           nodes = [\n\
+         {eq_nodes}\
+         \x20           ]\n\
+         \x20           links = [\n\
+         {eq_links}\
+         \x20           ]\n\
+         \x20       }}\n\
+         \x20       audio.channels = 2\n\
+         \x20       audio.position = [ FL FR ]\n\
+         \x20       capture.props = {{\n\
+         \x20           node.name   = \"effect_input.fosi_c3_comms\"\n\
+         \x20           media.class = Audio/Sink\n\
+         \x20       }}\n\
+         \x20       playback.props = {{\n\
+         \x20           node.name    = \"effect_output.fosi_c3_comms\"\n\
+         \x20           node.passive = true\n\
+         {eq_target_line}\
+         \x20       }}\n\
+         \x20     }}\n\
+         \x20   }}\n\
+         {comp_section}\
+         {mic_section}\
+         ]\n"
+    ))
+}
+
+pub fn write_pw_comms_clarity_conf_at_for_target(
+    config_home: &Path,
+    plan: &CommsCascadePlan,
+    target_sink: Option<&str>,
+    target_source: Option<&str>,
+    mic_hygiene: Option<&MicHygieneSpec>,
+    dry_run: bool,
+) -> io::Result<PathBuf> {
+    let path = comms_clarity_conf_path_at(config_home);
+    let rendered =
+        render_pw_comms_clarity_conf_for_target(plan, target_sink, target_source, mic_hygiene)?;
+    if !dry_run {
+        write_file_atomic_nofollow(&path, &rendered)?;
+    }
+    Ok(path)
 }
 
 /// Discovers the active Fosi Audio C3 PipeWire card name dynamically
@@ -1234,7 +1632,7 @@ pub fn apply_work_call_mode_opts_at(
     opts: WorkModeOptions,
 ) -> Result<SwitchUacOutcome, HidError> {
     let _lock = RuntimeLock::acquire(lock_dir, UAC_LOCK_TIMEOUT)?;
-    let has_hybrid_peq = hybrid_peq_conf_path().is_some_and(|p| p.exists());
+    let has_hybrid_peq = resolve_config_home().is_some_and(|d| has_active_pw_eq_conf_at(&d));
     let mut deps = RealSwitchDeps;
     apply_work_call_mode_with(
         lock_dir,
@@ -1261,6 +1659,175 @@ pub fn apply_work_call_mode_at(
         allow_untested_fw,
         WorkModeOptions::default(),
     )
+}
+
+/// Saves a pre-Work/Call snapshot into `state_home` before applying Work / Call Mode.
+/// Never overwrites `Custom 1` during subsequent `restore_work_snapshot_at`.
+pub fn apply_work_call_mode_with_snapshot_at(
+    lock_dir: &Path,
+    state_home: &Path,
+    hidraw_root: &Path,
+    allow_untested_fw: bool,
+    opts: WorkModeOptions,
+) -> Result<SwitchUacOutcome, HidError> {
+    let _lock = RuntimeLock::acquire(lock_dir, UAC_LOCK_TIMEOUT)?;
+    let has_hybrid_peq = resolve_config_home().is_some_and(|d| has_active_pw_eq_conf_at(&d));
+    let mut deps = RealSwitchDeps;
+    // Preserve an existing pre-Work/Call snapshot so repeated Work/Call invocations never clobber it.
+    if load_work_snapshot_at(state_home)
+        .map_err(HidError::Io)?
+        .is_none()
+    {
+        let mut pre = deps.open_client(hidraw_root)?;
+        let status = pre.status()?;
+        drop(pre);
+        let snap = capture_work_snapshot(&status, has_hybrid_peq);
+        save_work_snapshot_at(state_home, &snap).map_err(HidError::Io)?;
+    }
+    apply_work_call_mode_with(
+        lock_dir,
+        hidraw_root,
+        allow_untested_fw,
+        has_hybrid_peq,
+        opts,
+        &mut deps,
+        set_pw_sink_mute,
+    )
+}
+
+fn restore_work_snapshot_with<T, D, M>(
+    lock_dir: &Path,
+    hidraw_root: &Path,
+    snap: &WorkCallSnapshot,
+    allow_untested_fw: bool,
+    deps: &mut D,
+    mute_fn: M,
+) -> Result<SwitchUacOutcome, HidError>
+where
+    T: Transport,
+    D: SwitchDeps<T>,
+    M: FnMut(u32, bool) -> io::Result<()>,
+{
+    let mut outcome = switch_uac_mode_locked_with(
+        hidraw_root,
+        snap.uac_is_uac1,
+        allow_untested_fw,
+        deps,
+        mute_fn,
+    )?;
+    if outcome.switched {
+        let _ = deps.write_stamp(lock_dir, "uac");
+    }
+    let left = outcome.fallbacks_left_muted.clone();
+    let mut notes: Vec<String> = Vec::new();
+    let res = (|| -> Result<DeviceStatus, HidError> {
+        let mut client = deps.open_client(hidraw_root)?;
+        let fw = client.ensure_write_allowed(allow_untested_fw)?;
+        client.set_gain(snap.gain, allow_untested_fw)?;
+        client.set_game_mode(snap.game_mode, allow_untested_fw)?;
+        // Restore active preset selection WITHOUT writing any preset bytes (preserves Custom 1).
+        if snap.eq_enabled {
+            let count = client.eq_count()?;
+            if snap.active_preset_index < count.total {
+                client.set_eq_preset(snap.active_preset_index, false, allow_untested_fw)?;
+                client.set_eq_enabled(true, allow_untested_fw)?;
+                notes.push(format!("EQ slot {} restored", snap.active_preset_index));
+            } else {
+                client.set_eq_enabled(false, allow_untested_fw)?;
+                notes.push(format!(
+                    "WARN: saved EQ slot {} out of range ({}), EQ disabled",
+                    snap.active_preset_index, count.total
+                ));
+            }
+        } else {
+            client.set_eq_enabled(false, allow_untested_fw)?;
+        }
+        if fw.supports_fps_bank_v15() && snap.uac_is_uac1 {
+            if let Some(on) = snap.ns_process
+                && let Err(e) = client.set_ns_process(on, allow_untested_fw)
+            {
+                notes.push(format!("WARN: AI NR restore failed: {e}"));
+            }
+            if let Some(on) = snap.listen_switch
+                && let Err(e) = client.set_listen_switch(on, allow_untested_fw)
+            {
+                notes.push(format!("WARN: Monitor restore failed: {e}"));
+            }
+            if let Some(vm) = snap.ns_voice_mode
+                && let Err(e) = client.set_ns_voice_mode(vm, allow_untested_fw)
+            {
+                notes.push(format!("WARN: Voice restore failed: {e}"));
+            }
+            if let Some(lvl) = snap.fps_drc_mode
+                && let Err(e) = client.set_fps_drc_mode(lvl, allow_untested_fw)
+            {
+                notes.push(format!("WARN: DRC level restore failed: {e}"));
+            }
+            if let Some(mod_en) = snap.fps_module_enable
+                && let Err(e) = client.set_fps_module_enable(mod_en, allow_untested_fw)
+            {
+                notes.push(format!("WARN: FPS modules restore failed: {e}"));
+            }
+        }
+        client.status()
+    })();
+    outcome.status = res.map_err(|e| wrap_post_switch_err("Restore Previous State", &left, e))?;
+    let _ = deps.write_stamp(lock_dir, "mode-restore");
+    let detail = if notes.is_empty() {
+        String::new()
+    } else {
+        format!(", {}", notes.join(", "))
+    };
+    outcome.message = format!(
+        "Restored previous state ({}, {} Gain, EQ {}{detail}){}",
+        if snap.uac_is_uac1 {
+            "UAC 1.0"
+        } else {
+            "UAC 2.0"
+        },
+        snap.gain.label(),
+        if snap.eq_enabled { "ON" } else { "OFF" },
+        format_muted_suffix(&outcome.fallbacks_left_muted, " | ")
+    );
+    Ok(outcome)
+}
+
+/// Restores the saved pre-Work/Call snapshot from `state_home` (clears snapshot only on success).
+pub fn restore_work_snapshot_at(
+    lock_dir: &Path,
+    state_home: &Path,
+    hidraw_root: &Path,
+    allow_untested_fw: bool,
+) -> Result<SwitchUacOutcome, HidError> {
+    let _lock = RuntimeLock::acquire(lock_dir, UAC_LOCK_TIMEOUT)?;
+    let snap = load_work_snapshot_at(state_home)
+        .map_err(HidError::Io)?
+        .ok_or_else(|| {
+            HidError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no saved Work/Call snapshot to restore",
+            ))
+        })?;
+    let mut deps = RealSwitchDeps;
+    let mut outcome = restore_work_snapshot_with(
+        lock_dir,
+        hidraw_root,
+        &snap,
+        allow_untested_fw,
+        &mut deps,
+        set_pw_sink_mute,
+    )?;
+    if let Err(e) = clear_work_snapshot_at(state_home) {
+        outcome
+            .message
+            .push_str(&format!(" | WARN: failed to clear snapshot: {e}"));
+    }
+    if snap.eq_enabled && resolve_config_home().is_some_and(|d| has_active_pw_eq_conf_at(&d)) {
+        outcome.message.push_str(
+            " | WARN: NO-DOUBLE-EQ — PipeWire EQ config still active while HW EQ was restored",
+        );
+    }
+    Ok(outcome)
 }
 
 fn apply_music_hifi_mode_with<T, D, M>(
@@ -2724,5 +3291,353 @@ mod tests {
         );
         assert!(apply_work_call_mode_at(lock_dir.path(), hidraw_dir.path(), false).is_err());
         assert!(apply_music_hifi_mode_at(lock_dir.path(), hidraw_dir.path(), false).is_err());
+    }
+
+    #[test]
+    fn comms_clarity_filter_chain_renders_12db_biquads_mic_mono_and_plugin_fallback() {
+        use crate::mic::mmx_330_pro_mic_hygiene;
+        use crate::peq::{
+            AudioPluginAvailability, CommsCascadeRequest, CompressorConfig,
+            build_comms_clarity_cascade,
+        };
+
+        let req = CommsCascadeRequest {
+            headphone_query: Some("beyerdynamic MMX 330 PRO".into()),
+            stage1_autoeq: None,
+            enable_stage2_comms_clarity: true,
+            compressor: Some(CompressorConfig::default()),
+        };
+        let mic = mmx_330_pro_mic_hygiene();
+
+        // Fallback when no plugins installed.
+        let plan_none =
+            build_comms_clarity_cascade(&req, &AudioPluginAvailability::default()).unwrap();
+        let rendered_none = render_pw_comms_clarity_conf_for_target(
+            &plan_none,
+            Some("alsa_output.usb-XMOS_Fosi_Audio_C3-00.analog-stereo"),
+            Some("alsa_input.usb-XMOS_Fosi_Audio_C3-00.analog-stereo"),
+            Some(&mic),
+        )
+        .unwrap();
+        assert!(rendered_none.contains("12 dB/octave"));
+        assert!(rendered_none.contains("name = eq_preamp label = bq_highshelf control = { \"Freq\" = 0.0 \"Q\" = 1.0 \"Gain\" = -4.00 }"));
+        assert!(rendered_none.contains("name = eq_band_2 "));
+        assert!(
+            rendered_none
+                .contains("label = bq_highpass control = { \"Freq\" = 100.00 \"Q\" = 0.710 }")
+        );
+        assert!(
+            rendered_none
+                .contains("label = bq_lowpass control = { \"Freq\" = 9500.00 \"Q\" = 0.710 }")
+        );
+        assert!(rendered_none.contains("Stage 4 compressor skipped"));
+        assert!(!rendered_none.contains("target.object = \"effect_input.fosi_c3_comms_comp\""));
+        assert!(rendered_none.contains("audio.channels = 1"));
+        assert!(rendered_none.contains("audio.position = [ MONO ]"));
+        assert!(rendered_none.contains("\"Freq\" = 95.00 \"Q\" = 0.710"));
+        assert!(rendered_none.contains("\"Freq\" = 6500.00 \"Q\" = 2.000 \"Gain\" = -2.50"));
+
+        // LSP LV2 stereo compressor rendered with verified symbols.
+        let plan_lsp = build_comms_clarity_cascade(
+            &req,
+            &AudioPluginAvailability {
+                has_lsp_compressor: true,
+                has_swh_compressor: false,
+                has_rnnoise: false,
+            },
+        )
+        .unwrap();
+        let rendered_lsp = render_pw_comms_clarity_conf_for_target(
+            &plan_lsp,
+            Some("alsa_output.usb-XMOS_Fosi_Audio_C3-00.analog-stereo"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(rendered_lsp.contains("http://lsp-plug.in/plugins/lv2/compressor_stereo"));
+        assert!(rendered_lsp.contains("\"at\" = 8.0"));
+        assert!(rendered_lsp.contains("\"rt\" = 120.0"));
+        assert!(rendered_lsp.contains("\"cr\" = 3.00"));
+        assert!(rendered_lsp.contains("\"al\" = 0.1259"));
+        assert!(rendered_lsp.contains("\"mk\" = 1.0000"));
+        let mut plan_lsp_mk = plan_lsp.clone();
+        plan_lsp_mk.compressor = Some(CompressorConfig {
+            makeup_db: 6.0,
+            ..CompressorConfig::default()
+        });
+        let rendered_lsp_mk =
+            render_pw_comms_clarity_conf_for_target(&plan_lsp_mk, None, None, None).unwrap();
+        assert!(rendered_lsp_mk.contains("\"mk\" = 1.9953"));
+        // Delta 2: EQ -> Compressor -> Physical C3 sink ordering & low priority.session on comp sink.
+        assert!(rendered_lsp.contains("priority.session = 0"));
+        assert!(rendered_lsp.contains("target.object = \"effect_input.fosi_c3_comms_comp\""));
+        assert!(
+            rendered_lsp.contains(
+                "target.object = \"alsa_output.usb-XMOS_Fosi_Audio_C3-00.analog-stereo\""
+            )
+        );
+        assert!(!rendered_lsp.contains("audio.channels = 1"));
+
+        // Delta 2: Reject empty plan & invalid direct compressor params.
+        let mut empty_plan = plan_none.clone();
+        empty_plan.preamp_db = 0.0;
+        empty_plan.filters.clear();
+        assert!(render_pw_comms_clarity_conf_for_target(&empty_plan, None, None, None).is_err());
+        let mut bad_filter_plan = plan_none.clone();
+        bad_filter_plan.filters[0].freq_hz = 5.0;
+        let bad_f_err = render_pw_comms_clarity_conf_for_target(&bad_filter_plan, None, None, None)
+            .unwrap_err();
+        assert!(bad_f_err.to_string().contains("line 1:"));
+        let mut bad_comp = plan_lsp.clone();
+        bad_comp.compressor = Some(CompressorConfig {
+            ratio: 9.0,
+            ..CompressorConfig::default()
+        });
+        assert!(render_pw_comms_clarity_conf_for_target(&bad_comp, None, None, None).is_err());
+
+        // SWH LADSPA SC4 compressor rendered with verified control labels.
+        let plan_swh = build_comms_clarity_cascade(
+            &req,
+            &AudioPluginAvailability {
+                has_lsp_compressor: false,
+                has_swh_compressor: true,
+                has_rnnoise: false,
+            },
+        )
+        .unwrap();
+        let rendered_swh =
+            render_pw_comms_clarity_conf_for_target(&plan_swh, None, None, None).unwrap();
+        assert!(rendered_swh.contains("plugin = sc4_1882 label = sc4"));
+        assert!(rendered_swh.contains("\"Attack time (ms)\" = 8.0"));
+        assert!(rendered_swh.contains("\"Release time (ms)\" = 120.0"));
+        assert!(rendered_swh.contains("\"Ratio (1:n)\" = 3.00"));
+
+        // Rejects unsafe target object names.
+        assert!(
+            render_pw_comms_clarity_conf_for_target(&plan_none, Some("bad;sink"), None, None)
+                .is_err()
+        );
+        assert!(
+            render_pw_comms_clarity_conf_for_target(&plan_none, None, Some("-bad"), None).is_err()
+        );
+
+        // Atomic write/remove & active conf detection.
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!has_active_pw_eq_conf_at(tmp.path()));
+        let dry = write_pw_comms_clarity_conf_at_for_target(
+            tmp.path(),
+            &plan_none,
+            None,
+            None,
+            Some(&mic),
+            true,
+        )
+        .unwrap();
+        assert!(!dry.exists());
+        let written = write_pw_comms_clarity_conf_at_for_target(
+            tmp.path(),
+            &plan_none,
+            None,
+            None,
+            Some(&mic),
+            false,
+        )
+        .unwrap();
+        assert!(written.exists());
+        assert!(has_active_pw_eq_conf_at(tmp.path()));
+        assert_eq!(
+            remove_pw_comms_clarity_conf_at(tmp.path(), true).unwrap(),
+            Some(written.clone())
+        );
+        assert!(written.exists());
+        assert_eq!(
+            remove_pw_comms_clarity_conf_at(tmp.path(), false).unwrap(),
+            Some(written)
+        );
+        assert_eq!(
+            remove_pw_comms_clarity_conf_at(tmp.path(), false).unwrap(),
+            None
+        );
+        assert!(!has_active_pw_eq_conf_at(tmp.path()));
+
+        // Double-EQ / Double-NR / Double-AEC / Spatial71 conflicts.
+        assert!(check_comms_hygiene_conflicts(&CommsHygieneCheck::default()).is_empty());
+        assert!(
+            check_comms_hygiene_conflicts(&CommsHygieneCheck {
+                pw_hybrid_peq_active: true,
+                ..CommsHygieneCheck::default()
+            })
+            .is_empty()
+        );
+        assert!(
+            check_comms_hygiene_conflicts(&CommsHygieneCheck {
+                pw_comms_clarity_active: true,
+                ..CommsHygieneCheck::default()
+            })
+            .is_empty()
+        );
+        assert_eq!(
+            check_comms_hygiene_conflicts(&CommsHygieneCheck {
+                hw_fps_eq_enabled: true,
+                pw_comms_clarity_active: true,
+                ..CommsHygieneCheck::default()
+            })
+            .len(),
+            1
+        );
+        let all_bad = check_comms_hygiene_conflicts(&CommsHygieneCheck {
+            hw_eq_enabled: true,
+            hw_fps_eq_enabled: false,
+            pw_hybrid_peq_active: true,
+            pw_comms_clarity_active: true,
+            hw_ai_nr: true,
+            pw_rnnoise: true,
+            app_nr: false,
+            pw_aec: true,
+            app_aec: true,
+            game_mode: Some(GameMode::Spatial71),
+        });
+        assert_eq!(all_bad.len(), 5);
+    }
+
+    #[test]
+    fn restore_work_snapshot_preserves_custom1_and_restores_uac_and_eq_slot() {
+        let mut deps = FakeDeps::new();
+        deps.pw_queue.push_back(Ok(mk_pw_snap(
+            vec![
+                sink(51, "GM204 HDMI", false, false),
+                sink(85, "Fosi Audio C3 Analog Stereo", true, false),
+            ],
+            Some(85),
+            true,
+            Some(86),
+        )));
+        deps.pw_queue.push_back(Ok(mk_pw_snap(
+            vec![
+                sink(51, "GM204 HDMI", false, true),
+                sink(85, "Fosi Audio C3 Analog Stereo", true, false),
+            ],
+            Some(85),
+            true,
+            Some(86),
+        )));
+        // Switch client: already UAC 2.0? No, starts UAC 1.0 -> switches to UAC 2.0 (false).
+        deps.clients
+            .push_back(Ok(C3Client::new(ScriptedTransport::new(vec![
+                mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+                mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(true)),
+                mk_reply(Cmd::SetUacMode, &[0x00]),
+            ]))));
+        let mut r_post_sw = vec![mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(false))];
+        r_post_sw.extend(mk_status_replies(false, GameMode::Off, 4, 6));
+        deps.clients
+            .push_back(Ok(C3Client::new(ScriptedTransport::new(r_post_sw))));
+
+        // Restore client: logs outbound bytes so we prove Custom 1 is never overwritten.
+        let tx_restore = Rc::new(RefCell::new(Vec::new()));
+        let mut r_restore = vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk_reply(Cmd::GetVolume, &[0x40]),
+            mk_reply(Cmd::SetGainMode, &[0x00]),
+            mk_reply(Cmd::SetGameMode, &[0x00]),
+            mk_reply(Cmd::GetEqModeCount, &[8, 4]),
+            mk_reply(Cmd::GetEqModeCount, &[8, 4]),
+            mk_reply(Cmd::SetEqMode, &[0x00]),
+            mk_reply(Cmd::GetGameMode, &[0x00]),
+            mk_reply(Cmd::SetEqEnable, &[0x00]),
+        ];
+        r_restore.extend(mk_status_replies(false, GameMode::Off, 4, 8));
+        deps.clients
+            .push_back(Ok(C3Client::new(ScriptedTransport::new_logged(
+                r_restore,
+                Rc::clone(&tx_restore),
+            ))));
+
+        let lock_dir = tempfile::tempdir().unwrap();
+        let hidraw = tempfile::tempdir().unwrap();
+        let snap = WorkCallSnapshot {
+            schema_version: 1,
+            uac_is_uac1: false,
+            gain: GainMode::High,
+            game_mode: GameMode::Off,
+            eq_enabled: true,
+            active_preset_index: 6,
+            active_preset_name: "Custom 1 User".into(),
+            ns_process: Some(true),
+            listen_switch: Some(false),
+            ns_voice_mode: Some(VoiceMode::Original),
+            fps_module_enable: None,
+            fps_drc_mode: None,
+            had_hybrid_peq_conf: false,
+        };
+        let mut mutes = Vec::new();
+        let outcome = restore_work_snapshot_with(
+            lock_dir.path(),
+            hidraw.path(),
+            &snap,
+            false,
+            &mut deps,
+            |id, muted| {
+                mutes.push((id, muted));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(outcome.switched);
+        assert!(outcome.message.contains("UAC 2.0"));
+        assert!(outcome.message.contains("high Gain"));
+        assert!(outcome.message.contains("EQ ON"));
+        assert!(outcome.message.contains("EQ slot 6 restored"));
+        assert!(mutes.contains(&(51, true)));
+        assert!(deps.stamps.iter().any(|s| s == "uac"));
+        assert!(deps.stamps.iter().any(|s| s == "mode-restore"));
+        // Verify NO write to EQ band/name/save commands (Custom 1 untouched!).
+        assert!(tx_restore.borrow().iter().all(|w| {
+            w[2] != Cmd::SetEqParams as u8
+                && w[2] != Cmd::SetModeGainAndName as u8
+                && w[2] != Cmd::SetAndSaveEqMode as u8
+        }));
+
+        // Out-of-range saved EQ slot (== count.total) disables HW EQ with visible warning.
+        let mut deps_oob = FakeDeps::new();
+        deps_oob.pw_queue.push_back(Ok(mk_pw_snap(
+            vec![sink(85, "Fosi Audio C3 Analog Stereo", true, false)],
+            Some(85),
+            true,
+            Some(86),
+        )));
+        let mut r_oob = vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk_reply(Cmd::SetGainMode, &[0x00]),
+            mk_reply(Cmd::SetGameMode, &[0x00]),
+            mk_reply(Cmd::GetEqModeCount, &[8, 4]),
+            mk_reply(Cmd::SetEqEnable, &[0x00]),
+        ];
+        r_oob.extend(mk_status_replies(false, GameMode::Off, 4, 8));
+        let mut r_oob_pre = vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(false)),
+        ];
+        r_oob_pre.extend(mk_status_replies(false, GameMode::Off, 4, 8));
+        deps_oob
+            .clients
+            .push_back(Ok(C3Client::new(ScriptedTransport::new(r_oob_pre))));
+        deps_oob
+            .clients
+            .push_back(Ok(C3Client::new(ScriptedTransport::new(r_oob))));
+        let out_oob = restore_work_snapshot_with(
+            lock_dir.path(),
+            hidraw.path(),
+            &WorkCallSnapshot {
+                gain: GainMode::Low,
+                active_preset_index: 8,
+                ..snap
+            },
+            false,
+            &mut deps_oob,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert!(out_oob.message.contains("out of range"));
     }
 }
