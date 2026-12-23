@@ -19,6 +19,8 @@ Run the full verification gate before opening a pull request:
 ./dev-tools/test-verify-rust.sh
 ```
 
+> Tip: `.git/hooks/` is local-only (not pushed to GitHub). You can optionally add an executable `.git/hooks/pre-commit` that runs `cargo fmt --check` when staged `*.rs` files are present to catch formatting issues before committing.
+
 Targeted options supported by `dev-tools/verify-rust.sh`:
 
 - `-q` / `--quiet`: concise output; preserves `/tmp/fosi-c3-verify.*.log` on failure
