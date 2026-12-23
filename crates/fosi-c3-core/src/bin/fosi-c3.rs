@@ -19,8 +19,8 @@ use fosi_c3_core::pipewire_hygiene::{
     write_pw_hybrid_peq_conf,
 };
 use fosi_c3_core::proto::{
-    FPS_EQ_BANDS, FpsModuleEnable, GainMode, GameMode, InputSource, VoiceMode, VolumeAtten,
-    fps_eq_layout, preset_display_name,
+    FPS_EQ_BANDS, FpsEqBand, FpsEqFilterType, FpsModuleEnable, GAME_CONFIG_COUNT, GainMode,
+    GameMode, InputSource, VoiceMode, VolumeAtten, fps_eq_layout, preset_display_name,
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -113,7 +113,7 @@ fn format_help_text() -> String {
          \x20 vol [raw|XdB|mute|+N|-N]       Get or set CS43131 0.5 dB attenuation (0x00..0xAA, mute)\n\
          \x20 panic                          Instant safe drop: Low Gain + -50.0 dB\n\
          \x20 gain [low|high|toggle]         Get or set amplifier gain stage\n\
-         \x20 mute [on|off|toggle]           Get or set hardware mute switch (177/178; verify mic vs output)\n\
+         \x20 mute [on|off|toggle]           Get or set hardware MIC mute switch (177/178; output mute is `vol mute`)\n\
          \x20 led [on|off|toggle]            Get or set main LED\n\
          \x20 game [off|fps|spatial]         Get or set gaming DSP mode (mutually exclusive with EQ)\n\
          \x20 uac                            Show current UAC mode & mic availability\n\
@@ -124,7 +124,8 @@ fn format_help_text() -> String {
          \x20 voice [original|cartoon|female|male|monster]  Voice Change (FW 195/196, UAC 1.0 only)\n\
          \x20 drc [off|0..4]                 Blast Suppression DRC (FW 181/189, UAC 1.0 only, exp.)\n\
          \x20 input <usb|opt|coax> --yes     Write-only input switch (FW 176; cuts USB audio!)\n\
-         \x20 fps-eq list|show <slot>        Read-only 10-band FPS PEQ inspection (FW 184/186/188/199)\n\
+         \x20 fps-eq list|show|select|name|preamp|set-band  10-band FPS PEQ (FW 183..188, 198/199; slot 0=live)\n\
+         \x20 game-cfg list|show <slot>      Inspect saved FW 1.6+ Game Configs (FW 201)\n\
          \x20 eq list                        List all presets + exact f64 clipping headroom audit\n\
          \x20 eq show [slot]                 Show all 8 bands of a preset (default: current)\n\
          \x20 eq enable [on|off|toggle]      Enable/disable hardware EQ\n\
@@ -220,8 +221,8 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 );
                 println!("  Volume      : {}", st.volume);
                 println!(
-                    "  Mute / Gain : {} / {}",
-                    if st.muted { "MUTED" } else { "unmuted" },
+                    "  Mic Mute / Gain : {} / {}",
+                    if st.muted { "MIC MUTED" } else { "mic live" },
                     st.gain.label()
                 );
                 println!("  Game Mode   : {}", st.game_mode.label());
@@ -628,7 +629,13 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
         "fps-eq" => {
             let (_lock, mut client) = open_client(flags.device.as_deref())?;
-            let out = handle_fps_eq_with(&mut client, &flags.rest[1..])?;
+            let out = handle_fps_eq_with(&mut client, &flags.rest[1..], flags.allow_untested_fw)?;
+            print!("{out}");
+            Ok(())
+        }
+        "game-cfg" => {
+            let (_lock, mut client) = open_client(flags.device.as_deref())?;
+            let out = handle_game_cfg_with(&mut client, &flags.rest[1..])?;
             print!("{out}");
             Ok(())
         }
@@ -881,9 +888,88 @@ fn format_fps_eq_list_line(
     )
 }
 
+fn parse_fps_filter_type(raw: &str) -> Result<FpsEqFilterType, String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "0" | "pk" | "peaking" => Ok(FpsEqFilterType::Peaking),
+        "1" | "ls" | "lowshelf" => Ok(FpsEqFilterType::LowShelf),
+        "2" | "hs" | "highshelf" => Ok(FpsEqFilterType::HighShelf),
+        "3" | "t3" => Ok(FpsEqFilterType::Other(3)),
+        "4" | "t4" => Ok(FpsEqFilterType::Other(4)),
+        "5" | "t5" => Ok(FpsEqFilterType::Other(5)),
+        "6" | "t6" => Ok(FpsEqFilterType::Other(6)),
+        other => Err(format!(
+            "invalid FPS filter type '{other}' (pk|ls|hs|3|4|5|6)"
+        )),
+    }
+}
+
+fn handle_game_cfg_with<T: Transport>(
+    client: &mut C3Client<T>,
+    args: &[String],
+) -> Result<String, Box<dyn std::error::Error>> {
+    use std::fmt::Write as _;
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    let fw = client.firmware_version()?;
+    if !fw.supports_game_config_v16() {
+        return Err(format!("Game Configs require FW >= 1.6 (found {fw})").into());
+    }
+    let uac = client.current_uac_mode()?;
+    if !uac.is_uac1() {
+        return Err("Game Config reads require UAC 1.0; switch to UAC 1.0 first".into());
+    }
+    let mut out = String::new();
+    match sub {
+        "list" => {
+            for slot in 0..GAME_CONFIG_COUNT {
+                let cfg = client.game_config(slot)?;
+                if !cfg.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "[{slot:2}] mode={} fps={} drc={}(lvl {}) eq={} tag='{}' desc='{}'",
+                        cfg.game_mode_raw,
+                        if cfg.fps_en { "ON" } else { "OFF" },
+                        if cfg.drc_en { "ON" } else { "OFF" },
+                        cfg.drc_level,
+                        if cfg.eq_en { "ON" } else { "OFF" },
+                        cfg.tag,
+                        cfg.desc
+                    );
+                }
+            }
+            if out.is_empty() {
+                let _ = writeln!(out, "(all {GAME_CONFIG_COUNT} Game Config slots empty)");
+            }
+            Ok(out)
+        }
+        "show" => {
+            let slot: u8 = args
+                .get(1)
+                .ok_or("usage: fosi-c3 game-cfg show <slot>")?
+                .parse()
+                .map_err(|_| "usage: fosi-c3 game-cfg show <slot>")?;
+            let cfg = client.game_config(slot)?;
+            let _ = writeln!(
+                out,
+                "Game Config [{slot}]: mode={} rsvd={} fps={} drc={}(lvl {}) eq={} tag='{}' desc='{}'",
+                cfg.game_mode_raw,
+                cfg.reserved,
+                if cfg.fps_en { "ON" } else { "OFF" },
+                if cfg.drc_en { "ON" } else { "OFF" },
+                cfg.drc_level,
+                if cfg.eq_en { "ON" } else { "OFF" },
+                cfg.tag,
+                cfg.desc
+            );
+            Ok(out)
+        }
+        _ => Err("usage: fosi-c3 game-cfg <list|show <slot>>".into()),
+    }
+}
+
 fn handle_fps_eq_with<T: Transport>(
     client: &mut C3Client<T>,
     args: &[String],
+    allow_untested_fw: bool,
 ) -> Result<String, Box<dyn std::error::Error>> {
     use std::fmt::Write as _;
     let sub = args.first().map(String::as_str).unwrap_or("list");
@@ -945,7 +1031,91 @@ fn handle_fps_eq_with<T: Transport>(
             }
             Ok(out)
         }
-        _ => Err("usage: fosi-c3 fps-eq <list|show <slot>>".into()),
+        "select" => {
+            let slot: u8 = args
+                .get(1)
+                .ok_or("usage: fosi-c3 fps-eq select <slot>")?
+                .parse()
+                .map_err(|_| "usage: fosi-c3 fps-eq select <slot>")?;
+            let applied = client.set_fps_eq_mode(slot, allow_untested_fw)?;
+            let _ = write_stamp_atomic(&runtime_dir(), "fps-eq");
+            let _ = writeln!(out, "fps_eq_slot={applied}");
+            Ok(out)
+        }
+        "name" => {
+            let slot: u8 = args
+                .get(1)
+                .ok_or("usage: fosi-c3 fps-eq name <slot> <text>")?
+                .parse()
+                .map_err(|_| "usage: fosi-c3 fps-eq name <slot> <text>")?;
+            let name = args
+                .get(2)
+                .ok_or("usage: fosi-c3 fps-eq name <slot> <text>")?;
+            let applied = client.set_fps_eq_mode_name(slot, name, allow_untested_fw)?;
+            let _ = write_stamp_atomic(&runtime_dir(), "fps-eq");
+            let _ = writeln!(out, "fps_eq_slot={slot} name='{applied}'");
+            Ok(out)
+        }
+        "preamp" => {
+            let slot: u8 = args
+                .get(1)
+                .ok_or("usage: fosi-c3 fps-eq preamp <slot> <dB>")?
+                .parse()
+                .map_err(|_| "usage: fosi-c3 fps-eq preamp <slot> <dB>")?;
+            let db: f32 = args
+                .get(2)
+                .ok_or("usage: fosi-c3 fps-eq preamp <slot> <dB>")?
+                .parse()
+                .map_err(|_| "usage: fosi-c3 fps-eq preamp <slot> <dB>")?;
+            let applied = client.set_fps_eq_pre_gain(slot, db, allow_untested_fw)?;
+            let _ = write_stamp_atomic(&runtime_dir(), "fps-eq");
+            let _ = writeln!(out, "fps_eq_slot={slot} pre_gain={applied:+.2} dB");
+            Ok(out)
+        }
+        "set-band" => {
+            let usage =
+                "usage: fosi-c3 fps-eq set-band <slot> <band> <on|off> <pk|ls|hs|3..6> <fc> <q> <gain>";
+            if args.len() < 8 {
+                return Err(usage.into());
+            }
+            let slot: u8 = args[1].parse().map_err(|_| usage)?;
+            let band_idx: u8 = args[2].parse().map_err(|_| usage)?;
+            let enabled = match args[3].as_str() {
+                "on" | "1" | "true" => true,
+                "off" | "0" | "false" => false,
+                _ => return Err(usage.into()),
+            };
+            let filter_type = parse_fps_filter_type(&args[4])?;
+            let freq_hz: f32 = args[5].parse().map_err(|_| usage)?;
+            let q: f32 = args[6].parse().map_err(|_| usage)?;
+            let gain_db: f32 = args[7].parse().map_err(|_| usage)?;
+            let band = FpsEqBand {
+                band: band_idx,
+                mode: slot,
+                enabled,
+                filter_type,
+                freq_hz,
+                q,
+                gain_db,
+            };
+            let applied = client.set_fps_eq_band(&band, allow_untested_fw)?;
+            let _ = write_stamp_atomic(&runtime_dir(), "fps-eq");
+            let _ = writeln!(
+                out,
+                "fps_eq_slot={slot} b{}: {} {} fc={:.1} q={:.2} gain={:+.2} dB",
+                applied.band,
+                if applied.enabled { "ON" } else { "OFF" },
+                applied.filter_type.label(),
+                applied.freq_hz,
+                applied.q,
+                applied.gain_db
+            );
+            Ok(out)
+        }
+        _ => Err(
+            "usage: fosi-c3 fps-eq <list|show <slot>|select <slot>|name <slot> <text>|preamp <slot> <dB>|set-band ...>"
+                .into(),
+        ),
     }
 }
 
@@ -1499,7 +1669,7 @@ mod tests {
             mk(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
             mk(Cmd::GetCurrentUacMode, &uac2),
         ]));
-        assert!(handle_fps_eq_with(&mut c_u2, &args(&["list"])).is_err());
+        assert!(handle_fps_eq_with(&mut c_u2, &args(&["list"]), false).is_err());
 
         // list succeeds on FW 1.5 (25 slots) and prints * active & RW/RO boundaries.
         let mut uac1 = vec![1u8];
@@ -1518,7 +1688,7 @@ mod tests {
             list_r.push(mk(Cmd::GetFpsPreGain, &pg));
         }
         let mut c_list = C3Client::new(SeqTransport::new(list_r));
-        let list_txt = handle_fps_eq_with(&mut c_list, &args(&["list"])).unwrap();
+        let list_txt = handle_fps_eq_with(&mut c_list, &args(&["list"]), false).unwrap();
         assert!(list_txt.contains("*[ 9] (RW)"));
         assert!(list_txt.contains(" [10] (RO)"));
 
@@ -1541,9 +1711,185 @@ mod tests {
             show_r.push(mk(Cmd::GetFpsEqBand, &bp));
         }
         let mut c_show = C3Client::new(SeqTransport::new(show_r));
-        let show_txt = handle_fps_eq_with(&mut c_show, &args(&["show", "24"])).unwrap();
+        let show_txt = handle_fps_eq_with(&mut c_show, &args(&["show", "24"]), false).unwrap();
         assert!(show_txt.contains("FPS Slot 24 'voice'"));
         assert!(show_txt.contains("b9: ON  PK"));
+
+        // parse_fps_filter_type covers all valid & invalid values.
+        assert_eq!(
+            parse_fps_filter_type("pk").unwrap(),
+            FpsEqFilterType::Peaking
+        );
+        assert_eq!(
+            parse_fps_filter_type("LS").unwrap(),
+            FpsEqFilterType::LowShelf
+        );
+        assert_eq!(
+            parse_fps_filter_type("2").unwrap(),
+            FpsEqFilterType::HighShelf
+        );
+        assert_eq!(
+            parse_fps_filter_type("t3").unwrap(),
+            FpsEqFilterType::Other(3)
+        );
+        assert_eq!(
+            parse_fps_filter_type("6").unwrap(),
+            FpsEqFilterType::Other(6)
+        );
+        assert!(parse_fps_filter_type("7").is_err());
+
+        // game-cfg list/show happy path + empty + FW 1.5 reject.
+        let mut c_gc_old = C3Client::new(SeqTransport::new(vec![mk(
+            Cmd::GetFirmwareVersion,
+            &[0x01, 0x05, 0x13],
+        )]));
+        assert!(handle_game_cfg_with(&mut c_gc_old, &args(&["list"])).is_err());
+
+        let mut c_gc_u2 = C3Client::new(SeqTransport::new(vec![
+            mk(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk(Cmd::GetCurrentUacMode, &uac2),
+        ]));
+        assert!(handle_game_cfg_with(&mut c_gc_u2, &args(&["list"])).is_err());
+
+        let mut cfg15 = vec![0u8; 57];
+        cfg15[0] = 15;
+        cfg15[1] = 1;
+        cfg15[3] = 1;
+        cfg15[4] = 1;
+        cfg15[5] = 3;
+        cfg15[6] = 1;
+        cfg15[7..15].copy_from_slice(b"Test TAG");
+        cfg15[27..36].copy_from_slice(b"Test Desc");
+        let mut c_gc_show = C3Client::new(SeqTransport::new(vec![
+            mk(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk(Cmd::GetCurrentUacMode, &uac1),
+            mk(Cmd::GetGameConfig, &cfg15),
+        ]));
+        let gc_txt = handle_game_cfg_with(&mut c_gc_show, &args(&["show", "15"])).unwrap();
+        assert!(gc_txt.contains("Game Config [15]: mode=1"));
+        assert!(gc_txt.contains("drc=ON(lvl 3)"));
+        assert!(gc_txt.contains("tag='Test TAG'"));
+
+        let mut list_gc_nonempty = vec![
+            mk(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk(Cmd::GetCurrentUacMode, &uac1),
+        ];
+        for s in 0..20u8 {
+            if s == 15 {
+                list_gc_nonempty.push(mk(Cmd::GetGameConfig, &cfg15));
+            } else {
+                let mut z = vec![0u8; 57];
+                z[0] = s;
+                list_gc_nonempty.push(mk(Cmd::GetGameConfig, &z));
+            }
+        }
+        let mut c_gc_ne = C3Client::new(SeqTransport::new(list_gc_nonempty));
+        let ne_txt = handle_game_cfg_with(&mut c_gc_ne, &args(&["list"])).unwrap();
+        assert!(ne_txt.contains("[15] mode=1"));
+        assert!(ne_txt.contains("tag='Test TAG'"));
+
+        let mut list_gc = vec![
+            mk(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk(Cmd::GetCurrentUacMode, &uac1),
+        ];
+        for s in 0..20u8 {
+            let mut z = vec![0u8; 57];
+            z[0] = s;
+            list_gc.push(mk(Cmd::GetGameConfig, &z));
+        }
+        let mut c_gc_empty = C3Client::new(SeqTransport::new(list_gc));
+        let empty_txt = handle_game_cfg_with(&mut c_gc_empty, &args(&["list"])).unwrap();
+        assert!(empty_txt.contains("all 20 Game Config slots empty"));
+
+        // Write subcommands select / name / preamp / set-band on FW 1.6.2 UAC 1.0.
+        let mut nm0 = vec![0u8];
+        nm0.extend_from_slice(b"MYFPS\0");
+        let mut pg0 = vec![0u8];
+        pg0.extend_from_slice(&(-3.5_f32).to_le_bytes());
+        let mut b0 = vec![0u8, 0u8, 1u8, 0u8];
+        b0.extend_from_slice(&120.0_f32.to_le_bytes());
+        b0.extend_from_slice(&1.5_f32.to_le_bytes());
+        b0.extend_from_slice(&2.0_f32.to_le_bytes());
+        let mut c_sel = C3Client::new(SeqTransport::new(vec![
+            mk(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk(Cmd::GetCurrentUacMode, &uac1),
+            mk(Cmd::GetCurrentUacMode, &uac1),
+            mk(Cmd::SetFpsEqMode, &[0]),
+            mk(Cmd::GetFpsEqMode, &[0]),
+        ]));
+        assert!(
+            handle_fps_eq_with(&mut c_sel, &args(&["select", "0"]), false)
+                .unwrap()
+                .contains("fps_eq_slot=0")
+        );
+        let mut c_nm = C3Client::new(SeqTransport::new(vec![
+            mk(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk(Cmd::GetCurrentUacMode, &uac1),
+            mk(Cmd::GetCurrentUacMode, &uac1),
+            mk(Cmd::SetFpsEqModeName, &[0]),
+            mk(Cmd::GetFpsEqModeName, &nm0),
+        ]));
+        assert!(
+            handle_fps_eq_with(&mut c_nm, &args(&["name", "0", "MYFPS"]), false)
+                .unwrap()
+                .contains("name='MYFPS'")
+        );
+        let mut c_pg = C3Client::new(SeqTransport::new(vec![
+            mk(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk(Cmd::GetCurrentUacMode, &uac1),
+            mk(Cmd::GetCurrentUacMode, &uac1),
+            mk(Cmd::SetFpsPreGain, &[0]),
+            mk(Cmd::GetFpsPreGain, &pg0),
+        ]));
+        assert!(
+            handle_fps_eq_with(&mut c_pg, &args(&["preamp", "0", "-3.5"]), false)
+                .unwrap()
+                .contains("pre_gain=-3.50 dB")
+        );
+        let mut c_bd = C3Client::new(SeqTransport::new(vec![
+            mk(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk(Cmd::GetCurrentUacMode, &uac1),
+            mk(Cmd::GetCurrentUacMode, &uac1),
+            mk(Cmd::SetFpsEqBand, &[0]),
+            mk(Cmd::GetFpsEqBand, &b0),
+        ]));
+        assert!(
+            handle_fps_eq_with(
+                &mut c_bd,
+                &args(&["set-band", "0", "0", "on", "pk", "120", "1.5", "2.0"]),
+                false
+            )
+            .unwrap()
+            .contains("fc=120.0")
+        );
+        let mut b0_off = vec![0u8, 0u8, 0u8, 0u8];
+        b0_off.extend_from_slice(&120.0_f32.to_le_bytes());
+        b0_off.extend_from_slice(&1.5_f32.to_le_bytes());
+        b0_off.extend_from_slice(&2.0_f32.to_le_bytes());
+        let mut c_bd_off = C3Client::new(SeqTransport::new(vec![
+            mk(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk(Cmd::GetCurrentUacMode, &uac1),
+            mk(Cmd::GetCurrentUacMode, &uac1),
+            mk(Cmd::SetFpsEqBand, &[0]),
+            mk(Cmd::GetFpsEqBand, &b0_off),
+        ]));
+        assert!(
+            handle_fps_eq_with(
+                &mut c_bd_off,
+                &args(&["set-band", "0", "0", "off", "pk", "120", "1.5", "2.0"]),
+                false
+            )
+            .unwrap()
+            .contains("OFF PK")
+        );
+        let mut c_bd_short = C3Client::new(SeqTransport::new(vec![
+            mk(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk(Cmd::GetCurrentUacMode, &uac1),
+        ]));
+        assert!(
+            handle_fps_eq_with(&mut c_bd_short, &args(&["set-band", "0", "0", "on"]), false)
+                .is_err()
+        );
     }
 
     #[test]

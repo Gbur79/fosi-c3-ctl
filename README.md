@@ -4,8 +4,8 @@ Offline Linux controller for the **Fosi Audio C3** (SPIDER S) USB DAC/amp.
 Provides a CLI (`fosi-c3`), system tray (`fosi-c3-tray`), and desktop GUI (`fosi-c3-gui`, Slint software renderer, zero OpenGL dependency).
 
 ## Features
-- Direct USB/HID control (volume, hardware mute, gain, chassis LED, UAC 1.0/2.0 mode switch, AI NR experimental toggle)
-- Hardware 8-band PEQ management and PipeWire filter-chain export
+- Direct USB/HID control (volume, hardware mic mute `177/178`, output mute `vol mute`, gain, chassis LED, UAC 1.0/2.0 mode switch, FW 1.6+ AI NR, opt-in Mic Monitor/Sidetone, Voice Change, Blast Suppression DRC)
+- Hardware 8-band PEQ management, 10-band FPS PEQ (`183..188`, `198/199`), read-only Game Config inspection (`201`), and PipeWire filter-chain export
 - Audio Quality Advisor & diagnostics (`fosi-c3 doctor`)
 - Work/Music mode presets with PipeWire profile and volume hygiene
 - Safety guards: hardware volume jump protection, `panic` safe drop (-50 dB), UAC switch mute guard, no DAC firmware flashing
@@ -36,9 +36,9 @@ fosi-c3 panic
 
 <img width="432" height="88" alt="image" src="https://github.com/user-attachments/assets/12fcf11b-d789-4476-87b9-9d8cc84588b0" />
 
-## Audit Status (`v0.1.2`)
+## Audit Status (`v0.2.0`)
 - **Audited & Hardened:**
-  - `crates/fosi-c3-core/src/hid.rs` & `proto.rs` (lock & stamp symlink/FIFO/UID guards, `O_NOFOLLOW`/char-device hidraw open, `O_CLOEXEC`, bounded sysfs reads, single-write `Set*` commands, `send_game_mode_once`, `panic_safe_drop`, `set_gain(High)` readback, EQ finite/bounds validation, `ProbeOutcome::Error`, structured `HidError` variants, cancellable `StampWatcherHandle`)
+  - `crates/fosi-c3-core/src/hid.rs` & `proto.rs` (lock & stamp symlink/FIFO/UID guards, `O_NOFOLLOW`/char-device hidraw open, `O_CLOEXEC`, bounded sysfs reads, single-write `Set*` commands, `send_game_mode_once`, `panic_safe_drop`, `set_gain(High)` readback, EQ & FPS PEQ finite/bounds validation, `GameConfig` `57 B` decoder, `C3Client::cycle_drc`, OOB-before-RO slot guard, `ProbeOutcome::Error`, structured `HidError` variants, cancellable `StampWatcherHandle`)
   - `crates/fosi-c3-core/src/pipewire_hygiene.rs`, `exec.rs`, `audio.rs` (timeout-bounded PipeWire/ALSA subprocesses, fail-closed `wpctl status` check, two-phase mute readback & post-settle verification, reported unmute failures, unified guarded UAC & Spatial 7.1 switching, hardware-only sink matching, atomic symlink-safe config writes, dangling-symlink-safe removal, SPA-JSON title sanitization, finite preamp/filter validation)
   - `crates/fosi-c3-tray` (event loop, worker serialization, `switch_busy`/`mic_busy`/`panic_busy`, update-state SSOT merge, child reaping, DBusMenu `_` escaping, error reporting, clean `shutdown().wait()`, unused `libc` removal)
   - `crates/fosi-c3-core/src/mic.rs` (`timeout -k 2` bounds, `rate_hz == 0` guard, chunked writes, `EINTR` retry, `SIGTERM` forwarding to `timeout`)

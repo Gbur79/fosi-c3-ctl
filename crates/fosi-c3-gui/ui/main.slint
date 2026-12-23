@@ -243,7 +243,7 @@ export component MainWindow inherits Window {
     in property <bool> write-certified: false;
     in property <string> uac-label: "OFFLINE";
     in property <string> fw-label: "FW —";
-    in property <string> app-version-label: "v0.1.2 · LOCAL";
+    in property <string> app-version-label: "v0.2.0 · LOCAL";
     in property <bool> app-update-clickable: false;
     in property <bool> app-update-busy: false;
     in property <string> app-update-tooltip: "";
@@ -272,7 +272,15 @@ export component MainWindow inherits Window {
     in property <bool> switch-busy: false;
     in property <bool> nr-available: false;
     in property <bool> nr-enabled: false;
+    in property <bool> monitor-available: false;
+    in property <bool> monitor-enabled: false;
+    in property <bool> voice-available: false;
+    in property <string> voice-label: "original";
+    in property <bool> drc-available: false;
+    in property <bool> drc-enabled: false;
+    in property <string> drc-label: "OFF";
     in property <bool> muted: false;
+    in property <bool> output-muted: false;
     in property <bool> high-gain: false;
     in property <bool> eq-enabled: false;
     in property <bool> led-enabled: false;
@@ -310,6 +318,9 @@ export component MainWindow inherits Window {
     callback work-call-mode();
     callback music-hifi-mode();
     callback toggle-nr();
+    callback toggle-monitor();
+    callback cycle-voice();
+    callback cycle-drc();
     callback copy-safe-eq();
     callback disable-pw-peq();
     callback mic-check-hear();
@@ -467,7 +478,7 @@ export component MainWindow inherits Window {
 
                             VerticalLayout {
                                 spacing: 4px;
-                                LedDot { label: "MUTE/ST"; lit: root.muted; lit-color: #EF4444; }
+                                LedDot { label: "MIC MUTE"; lit: root.muted; lit-color: #EF4444; }
                                 LedDot { label: "USB"; lit: root.connected; lit-color: root.accent-color; }
                                 LedDot {
                                     label: "OPT";
@@ -568,12 +579,12 @@ export component MainWindow inherits Window {
                                 VerticalLayout {
                                     alignment: center;
                                     Text {
-                                        text: root.muted ? "Output: MUTED" : "Output: Active";
+                                        text: root.muted ? "Mic: MUTED" : "Mic: Live";
                                         font-size: 11px;
                                         color: root.muted ? #FCA5A5 : #CBD5E1;
                                     }
                                     Text {
-                                        text: "Click Ω to toggle mute";
+                                        text: "Click Ω to toggle mic mute";
                                         font-size: 9px;
                                         color: #64748B;
                                     }
@@ -688,7 +699,7 @@ export component MainWindow inherits Window {
                                         y: 12px + (1.0 - root.vol-norm) * (parent.height - 28px);
                                         height: max(0px, root.vol-norm * (parent.height - 28px));
                                         border-radius: 2px;
-                                        background: root.muted ? #EF4444 : root.accent-color;
+                                        background: root.output-muted ? #EF4444 : root.accent-color;
                                     }
 
                                     // Fader cap
@@ -700,7 +711,7 @@ export component MainWindow inherits Window {
                                         border-radius: 14px;
                                         background: #182230;
                                         border-width: 1.5px;
-                                        border-color: root.muted ? #EF4444 : root.accent-color;
+                                        border-color: root.output-muted ? #EF4444 : root.accent-color;
                                         Text {
                                             text: "VOL";
                                             font-size: 9px;
@@ -1000,7 +1011,7 @@ export component MainWindow inherits Window {
                 mouse-drag-pan-enabled: false;
                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
                 content-width: self.visible-width;
-                content-height: max(self.visible-height, 412px);
+                content-height: max(self.visible-height, 510px);
 
                 VerticalLayout {
                     x: 0px;
@@ -1033,6 +1044,9 @@ export component MainWindow inherits Window {
                             ActionBtn { text: root.mode-work-label; enabled: !root.switch-busy && root.connected; active: root.is-uac1; accent: #F59E0B; clicked => { root.work-call-mode(); } }
                             ActionBtn { text: root.switch-uac1-label; enabled: !root.switch-busy && root.connected && !root.is-uac1; clicked => { root.switch-uac(true); } }
                             ActionBtn { text: root.nr-enabled ? "AI NR (FW 193 · exp.): ON" : "AI NR (FW 193 · exp.): OFF"; enabled: !root.switch-busy && root.is-uac1 && root.nr-available; active: root.nr-enabled; accent: #22C55E; clicked => { root.toggle-nr(); } }
+                            ActionBtn { text: root.monitor-enabled ? "Mic Monitor / Sidetone: ON" : "Mic Monitor / Sidetone: OFF"; enabled: !root.switch-busy && root.is-uac1 && root.monitor-available; active: root.monitor-enabled; accent: #F59E0B; clicked => { root.toggle-monitor(); } }
+                            ActionBtn { text: "Voice Change: " + root.voice-label; enabled: !root.switch-busy && root.is-uac1 && root.voice-available; active: root.voice-label != "original"; accent: #A855F7; clicked => { root.cycle-voice(); } }
+                            ActionBtn { text: "Blast DRC: " + root.drc-label; enabled: !root.switch-busy && root.is-uac1 && root.drc-available; active: root.drc-enabled; accent: #38BDF8; clicked => { root.cycle-drc(); } }
                             ActionBtn {
                                 text: root.mic-test-full-label;
                                 tooltip-text: root.mic-test-hint;

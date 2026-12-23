@@ -59,21 +59,20 @@ pub enum Cmd {
     GetFirmwareVersion = 166,
     // NOTE: 167/168 (FPS_XMOS_GAME_SELECT) collide with OTA START/DATA (`NO-OTA-COLLISION-001`)
     // and are permanently excluded from `Cmd`.
-    // Phase 2 reserved opcodes (omitted until CRUD/write guards are implemented):
-    //   183 SetFpsEqMode, 185 SetFpsEqBand, 187 SetFpsEqModeName,
-    //   198 SetFpsPreGain, 200 SetGameConfig, 201 GetGameConfig.
     SetInputSource = 176,
-    /// TODO(live-verify): WebHID groups `muteSwitch` (177/178) under Microphone alongside
-    /// `nsProcess` (193/194) and `listenSwitch` (179/180), and polls 178 500ms after
-    /// `setListenSwitch(0)`. Verify mic-vs-output mute live before renaming `muted`.
+    /// Live-verified on FW 1.6.2 (2026-12-23): hardware MIC mute switch (NOT output mute;
+    /// actual headphone/output mute is `VolumeAtten::Mute` `0xFF` on `SetVolume` 147).
     SetMuteSwitch = 177,
     GetMuteSwitch = 178,
     SetListenSwitch = 179,
     GetListenSwitch = 180,
     SetFpsModuleEnable = 181,
     GetFpsModuleEnable = 182,
+    SetFpsEqMode = 183,
     GetFpsEqMode = 184,
+    SetFpsEqBand = 185,
     GetFpsEqBand = 186,
+    SetFpsEqModeName = 187,
     GetFpsEqModeName = 188,
     SetFpsDrcMode = 189,
     GetFpsDrcMode = 190,
@@ -81,7 +80,10 @@ pub enum Cmd {
     GetNsProcess = 194,
     SetNsVoiceMode = 195,
     GetNsVoiceMode = 196,
+    SetFpsPreGain = 198,
     GetFpsPreGain = 199,
+    SetGameConfig = 200,
+    GetGameConfig = 201,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,6 +305,100 @@ pub fn preset_display_name(raw: &str) -> &str {
 }
 
 pub const FPS_EQ_BANDS: usize = 10;
+pub const FPS_EQ_NAME_BYTES: usize = 16;
+pub const FPS_PRE_GAIN_MIN_DB: f32 = -24.0;
+pub const FPS_PRE_GAIN_MAX_DB: f32 = 24.0;
+pub const FPS_FREQ_MIN_HZ: f32 = 10.0;
+pub const FPS_FREQ_MAX_HZ: f32 = 24_000.0;
+pub const FPS_Q_MIN: f32 = 0.1;
+pub const FPS_Q_MAX: f32 = 20.0;
+pub const FPS_GAIN_MIN_DB: f32 = -24.0;
+pub const FPS_GAIN_MAX_DB: f32 = 24.0;
+pub const GAME_CONFIG_COUNT: u8 = 20;
+pub const GAME_CONFIG_TAG_BYTES: usize = 20;
+pub const GAME_CONFIG_DESC_BYTES: usize = 30;
+pub const GAME_CONFIG_WIRE_LEN: usize = 57;
+
+/// Custom Game Config entry (`SET_GAME_CONFIG` 200 / `GET_GAME_CONFIG` 201, FW `>= 1.6.0`).
+/// Live-verified on FW 1.6.2 (`152b:21c1`):
+/// `d[0]=slot`, `d[1]=game_mode_raw` (0/1 observed), `d[2]=reserved` (preserved verbatim),
+/// `d[3]=fps_en`, `d[4]=drc_en`, `d[5]=drc_level` (`0..=4`), `d[6]=eq_en`,
+/// `d[7..27]=tag[20]`, `d[27..57]=desc[30]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameConfig {
+    pub slot: u8,
+    pub game_mode_raw: u8,
+    pub reserved: u8,
+    pub fps_en: bool,
+    pub drc_en: bool,
+    pub drc_level: u8,
+    pub eq_en: bool,
+    pub tag: String,
+    pub desc: String,
+}
+
+impl GameConfig {
+    pub fn from_wire(d: &[u8], expected_slot: u8) -> Result<Self, ProtoError> {
+        if d.len() < GAME_CONFIG_WIRE_LEN {
+            return Err(ProtoError::ShortReply {
+                cmd: Cmd::GetGameConfig as u8,
+                got: d.len(),
+                need: GAME_CONFIG_WIRE_LEN,
+            });
+        }
+        if d[0] != expected_slot {
+            return Err(ProtoError::EchoMismatch {
+                cmd: Cmd::GetGameConfig as u8,
+                expected: expected_slot,
+                got: d[0],
+            });
+        }
+        Ok(Self {
+            slot: d[0],
+            game_mode_raw: d[1],
+            reserved: d[2],
+            fps_en: d[3] != 0,
+            drc_en: d[4] != 0,
+            drc_level: d[5],
+            eq_en: d[6] != 0,
+            tag: decode_cstr(&d[7..7 + GAME_CONFIG_TAG_BYTES]),
+            desc: decode_cstr(&d[27..27 + GAME_CONFIG_DESC_BYTES]),
+        })
+    }
+
+    pub fn to_wire(&self) -> Result<[u8; GAME_CONFIG_WIRE_LEN], ProtoError> {
+        if self.slot >= GAME_CONFIG_COUNT {
+            return Err(ProtoError::InvalidGameConfigSlot {
+                slot: self.slot,
+                max: GAME_CONFIG_COUNT,
+            });
+        }
+        let mut out = [0u8; GAME_CONFIG_WIRE_LEN];
+        out[0] = self.slot;
+        out[1] = self.game_mode_raw;
+        out[2] = self.reserved;
+        out[3] = u8::from(self.fps_en);
+        out[4] = u8::from(self.drc_en);
+        out[5] = self.drc_level;
+        out[6] = u8::from(self.eq_en);
+        let tag_b = truncate_utf8_bytes(&self.tag, GAME_CONFIG_TAG_BYTES);
+        out[7..7 + tag_b.len()].copy_from_slice(tag_b);
+        let desc_b = truncate_utf8_bytes(&self.desc, GAME_CONFIG_DESC_BYTES);
+        out[27..27 + desc_b.len()].copy_from_slice(desc_b);
+        Ok(out)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.game_mode_raw == 0
+            && self.reserved == 0
+            && !self.fps_en
+            && !self.drc_en
+            && self.drc_level == 0
+            && !self.eq_en
+            && self.tag.is_empty()
+            && self.desc.is_empty()
+    }
+}
 
 /// Maximum Blast Suppression (`FPS_DRC_MODE` 189/190) level for the given firmware.
 /// Returns `None` on FW `< 1.5` so level `0` (20%) is never confused with "unsupported".
@@ -398,6 +494,41 @@ impl VoiceMode {
             Self::Monster => "monster",
         }
     }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Original => Self::Cartoon,
+            Self::Cartoon => Self::Female,
+            Self::Female => Self::Male,
+            Self::Male => Self::Monster,
+            Self::Monster => Self::Original,
+        }
+    }
+}
+
+/// Human-readable label for Blast Suppression DRC (`FW 181` enable + `FW 189` level `0..=4`).
+pub fn format_drc_label(enabled: bool, level: u8) -> &'static str {
+    if !enabled {
+        return "OFF";
+    }
+    match level {
+        0 => "20% (0)",
+        1 => "40% (1)",
+        2 => "60% (2)",
+        3 => "80% (3)",
+        _ => "100% (4)",
+    }
+}
+
+/// Advances Blast Suppression DRC one step (`OFF -> 0 -> ... -> max -> OFF`).
+pub fn next_drc_step(enabled: bool, level: u8, max_level: u8) -> (bool, u8) {
+    if !enabled {
+        (true, 0)
+    } else if level < max_level {
+        (true, level + 1)
+    } else {
+        (false, 0)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -458,6 +589,15 @@ impl FpsEqFilterType {
         }
     }
 
+    pub fn to_wire(self) -> u8 {
+        match self {
+            Self::Peaking => 0,
+            Self::LowShelf => 1,
+            Self::HighShelf => 2,
+            Self::Other(b) => b,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Peaking => "PK",
@@ -480,6 +620,49 @@ pub struct FpsEqBand {
     pub freq_hz: f32,
     pub q: f32,
     pub gain_db: f32,
+}
+
+pub fn validate_fps_pre_gain(db: f32) -> Result<(), ProtoError> {
+    if !db.is_finite() || !(FPS_PRE_GAIN_MIN_DB..=FPS_PRE_GAIN_MAX_DB).contains(&db) {
+        return Err(ProtoError::InvalidFpsEqBand(format!(
+            "pre-gain {db} out of range ({FPS_PRE_GAIN_MIN_DB}..={FPS_PRE_GAIN_MAX_DB} dB)"
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_fps_eq_band(band: &FpsEqBand) -> Result<(), ProtoError> {
+    if usize::from(band.band) >= FPS_EQ_BANDS {
+        return Err(ProtoError::InvalidFpsEqBand(format!(
+            "band {} out of range (max {})",
+            band.band,
+            FPS_EQ_BANDS - 1
+        )));
+    }
+    if let FpsEqFilterType::Other(b) = band.filter_type
+        && !(3..=6).contains(&b)
+    {
+        return Err(ProtoError::InvalidFpsFilterType(b));
+    }
+    if !band.freq_hz.is_finite() || !(FPS_FREQ_MIN_HZ..=FPS_FREQ_MAX_HZ).contains(&band.freq_hz) {
+        return Err(ProtoError::InvalidFpsEqBand(format!(
+            "freq_hz {} out of range ({FPS_FREQ_MIN_HZ}..={FPS_FREQ_MAX_HZ})",
+            band.freq_hz
+        )));
+    }
+    if !band.q.is_finite() || !(FPS_Q_MIN..=FPS_Q_MAX).contains(&band.q) {
+        return Err(ProtoError::InvalidFpsEqBand(format!(
+            "q {} out of range ({FPS_Q_MIN}..={FPS_Q_MAX})",
+            band.q
+        )));
+    }
+    if !band.gain_db.is_finite() || !(FPS_GAIN_MIN_DB..=FPS_GAIN_MAX_DB).contains(&band.gain_db) {
+        return Err(ProtoError::InvalidFpsEqBand(format!(
+            "gain_db {} out of range ({FPS_GAIN_MIN_DB}..={FPS_GAIN_MAX_DB})",
+            band.gain_db
+        )));
+    }
+    Ok(())
 }
 
 impl fmt::Display for FirmwareVersion {
@@ -693,6 +876,7 @@ pub enum ProtoError {
     InvalidFpsFilterType(u8),
     InvalidFpsEqSlot { slot: u8, max: u8 },
     InvalidFpsEqBand(String),
+    InvalidGameConfigSlot { slot: u8, max: u8 },
     EchoMismatch { cmd: u8, expected: u8, got: u8 },
 }
 
@@ -744,6 +928,9 @@ impl fmt::Display for ProtoError {
                 write!(f, "invalid FPS PEQ slot {slot} (valid 0..{max})")
             }
             Self::InvalidFpsEqBand(detail) => write!(f, "invalid FPS PEQ band: {detail}"),
+            Self::InvalidGameConfigSlot { slot, max } => {
+                write!(f, "invalid game config slot {slot} (valid 0..{max})")
+            }
             Self::EchoMismatch { cmd, expected, got } => {
                 write!(
                     f,
@@ -1358,6 +1545,18 @@ mod tests {
             VoiceMode::from_wire(5),
             Err(ProtoError::InvalidVoiceMode(5))
         ));
+        assert_eq!(VoiceMode::Original.next(), VoiceMode::Cartoon);
+        assert_eq!(VoiceMode::Monster.next(), VoiceMode::Original);
+        assert_eq!(format_drc_label(false, 3), "OFF");
+        assert_eq!(format_drc_label(true, 0), "20% (0)");
+        assert_eq!(format_drc_label(true, 1), "40% (1)");
+        assert_eq!(format_drc_label(true, 2), "60% (2)");
+        assert_eq!(format_drc_label(true, 3), "80% (3)");
+        assert_eq!(format_drc_label(true, 4), "100% (4)");
+        assert_eq!(next_drc_step(false, 0, 4), (true, 0));
+        assert_eq!(next_drc_step(true, 0, 4), (true, 1));
+        assert_eq!(next_drc_step(true, 4, 4), (false, 0));
+        assert_eq!(next_drc_step(true, 1, 1), (false, 0));
 
         let m = FpsModuleEnable::from_wire(&[1, 0, 1]).unwrap();
         assert_eq!(m.to_wire(), [1, 0, 1]);
@@ -1390,6 +1589,7 @@ mod tests {
             ProtoError::InvalidFpsFilterType(7),
             ProtoError::InvalidFpsEqSlot { slot: 35, max: 35 },
             ProtoError::InvalidFpsEqBand("NaN".into()),
+            ProtoError::InvalidGameConfigSlot { slot: 20, max: 20 },
             ProtoError::EchoMismatch {
                 cmd: 186,
                 expected: 1,
@@ -1398,5 +1598,161 @@ mod tests {
         ] {
             assert!(!e.to_string().is_empty());
         }
+    }
+
+    #[test]
+    fn game_config_wire_roundtrip_and_fps_validators() {
+        let cfg = GameConfig {
+            slot: 15,
+            game_mode_raw: 1,
+            reserved: 7,
+            fps_en: true,
+            drc_en: true,
+            drc_level: 3,
+            eq_en: true,
+            tag: "Test 1 TAG".into(),
+            desc: "Test 1 Description".into(),
+        };
+        assert!(!cfg.is_empty());
+        let wire = cfg.to_wire().unwrap();
+        assert_eq!(wire.len(), GAME_CONFIG_WIRE_LEN);
+        assert_eq!(&wire[..7], &[15, 1, 7, 1, 1, 3, 1]);
+        assert_eq!(GameConfig::from_wire(&wire, 15).unwrap(), cfg);
+        assert!(matches!(
+            GameConfig::from_wire(&wire[..GAME_CONFIG_WIRE_LEN - 1], 15),
+            Err(ProtoError::ShortReply {
+                got: 56,
+                need: 57,
+                ..
+            })
+        ));
+        assert!(matches!(
+            GameConfig::from_wire(&wire, 14),
+            Err(ProtoError::EchoMismatch {
+                expected: 14,
+                got: 15,
+                ..
+            })
+        ));
+        let empty = GameConfig::from_wire(&[0u8; GAME_CONFIG_WIRE_LEN], 0).unwrap();
+        assert!(empty.is_empty());
+        for non_empty in [
+            GameConfig {
+                game_mode_raw: 1,
+                ..empty.clone()
+            },
+            GameConfig {
+                reserved: 1,
+                ..empty.clone()
+            },
+            GameConfig {
+                fps_en: true,
+                ..empty.clone()
+            },
+            GameConfig {
+                drc_en: true,
+                ..empty.clone()
+            },
+            GameConfig {
+                drc_level: 1,
+                ..empty.clone()
+            },
+            GameConfig {
+                eq_en: true,
+                ..empty.clone()
+            },
+            GameConfig {
+                tag: "t".into(),
+                ..empty.clone()
+            },
+            GameConfig {
+                desc: "d".into(),
+                ..empty
+            },
+        ] {
+            assert!(!non_empty.is_empty());
+        }
+        assert!(matches!(
+            (GameConfig { slot: 20, ..cfg }).to_wire(),
+            Err(ProtoError::InvalidGameConfigSlot { slot: 20, max: 20 })
+        ));
+
+        assert_eq!(FpsEqFilterType::Peaking.to_wire(), 0);
+        assert_eq!(FpsEqFilterType::LowShelf.to_wire(), 1);
+        assert_eq!(FpsEqFilterType::HighShelf.to_wire(), 2);
+        assert_eq!(FpsEqFilterType::Other(5).to_wire(), 5);
+
+        assert!(validate_fps_pre_gain(-24.0).is_ok());
+        assert!(validate_fps_pre_gain(24.0).is_ok());
+        assert!(validate_fps_pre_gain(-24.1).is_err());
+        assert!(validate_fps_pre_gain(24.1).is_err());
+        assert!(validate_fps_pre_gain(f32::NAN).is_err());
+
+        let good_band = FpsEqBand {
+            band: 9,
+            mode: 0,
+            enabled: true,
+            filter_type: FpsEqFilterType::Peaking,
+            freq_hz: 1000.0,
+            q: 1.0,
+            gain_db: 0.0,
+        };
+        assert!(validate_fps_eq_band(&good_band).is_ok());
+        assert!(
+            validate_fps_eq_band(&FpsEqBand {
+                band: 10,
+                ..good_band.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_fps_eq_band(&FpsEqBand {
+                filter_type: FpsEqFilterType::Other(7),
+                ..good_band.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_fps_eq_band(&FpsEqBand {
+                freq_hz: 9.9,
+                ..good_band.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_fps_eq_band(&FpsEqBand {
+                freq_hz: 24_000.1,
+                ..good_band.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_fps_eq_band(&FpsEqBand {
+                q: 0.09,
+                ..good_band.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_fps_eq_band(&FpsEqBand {
+                q: 20.1,
+                ..good_band.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_fps_eq_band(&FpsEqBand {
+                gain_db: -24.1,
+                ..good_band.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_fps_eq_band(&FpsEqBand {
+                gain_db: f32::INFINITY,
+                ..good_band
+            })
+            .is_err()
+        );
     }
 }

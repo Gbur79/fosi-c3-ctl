@@ -24,7 +24,9 @@ use fosi_c3_core::pipewire_hygiene::{
     remove_pw_hybrid_peq_conf, stage_pipewire_unity, switch_uac_mode_safe_at,
     toggle_game_mode_safe_at, tune_pw_allowed_rates,
 };
-use fosi_c3_core::proto::{EqBand, GainMode, GameMode, MAX_SAFE_STEP_UP_HALF_DB, VolumeAtten};
+use fosi_c3_core::proto::{
+    EqBand, GainMode, GameMode, MAX_SAFE_STEP_UP_HALF_DB, VolumeAtten, format_drc_label,
+};
 use fosi_c3_core::update::{
     AppUpdateView, InstallOrigin, check_upstream_release, detect_install_origin,
     execute_git_update_at, format_app_update_view, is_allowed_release_url,
@@ -72,6 +74,9 @@ enum GuiAction {
     ToggleFps,
     ToggleSpatial71,
     ToggleNr,
+    ToggleMonitor,
+    CycleVoice,
+    CycleDrc,
     SwitchUac(bool),
     WorkCallMode,
     MusicHiFiMode,
@@ -255,6 +260,16 @@ fn norm_to_vol_atten(norm: f32) -> VolumeAtten {
     VolumeAtten::HalfDb(raw.min(0xAA))
 }
 
+fn resolve_gui_accent(output_muted: bool, is_uac1: bool) -> Color {
+    if output_muted {
+        Color::from_rgb_u8(0xEF, 0x44, 0x44)
+    } else if is_uac1 {
+        Color::from_rgb_u8(0xF5, 0x9E, 0x0B)
+    } else {
+        Color::from_rgb_u8(0x38, 0xBD, 0xF8)
+    }
+}
+
 fn vol_atten_to_norm(vol: VolumeAtten) -> f32 {
     match vol {
         VolumeAtten::Mute => 0.0,
@@ -304,9 +319,13 @@ fn handle_action(action: GuiAction, shared: &Arc<SharedSliderState>) -> String {
             Ok((_l, mut c)) => match c.mute().and_then(|m| c.set_mute(!m, false).map(|_| !m)) {
                 Ok(m) => {
                     let _ = write_stamp_atomic(&runtime_dir(), "mute");
-                    if m { "Muted".into() } else { "Unmuted".into() }
+                    if m {
+                        "Mic muted (HW 177)".into()
+                    } else {
+                        "Mic unmuted (HW 177)".into()
+                    }
                 }
-                Err(e) => format!("Mute error: {e}"),
+                Err(e) => format!("Mic mute error: {e}"),
             },
             Err(e) => format!("Device error: {e}"),
         },
@@ -389,6 +408,46 @@ fn handle_action(action: GuiAction, shared: &Arc<SharedSliderState>) -> String {
                     format!("AI NR (FW 193 exp.): {}", if on { "ON" } else { "OFF" })
                 }
                 Err(e) => format!("AI NR error: {e}"),
+            },
+            Err(e) => format!("Device error: {e}"),
+        },
+        GuiAction::ToggleMonitor => match open_client() {
+            Ok((_l, mut c)) => {
+                match c
+                    .listen_switch()
+                    .and_then(|on| c.set_listen_switch(!on, false))
+                {
+                    Ok(on) => {
+                        let _ = write_stamp_atomic(&runtime_dir(), "monitor");
+                        format!("Mic Monitor (Sidetone): {}", if on { "ON" } else { "OFF" })
+                    }
+                    Err(e) => format!("Monitor error: {e}"),
+                }
+            }
+            Err(e) => format!("Device error: {e}"),
+        },
+        GuiAction::CycleVoice => match open_client() {
+            Ok((_l, mut c)) => {
+                match c
+                    .ns_voice_mode()
+                    .and_then(|vm| c.set_ns_voice_mode(vm.next(), false))
+                {
+                    Ok(vm) => {
+                        let _ = write_stamp_atomic(&runtime_dir(), "voice");
+                        format!("Voice Change: {}", vm.label())
+                    }
+                    Err(e) => format!("Voice error: {e}"),
+                }
+            }
+            Err(e) => format!("Device error: {e}"),
+        },
+        GuiAction::CycleDrc => match open_client() {
+            Ok((_l, mut c)) => match c.cycle_drc(false) {
+                Ok((en, lvl)) => {
+                    let _ = write_stamp_atomic(&runtime_dir(), "drc");
+                    format!("Blast DRC: {}", format_drc_label(en, lvl))
+                }
+                Err(e) => format!("Blast DRC error: {e}"),
             },
             Err(e) => format!("Device error: {e}"),
         },
@@ -575,13 +634,8 @@ fn apply_snapshot(ui: &MainWindow, snap: Snapshot, shared: &SharedSliderState) {
 
     if let Some(st) = &snap.status {
         let is_uac1 = st.uac_mode.is_uac1();
-        let accent = if st.muted {
-            Color::from_rgb_u8(0xEF, 0x44, 0x44)
-        } else if is_uac1 {
-            Color::from_rgb_u8(0xF5, 0x9E, 0x0B)
-        } else {
-            Color::from_rgb_u8(0x38, 0xBD, 0xF8)
-        };
+        let output_muted = st.volume == VolumeAtten::Mute;
+        let accent = resolve_gui_accent(output_muted, is_uac1);
         ui.set_connected(true);
         ui.set_is_uac1(is_uac1);
         ui.set_write_certified(st.write_certified);
@@ -632,7 +686,21 @@ fn apply_snapshot(ui: &MainWindow, snap: Snapshot, shared: &SharedSliderState) {
         }
         ui.set_nr_available(is_uac1 && st.ns_process.is_some());
         ui.set_nr_enabled(st.ns_process.unwrap_or(false));
+        ui.set_monitor_available(is_uac1 && st.listen_switch.is_some());
+        ui.set_monitor_enabled(st.listen_switch.unwrap_or(false));
+        ui.set_voice_available(is_uac1 && st.ns_voice_mode.is_some());
+        ui.set_voice_label(
+            st.ns_voice_mode
+                .map(|v| v.label())
+                .unwrap_or("original")
+                .into(),
+        );
+        ui.set_drc_available(is_uac1 && st.fps_module_enable.is_some());
+        let drc_on = st.fps_module_enable.is_some_and(|m| m.drc);
+        ui.set_drc_enabled(drc_on);
+        ui.set_drc_label(format_drc_label(drc_on, st.fps_drc_mode.unwrap_or(0)).into());
         ui.set_muted(st.muted);
+        ui.set_output_muted(output_muted);
         ui.set_high_gain(st.gain == GainMode::High);
         ui.set_eq_enabled(st.eq_enabled);
         ui.set_led_enabled(st.led_enabled);
@@ -657,6 +725,14 @@ fn apply_snapshot(ui: &MainWindow, snap: Snapshot, shared: &SharedSliderState) {
         ui.set_mic_label("Offline".into());
         ui.set_nr_available(false);
         ui.set_nr_enabled(false);
+        ui.set_monitor_available(false);
+        ui.set_monitor_enabled(false);
+        ui.set_voice_available(false);
+        ui.set_voice_label("original".into());
+        ui.set_drc_available(false);
+        ui.set_drc_enabled(false);
+        ui.set_drc_label("OFF".into());
+        ui.set_output_muted(false);
         ui.set_uac_pcm_active(false);
     }
 
@@ -1177,6 +1253,9 @@ fn main() {
     wire_action!(on_toggle_eq, GuiAction::ToggleEq);
     wire_action!(on_toggle_fps, GuiAction::ToggleFps);
     wire_action!(on_toggle_nr, GuiAction::ToggleNr);
+    wire_action!(on_toggle_monitor, GuiAction::ToggleMonitor);
+    wire_action!(on_cycle_voice, GuiAction::CycleVoice);
+    wire_action!(on_cycle_drc, GuiAction::CycleDrc);
     {
         let tx = tx.clone();
         let sh = Arc::clone(&shared);
@@ -1821,11 +1900,105 @@ mod tests {
 
         assert!(ui.get_switch_busy());
         assert!(ui.get_muted());
+        assert!(ui.get_output_muted());
         assert_eq!(ui.get_accent_color(), Color::from_rgb_u8(0xEF, 0x44, 0x44));
         assert_eq!(ui.get_vol_db_label().as_str(), "-33.0 dB");
         assert_eq!(ui.get_mic_label().as_str(), "55% PW");
         assert_eq!(shared.vol_last_hw_raw.load(Ordering::Acquire), 0xAA);
         assert!(!ui.get_peq_clipping());
+
+        // Mic mute alone must NOT turn output accent red when playback volume is active.
+        assert_eq!(
+            resolve_gui_accent(false, false),
+            Color::from_rgb_u8(0x38, 0xBD, 0xF8)
+        );
+        assert_eq!(
+            resolve_gui_accent(false, true),
+            Color::from_rgb_u8(0xF5, 0x9E, 0x0B)
+        );
+        let mic_only_muted = Snapshot {
+            status: Some(gui_test_status("UAC2.0", true, VolumeAtten::HalfDb(40))),
+            bands: vec![],
+            hw_params_text: "S32_LE 96000 Hz".into(),
+            fosi_source_available: false,
+            fosi_source_volume: None,
+            report: DoctorReport {
+                schema_version: 1,
+                grade: "A".into(),
+                calls_grade: "A".into(),
+                music_grade: "A".into(),
+                items: vec![],
+            },
+            banner: String::new(),
+            vol_cap_warning: false,
+            stale_busy: false,
+        };
+        apply_snapshot(&ui, mic_only_muted, &shared);
+        assert!(ui.get_muted());
+        assert!(!ui.get_output_muted());
+        assert_eq!(ui.get_accent_color(), Color::from_rgb_u8(0x38, 0xBD, 0xF8));
+        assert!(!ui.get_monitor_available());
+        assert!(!ui.get_voice_available());
+        assert!(!ui.get_drc_available());
+
+        // UAC 1.0 with populated FW 1.6.2 fields enables all 3 new controls.
+        let mut st_u1 = gui_test_status("UAC1.0", false, VolumeAtten::HalfDb(40));
+        st_u1.listen_switch = Some(true);
+        st_u1.ns_voice_mode = Some(fosi_c3_core::proto::VoiceMode::Male);
+        st_u1.fps_module_enable = Some(fosi_c3_core::proto::FpsModuleEnable {
+            drc: true,
+            fps: false,
+            eq: false,
+        });
+        st_u1.fps_drc_mode = Some(3);
+        let u1_snap = Snapshot {
+            status: Some(st_u1),
+            bands: vec![],
+            hw_params_text: "S24_3LE 48000 Hz".into(),
+            fosi_source_available: true,
+            fosi_source_volume: Some(0.8),
+            report: DoctorReport {
+                schema_version: 1,
+                grade: "A".into(),
+                calls_grade: "A".into(),
+                music_grade: "A".into(),
+                items: vec![],
+            },
+            banner: String::new(),
+            vol_cap_warning: false,
+            stale_busy: false,
+        };
+        apply_snapshot(&ui, u1_snap, &shared);
+        assert!(ui.get_monitor_available());
+        assert!(ui.get_monitor_enabled());
+        assert!(ui.get_voice_available());
+        assert_eq!(ui.get_voice_label().as_str(), "male");
+        assert!(ui.get_drc_available());
+        assert!(ui.get_drc_enabled());
+        assert_eq!(ui.get_drc_label().as_str(), "80% (3)");
+
+        // UAC 1.0 with None FW 1.6.2 fields (e.g. FW 1.4) keeps controls disabled.
+        let u1_none_snap = Snapshot {
+            status: Some(gui_test_status("UAC1.0", false, VolumeAtten::HalfDb(40))),
+            bands: vec![],
+            hw_params_text: "S24_3LE 48000 Hz".into(),
+            fosi_source_available: true,
+            fosi_source_volume: Some(0.8),
+            report: DoctorReport {
+                schema_version: 1,
+                grade: "A".into(),
+                calls_grade: "A".into(),
+                music_grade: "A".into(),
+                items: vec![],
+            },
+            banner: String::new(),
+            vol_cap_warning: false,
+            stale_busy: false,
+        };
+        apply_snapshot(&ui, u1_none_snap, &shared);
+        assert!(!ui.get_monitor_available());
+        assert!(!ui.get_voice_available());
+        assert!(!ui.get_drc_available());
     }
 
     #[test]

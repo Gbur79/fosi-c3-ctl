@@ -17,7 +17,7 @@ use fosi_c3_core::pipewire_hygiene::{
     apply_music_hifi_mode_at, apply_work_call_mode_at, enable_fosi_duplex_profile,
     stage_pipewire_unity, switch_uac_mode_safe_at, toggle_game_mode_safe_at, tune_pw_allowed_rates,
 };
-use fosi_c3_core::proto::{GainMode, GameMode};
+use fosi_c3_core::proto::{GainMode, GameMode, VolumeAtten, format_drc_label};
 use fosi_c3_core::update::{
     RELEASE_PAGE_URL, check_upstream_release, is_allowed_release_url,
     resolve_tray_app_versions_with,
@@ -81,6 +81,10 @@ enum TrayAction {
     ToggleGain,
     ToggleLed,
     ToggleEq,
+    ToggleNr,
+    ToggleMonitor,
+    CycleVoice,
+    CycleDrc,
     DisableEq,
     SetGameMode(GameMode),
     SwitchUac(bool),
@@ -140,6 +144,10 @@ enum WorkCmd {
     ToggleGain,
     ToggleLed,
     ToggleEq,
+    ToggleNr,
+    ToggleMonitor,
+    CycleVoice,
+    CycleDrc,
     DisableEq,
     SetGameMode(GameMode),
     SwitchUac {
@@ -309,18 +317,18 @@ fn format_tooltip(state: &TrayState) -> (String, String) {
         ""
     };
     let title = match &state.status {
-        Some(st) => format!(
-            "Fosi Audio C3 ({}) | {}{stale_tag}",
-            st.uac_mode.display_name(),
-            if st.muted {
-                "MUTED".to_string()
-            } else {
-                st.volume
-                    .attenuation_db()
-                    .map(|d| format!("{d:.1} dB"))
-                    .unwrap_or_else(|| "MUTE".into())
-            }
-        ),
+        Some(st) => {
+            let vol = st
+                .volume
+                .attenuation_db()
+                .map(|d| format!("{d:.1} dB"))
+                .unwrap_or_else(|| "OUT MUTE".into());
+            let mic_tag = if st.muted { " [Mic Muted]" } else { "" };
+            format!(
+                "Fosi Audio C3 ({}) | {vol}{mic_tag}{stale_tag}",
+                st.uac_mode.display_name()
+            )
+        }
         None if state.stale_busy => "Fosi Audio C3 (Busy — retrying)".to_string(),
         None => "Fosi Audio C3 (Disconnected)".to_string(),
     };
@@ -361,7 +369,7 @@ impl Tray for FosiTray {
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
         let state = match &self.state.status {
             None => TrayIconState::Disconnected,
-            Some(st) if st.muted => TrayIconState::Muted,
+            Some(st) if st.volume == VolumeAtten::Mute => TrayIconState::Muted,
             Some(st) if st.uac_mode.is_uac1() => TrayIconState::Uac1Comms,
             Some(_) => TrayIconState::Uac2HiRes,
         };
@@ -443,13 +451,58 @@ impl Tray for FosiTray {
         if let Some(st) = &self.state.status {
             let tx_m = self.event_tx.clone();
             items.push(MenuItem::Checkmark(CheckmarkItem {
-                label: "Mute".into(),
+                label: "Mic Mute".into(),
                 checked: st.muted,
                 activate: Box::new(move |_| {
                     let _ = tx_m.send(TrayEvent::Action(TrayAction::ToggleMute));
                 }),
                 ..Default::default()
             }));
+            if st.uac_mode.is_uac1() {
+                if let Some(nr_on) = st.ns_process {
+                    let tx_nr = self.event_tx.clone();
+                    items.push(MenuItem::Checkmark(CheckmarkItem {
+                        label: "AI NR (exp.)".into(),
+                        checked: nr_on,
+                        activate: Box::new(move |_| {
+                            let _ = tx_nr.send(TrayEvent::Action(TrayAction::ToggleNr));
+                        }),
+                        ..Default::default()
+                    }));
+                }
+                if let Some(mon_on) = st.listen_switch {
+                    let tx_mon = self.event_tx.clone();
+                    items.push(MenuItem::Checkmark(CheckmarkItem {
+                        label: "Mic Monitor (Sidetone)".into(),
+                        checked: mon_on,
+                        activate: Box::new(move |_| {
+                            let _ = tx_mon.send(TrayEvent::Action(TrayAction::ToggleMonitor));
+                        }),
+                        ..Default::default()
+                    }));
+                }
+                if let Some(vm) = st.ns_voice_mode {
+                    let tx_v = self.event_tx.clone();
+                    items.push(MenuItem::Standard(StandardItem {
+                        label: format!("Voice: {}", vm.label()),
+                        activate: Box::new(move |_| {
+                            let _ = tx_v.send(TrayEvent::Action(TrayAction::CycleVoice));
+                        }),
+                        ..Default::default()
+                    }));
+                }
+                if let Some(mod_en) = st.fps_module_enable {
+                    let tx_d = self.event_tx.clone();
+                    let lbl = format_drc_label(mod_en.drc, st.fps_drc_mode.unwrap_or(0));
+                    items.push(MenuItem::Standard(StandardItem {
+                        label: format!("Blast DRC: {lbl}"),
+                        activate: Box::new(move |_| {
+                            let _ = tx_d.send(TrayEvent::Action(TrayAction::CycleDrc));
+                        }),
+                        ..Default::default()
+                    }));
+                }
+            }
             let tx_g = self.event_tx.clone();
             items.push(MenuItem::Checkmark(CheckmarkItem {
                 label: "High Gain".into(),
@@ -704,9 +757,47 @@ fn run_work_cmd(cmd: WorkCmd) {
         WorkCmd::ToggleMute => match open_client() {
             Ok((_l, mut c)) => match c.mute().and_then(|cur| c.set_mute(!cur, false)) {
                 Ok(_) => write_stamp_logged("mute"),
-                Err(e) => eprintln!("{}", format_action_error("toggle mute", e)),
+                Err(e) => eprintln!("{}", format_action_error("toggle mic mute", e)),
             },
-            Err(e) => eprintln!("{}", format_action_error("toggle mute", e)),
+            Err(e) => eprintln!("{}", format_action_error("toggle mic mute", e)),
+        },
+        WorkCmd::ToggleNr => match open_client() {
+            Ok((_l, mut c)) => match c.ns_process().and_then(|cur| c.set_ns_process(!cur, false)) {
+                Ok(_) => write_stamp_logged("nr"),
+                Err(e) => eprintln!("{}", format_action_error("toggle AI NR", e)),
+            },
+            Err(e) => eprintln!("{}", format_action_error("toggle AI NR", e)),
+        },
+        WorkCmd::ToggleMonitor => match open_client() {
+            Ok((_l, mut c)) => {
+                match c
+                    .listen_switch()
+                    .and_then(|cur| c.set_listen_switch(!cur, false))
+                {
+                    Ok(_) => write_stamp_logged("monitor"),
+                    Err(e) => eprintln!("{}", format_action_error("toggle monitor", e)),
+                }
+            }
+            Err(e) => eprintln!("{}", format_action_error("toggle monitor", e)),
+        },
+        WorkCmd::CycleVoice => match open_client() {
+            Ok((_l, mut c)) => {
+                match c
+                    .ns_voice_mode()
+                    .and_then(|vm| c.set_ns_voice_mode(vm.next(), false))
+                {
+                    Ok(_) => write_stamp_logged("voice"),
+                    Err(e) => eprintln!("{}", format_action_error("cycle voice", e)),
+                }
+            }
+            Err(e) => eprintln!("{}", format_action_error("cycle voice", e)),
+        },
+        WorkCmd::CycleDrc => match open_client() {
+            Ok((_l, mut c)) => match c.cycle_drc(false) {
+                Ok(_) => write_stamp_logged("drc"),
+                Err(e) => eprintln!("{}", format_action_error("cycle DRC", e)),
+            },
+            Err(e) => eprintln!("{}", format_action_error("cycle DRC", e)),
         },
         WorkCmd::ToggleGain => match open_client() {
             Ok((_l, mut c)) => match c.gain().and_then(|cur| {
@@ -1007,6 +1098,18 @@ fn main() {
                     TrayAction::ToggleMute => {
                         let _ = work_tx.send(WorkCmd::ToggleMute);
                     }
+                    TrayAction::ToggleNr => {
+                        let _ = work_tx.send(WorkCmd::ToggleNr);
+                    }
+                    TrayAction::ToggleMonitor => {
+                        let _ = work_tx.send(WorkCmd::ToggleMonitor);
+                    }
+                    TrayAction::CycleVoice => {
+                        let _ = work_tx.send(WorkCmd::CycleVoice);
+                    }
+                    TrayAction::CycleDrc => {
+                        let _ = work_tx.send(WorkCmd::CycleDrc);
+                    }
                     TrayAction::ToggleGain => {
                         let _ = work_tx.send(WorkCmd::ToggleGain);
                     }
@@ -1290,7 +1393,7 @@ mod tests {
                     items: vec![],
                 },
                 stale_busy: false,
-                app_latest_tag: Some("v0.2.0".into()),
+                app_latest_tag: Some("v0.9.9".into()),
                 app_release_url: Some(RELEASE_PAGE_URL.into()),
             },
             event_tx: tx,
@@ -1308,7 +1411,7 @@ mod tests {
         let upd_item = menu_items
             .iter_mut()
             .find_map(|item| match item {
-                MenuItem::Standard(s) if s.label.contains("App Update Available: v0.2.0") => {
+                MenuItem::Standard(s) if s.label.contains("App Update Available: v0.9.9") => {
                     Some(s)
                 }
                 _ => None,
@@ -1486,6 +1589,13 @@ mod tests {
             switch_busy: Arc::new(AtomicBool::new(false)),
             mic_busy: Arc::new(AtomicBool::new(false)),
         };
+        if let Some(st) = tray.state.status.as_mut() {
+            st.ns_process = Some(true);
+            st.listen_switch = Some(true);
+            st.ns_voice_mode = Some(fosi_c3_core::proto::VoiceMode::Original);
+            st.fps_module_enable = Some(fosi_c3_core::proto::FpsModuleEnable::all_off());
+            st.fps_drc_mode = Some(0);
+        }
         let mut items = tray.menu();
         let click_std = |items: &mut [MenuItem<FosiTray>], target: &mut FosiTray, label: &str| {
             let item = items
@@ -1509,8 +1619,24 @@ mod tests {
             (item.activate)(target);
         };
 
-        click_chk(&mut items, &mut tray, "Mute");
+        click_chk(&mut items, &mut tray, "Mic Mute");
         assert!(matches!(recv_action(&rx), TrayAction::ToggleMute));
+        assert!(items.iter().any(|m| match m {
+            MenuItem::Checkmark(c) => c.label == "AI NR (exp.)" && c.checked,
+            _ => false,
+        }));
+        assert!(items.iter().any(|m| match m {
+            MenuItem::Checkmark(c) => c.label == "Mic Monitor (Sidetone)" && c.checked,
+            _ => false,
+        }));
+        click_chk(&mut items, &mut tray, "AI NR (exp.)");
+        assert!(matches!(recv_action(&rx), TrayAction::ToggleNr));
+        click_chk(&mut items, &mut tray, "Mic Monitor (Sidetone)");
+        assert!(matches!(recv_action(&rx), TrayAction::ToggleMonitor));
+        click_std(&mut items, &mut tray, "Voice: original");
+        assert!(matches!(recv_action(&rx), TrayAction::CycleVoice));
+        click_std(&mut items, &mut tray, "Blast DRC: OFF");
+        assert!(matches!(recv_action(&rx), TrayAction::CycleDrc));
         click_chk(&mut items, &mut tray, "High Gain");
         assert!(matches!(recv_action(&rx), TrayAction::ToggleGain));
         click_chk(&mut items, &mut tray, "EQ (CLASIC)");
@@ -1604,6 +1730,13 @@ mod tests {
             mic_busy: Arc::new(AtomicBool::new(false)),
         };
 
+        if let Some(st) = tray.state.status.as_mut() {
+            st.ns_process = Some(true);
+            st.listen_switch = Some(true);
+            st.ns_voice_mode = Some(fosi_c3_core::proto::VoiceMode::Original);
+            st.fps_module_enable = Some(fosi_c3_core::proto::FpsModuleEnable::all_off());
+            st.fps_drc_mode = Some(0);
+        }
         let mut items = tray.menu();
         assert!(items.iter().any(|m| match m {
             MenuItem::Standard(s) => s.label.contains("UAC__CUSTOM") && !s.enabled,
@@ -1685,14 +1818,28 @@ mod tests {
         let muted = make_tray(Some(sample_status("UAC2.0", true)), "A", "D");
         assert_eq!(muted.status(), Status::NeedsAttention);
         assert!(!muted.icon_pixmap().is_empty());
+        let (tt_title, _) = format_tooltip(&muted.state);
+        assert!(tt_title.contains("dB") && tt_title.contains("[Mic Muted]"));
+
+        // Output mute (VolumeAtten::Mute) drives red TrayIconState::Muted, distinct from UAC2.
+        let mut out_muted_st = sample_status("UAC2.0", false);
+        out_muted_st.volume = VolumeAtten::Mute;
+        let out_muted = make_tray(Some(out_muted_st), "A", "A");
+        let (out_tt, _) = format_tooltip(&out_muted.state);
+        assert!(out_tt.contains("OUT MUTE") && !out_tt.contains("[Mic Muted]"));
+        let uac2 = make_tray(Some(sample_status("UAC2.0", false)), "B", "A");
+        assert_eq!(uac2.status(), Status::Active);
+        assert!(!uac2.icon_pixmap().is_empty());
+        assert_ne!(out_muted.icon_pixmap()[0].data, uac2.icon_pixmap()[0].data);
+        assert_eq!(
+            out_muted.icon_pixmap()[0].data,
+            build_icon_pixmaps(TrayIconState::Muted)[0].data
+        );
+        assert_eq!(muted.icon_pixmap()[0].data, uac2.icon_pixmap()[0].data);
 
         let uac1 = make_tray(Some(sample_status("UAC1.0", false)), "A", "B");
         assert_eq!(uac1.status(), Status::Active);
         assert!(!uac1.icon_pixmap().is_empty());
-
-        let uac2 = make_tray(Some(sample_status("UAC2.0", false)), "B", "A");
-        assert_eq!(uac2.status(), Status::Active);
-        assert!(!uac2.icon_pixmap().is_empty());
     }
 
     #[test]

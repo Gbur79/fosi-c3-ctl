@@ -1,9 +1,9 @@
 use crate::flight::{FlightRecorder, TraceKind};
 use crate::proto::{
-    self, Capabilities, Cmd, EqBand, EqPresetCount, EqPresetMeta, FPS_EQ_BANDS, FirmwareVersion,
-    FpsEqBand, FpsEqFilterType, FpsModuleEnable, GainMode, GameMode, InputSource, LedInfo,
-    LedStatus, ProtoError, REPORT_ID, SafetyError, SampleFormat, UacMode, VoiceMode, VolumeAtten,
-    WIRE_LEN,
+    self, Capabilities, Cmd, EqBand, EqPresetCount, EqPresetMeta, FPS_EQ_BANDS, FPS_EQ_NAME_BYTES,
+    FirmwareVersion, FpsEqBand, FpsEqFilterType, FpsModuleEnable, GAME_CONFIG_COUNT, GainMode,
+    GameConfig, GameMode, InputSource, LedInfo, LedStatus, ProtoError, REPORT_ID, SafetyError,
+    SampleFormat, UacMode, VoiceMode, VolumeAtten, WIRE_LEN,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -1168,6 +1168,165 @@ impl<T: Transport> C3Client<T> {
         Ok(parse_fps_eq_band(&d, band, slot)?)
     }
 
+    fn ensure_writable_fps_slot(
+        &mut self,
+        slot: u8,
+        allow_untested_fw: bool,
+        feature: &'static str,
+    ) -> Result<FirmwareVersion, HidError> {
+        let fw = self.ensure_fw15_uac1_write(allow_untested_fw, feature)?;
+        let layout =
+            proto::fps_eq_layout(fw).ok_or(HidError::Safety(SafetyError::UntestedFirmware(fw)))?;
+        if slot >= layout.total_count {
+            return Err(ProtoError::InvalidFpsEqSlot {
+                slot,
+                max: layout.total_count,
+            }
+            .into());
+        }
+        if slot >= layout.custom_count {
+            return Err(HidError::Safety(SafetyError::ReadonlyPreset(slot)));
+        }
+        Ok(fw)
+    }
+
+    /// Selects the active 10-band FPS PEQ slot (`SET_FPS_EQ_MODE` = 183; payload mirrors 184).
+    pub fn set_fps_eq_mode(&mut self, slot: u8, allow_untested_fw: bool) -> Result<u8, HidError> {
+        let _ = self.ensure_fw15_uac1_write(allow_untested_fw, "FPS EQ Mode Select (FW 183)")?;
+        let _ = self.ensure_valid_fps_slot(slot)?;
+        let _ = self.query_write(Cmd::SetFpsEqMode, &[slot])?;
+        self.fps_eq_mode()
+    }
+
+    /// Renames a writable custom 10-band FPS PEQ slot (`SET_FPS_EQ_MODE_NAME` = 187; mirrors 188).
+    pub fn set_fps_eq_mode_name(
+        &mut self,
+        slot: u8,
+        name: &str,
+        allow_untested_fw: bool,
+    ) -> Result<String, HidError> {
+        let _ = self.ensure_writable_fps_slot(slot, allow_untested_fw, "FPS EQ Name (FW 187)")?;
+        let mut payload = [0u8; 17];
+        payload[0] = slot;
+        let nb = proto::truncate_utf8_bytes(name, FPS_EQ_NAME_BYTES);
+        payload[1..1 + nb.len()].copy_from_slice(nb);
+        let _ = self.query_write(Cmd::SetFpsEqModeName, &payload)?;
+        self.fps_eq_mode_name(slot)
+    }
+
+    /// Sets pre-gain on a writable custom 10-band FPS PEQ slot (`SET_FPS_PRE_GAIN` = 198; mirrors 199).
+    pub fn set_fps_eq_pre_gain(
+        &mut self,
+        slot: u8,
+        db: f32,
+        allow_untested_fw: bool,
+    ) -> Result<f32, HidError> {
+        proto::validate_fps_pre_gain(db)?;
+        let _ =
+            self.ensure_writable_fps_slot(slot, allow_untested_fw, "FPS EQ Pre-Gain (FW 198)")?;
+        let mut payload = [0u8; 5];
+        payload[0] = slot;
+        payload[1..5].copy_from_slice(&db.to_le_bytes());
+        let _ = self.query_write(Cmd::SetFpsPreGain, &payload)?;
+        self.fps_eq_pre_gain(slot)
+    }
+
+    /// Writes one band on a writable custom 10-band FPS PEQ slot (`SET_FPS_EQ_BAND` = 185; mirrors 186).
+    pub fn set_fps_eq_band(
+        &mut self,
+        band: &FpsEqBand,
+        allow_untested_fw: bool,
+    ) -> Result<FpsEqBand, HidError> {
+        proto::validate_fps_eq_band(band)?;
+        let _ = self.ensure_writable_fps_slot(
+            band.mode,
+            allow_untested_fw,
+            "FPS EQ Band Write (FW 185)",
+        )?;
+        let mut payload = [0u8; 16];
+        payload[0] = band.band;
+        payload[1] = band.mode;
+        payload[2] = u8::from(band.enabled);
+        payload[3] = band.filter_type.to_wire();
+        payload[4..8].copy_from_slice(&band.freq_hz.to_le_bytes());
+        payload[8..12].copy_from_slice(&band.q.to_le_bytes());
+        payload[12..16].copy_from_slice(&band.gain_db.to_le_bytes());
+        let _ = self.query_write(Cmd::SetFpsEqBand, &payload)?;
+        self.fps_eq_band(band.band, band.mode)
+    }
+
+    fn ensure_valid_game_cfg_slot(&mut self, slot: u8) -> Result<FirmwareVersion, HidError> {
+        let fw = match self.cached_fw {
+            Some(f) => f,
+            None => self.firmware_version()?,
+        };
+        if !fw.supports_game_config_v16() {
+            return Err(HidError::Safety(SafetyError::UntestedFirmware(fw)));
+        }
+        if slot >= GAME_CONFIG_COUNT {
+            return Err(ProtoError::InvalidGameConfigSlot {
+                slot,
+                max: GAME_CONFIG_COUNT,
+            }
+            .into());
+        }
+        Ok(fw)
+    }
+
+    /// Reads a Custom Game Config slot (`GET_GAME_CONFIG` = 201, FW `>= 1.6.0`).
+    pub fn game_config(&mut self, slot: u8) -> Result<GameConfig, HidError> {
+        self.ensure_valid_game_cfg_slot(slot)?;
+        let d = self.query(Cmd::GetGameConfig, &[slot])?;
+        Ok(GameConfig::from_wire(&d, slot)?)
+    }
+
+    /// Writes a Custom Game Config slot (`SET_GAME_CONFIG` = 200; wire layout mirrors 201).
+    pub fn set_game_config(
+        &mut self,
+        cfg: &GameConfig,
+        allow_untested_fw: bool,
+    ) -> Result<GameConfig, HidError> {
+        let fw = self.ensure_fw15_uac1_write(allow_untested_fw, "Game Config Write (FW 200)")?;
+        let max_drc =
+            proto::max_drc_level(fw).ok_or(HidError::Safety(SafetyError::UntestedFirmware(fw)))?;
+        if !fw.supports_game_config_v16() {
+            return Err(HidError::Safety(SafetyError::UntestedFirmware(fw)));
+        }
+        if cfg.drc_level > max_drc {
+            return Err(ProtoError::InvalidDrcMode {
+                level: cfg.drc_level,
+                max: max_drc,
+            }
+            .into());
+        }
+        let wire = cfg.to_wire()?;
+        let _ = self.query_write(Cmd::SetGameConfig, &wire)?;
+        self.game_config(cfg.slot)
+    }
+
+    /// Advances Blast Suppression DRC one step (`OFF -> 0 -> ... -> max -> OFF`) under UAC 1.0.
+    pub fn cycle_drc(&mut self, allow_untested_fw: bool) -> Result<(bool, u8), HidError> {
+        let fw = self.ensure_fw15_uac1_write(allow_untested_fw, "Blast DRC Cycle (FW 181/189)")?;
+        let max =
+            proto::max_drc_level(fw).ok_or(HidError::Safety(SafetyError::UntestedFirmware(fw)))?;
+        let cur_en = self.fps_module_enable()?;
+        let cur_lvl = self.fps_drc_mode()?;
+        let (next_en, next_lvl) = proto::next_drc_step(cur_en.drc, cur_lvl, max);
+        let applied_lvl = if next_en {
+            self.set_fps_drc_mode(next_lvl, allow_untested_fw)?
+        } else {
+            cur_lvl
+        };
+        let applied = self.set_fps_module_enable(
+            FpsModuleEnable {
+                drc: next_en,
+                ..cur_en
+            },
+            allow_untested_fw,
+        )?;
+        Ok((applied.drc, applied_lvl))
+    }
+
     pub fn firmware_version(&mut self) -> Result<FirmwareVersion, HidError> {
         let d = self.query(Cmd::GetFirmwareVersion, &[])?;
         let fw = FirmwareVersion::from_wire(&d)?;
@@ -1251,14 +1410,15 @@ impl<T: Transport> C3Client<T> {
         vol_res.and(gain_res).map(|_| ())
     }
 
-    /// TODO(live-verify): WebHID groups `muteSwitch` (177/178) under Microphone rather than
-    /// output; keep existing `muted`/`mute` semantics unchanged until verified live.
+    /// Live-verified on FW 1.6.2 (2026-12-23): `GET_MUTE_SWITCH` (178) reports hardware MIC mute,
+    /// NOT headphone/output mute (use `volume() == VolumeAtten::Mute` for output mute).
     pub fn mute(&mut self) -> Result<bool, HidError> {
         let d = self.query(Cmd::GetMuteSwitch, &[])?;
         Ok(d.first().copied().unwrap_or(0) != 0)
     }
 
-    /// TODO(live-verify): Verify live whether `SET_MUTE_SWITCH` (177) mutes mic, output, or both.
+    /// Live-verified on FW 1.6.2 (2026-12-23): `SET_MUTE_SWITCH` (177) toggles hardware MIC mute
+    /// (silences mic + sidetone, lights MUTE LED, leaves playback running).
     pub fn set_mute(&mut self, muted: bool, allow_untested_fw: bool) -> Result<(), HidError> {
         self.ensure_write_allowed(allow_untested_fw)?;
         let _ = self.query_write(Cmd::SetMuteSwitch, &[u8::from(muted)])?;
@@ -2938,5 +3098,215 @@ mod tests {
         assert_eq!(st.ns_voice_mode, None);
         assert_eq!(st.fps_module_enable, None);
         assert_eq!(st.fps_drc_mode, None);
+    }
+
+    #[test]
+    fn fps_eq_and_game_config_crud_guards_and_roundtrips() {
+        let uac_msg = |idx: u8, name: &str| {
+            let mut p = vec![idx];
+            p.extend_from_slice(name.as_bytes());
+            p.resize(9, 0);
+            mk_reply(Cmd::GetCurrentUacMode, &p)
+        };
+        let uac1 = uac_msg(1, "UAC1.0");
+        let uac2 = uac_msg(0, "UAC2.0");
+
+        // RO slot rejected for FPS PEQ writes on FW 1.6.2 (slot >= 20).
+        let mut c_ro = C3Client::new(MockTransport::new(vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            uac1,
+        ]));
+        assert!(matches!(
+            c_ro.set_fps_eq_mode_name(20, "ro", false),
+            Err(HidError::Safety(SafetyError::ReadonlyPreset(20)))
+        ));
+
+        // UAC 2.0 rejected for GameConfig write.
+        let sample_cfg = GameConfig {
+            slot: 15,
+            game_mode_raw: 1,
+            reserved: 0,
+            fps_en: true,
+            drc_en: true,
+            drc_level: 3,
+            eq_en: true,
+            tag: "Test TAG".into(),
+            desc: "Test Desc".into(),
+        };
+        let mut c_u2 = C3Client::new(MockTransport::new(vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            uac2,
+        ]));
+        assert!(matches!(
+            c_u2.set_game_config(&sample_cfg, false),
+            Err(HidError::UnsupportedInUac2(_))
+        ));
+
+        // FW 1.5 rejected for GameConfig read.
+        let mut c_15 = C3Client::new(MockTransport::new(vec![mk_reply(
+            Cmd::GetFirmwareVersion,
+            &[0x01, 0x05, 0x13],
+        )]));
+        assert!(matches!(
+            c_15.game_config(0),
+            Err(HidError::Safety(SafetyError::UntestedFirmware(_)))
+        ));
+
+        // Full happy-path roundtrip on FW 1.6.2 UAC 1.0.
+        let mut name_r = vec![0u8];
+        name_r.extend_from_slice(b"MYFPS\0");
+        let mut pg_r = vec![0u8];
+        pg_r.extend_from_slice(&(-3.5_f32).to_le_bytes());
+        let mut band_r = vec![0u8, 0u8, 1u8, 1u8];
+        band_r.extend_from_slice(&120.0_f32.to_le_bytes());
+        band_r.extend_from_slice(&1.5_f32.to_le_bytes());
+        band_r.extend_from_slice(&2.0_f32.to_le_bytes());
+        let cfg_wire = sample_cfg.to_wire().unwrap();
+        let mut c_ok = C3Client::new(MockTransport::new(vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            uac1,
+            mk_reply(Cmd::SetFpsEqMode, &[0]),
+            mk_reply(Cmd::GetFpsEqMode, &[0]),
+            uac1,
+            mk_reply(Cmd::SetFpsEqModeName, &[0]),
+            mk_reply(Cmd::GetFpsEqModeName, &name_r),
+            uac1,
+            mk_reply(Cmd::SetFpsPreGain, &[0]),
+            mk_reply(Cmd::GetFpsPreGain, &pg_r),
+            uac1,
+            mk_reply(Cmd::SetFpsEqBand, &[0]),
+            mk_reply(Cmd::GetFpsEqBand, &band_r),
+            uac1,
+            mk_reply(Cmd::SetGameConfig, &[15]),
+            mk_reply(Cmd::GetGameConfig, &cfg_wire),
+            uac1,
+        ]));
+        assert_eq!(c_ok.set_fps_eq_mode(0, false).unwrap(), 0);
+        assert_eq!(
+            c_ok.set_fps_eq_mode_name(0, "MYFPS", false).unwrap(),
+            "MYFPS"
+        );
+        assert!((c_ok.set_fps_eq_pre_gain(0, -3.5, false).unwrap() + 3.5).abs() < 1e-5);
+        let b = FpsEqBand {
+            band: 0,
+            mode: 0,
+            enabled: true,
+            filter_type: FpsEqFilterType::LowShelf,
+            freq_hz: 120.0,
+            q: 1.5,
+            gain_db: 2.0,
+        };
+        assert_eq!(c_ok.set_fps_eq_band(&b, false).unwrap(), b);
+        assert_eq!(
+            c_ok.set_game_config(&sample_cfg, false).unwrap(),
+            sample_cfg
+        );
+        let find_tx = |cmd: Cmd| {
+            c_ok.transport
+                .sent
+                .iter()
+                .find(|f| f[2] == cmd as u8)
+                .copied()
+                .unwrap_or_else(|| panic!("missing TX frame for {cmd:?}"))
+        };
+        assert_eq!(find_tx(Cmd::SetFpsEqMode)[3], 0);
+        let nm_tx = find_tx(Cmd::SetFpsEqModeName);
+        assert_eq!(nm_tx[3], 0);
+        assert_eq!(&nm_tx[4..9], b"MYFPS");
+        assert_eq!(nm_tx[9..20], [0u8; 11]);
+        let pg_tx = find_tx(Cmd::SetFpsPreGain);
+        assert_eq!(pg_tx[3], 0);
+        assert_eq!(&pg_tx[4..8], &(-3.5_f32).to_le_bytes());
+        let bd_tx = find_tx(Cmd::SetFpsEqBand);
+        assert_eq!(&bd_tx[3..7], &[0, 0, 1, 1]);
+        assert_eq!(&bd_tx[7..11], &120.0_f32.to_le_bytes());
+        assert_eq!(&bd_tx[11..15], &1.5_f32.to_le_bytes());
+        assert_eq!(&bd_tx[15..19], &2.0_f32.to_le_bytes());
+        let cfg_tx = find_tx(Cmd::SetGameConfig);
+        assert_eq!(&cfg_tx[3..3 + cfg_wire.len()], &cfg_wire[..]);
+        assert!(matches!(
+            c_ok.set_game_config(
+                &GameConfig {
+                    drc_level: 5,
+                    ..sample_cfg.clone()
+                },
+                false
+            ),
+            Err(HidError::Proto(ProtoError::InvalidDrcMode {
+                level: 5,
+                max: 4
+            }))
+        ));
+        // Exact boundary drc_level == max_drc (4) must succeed.
+        let cfg_max = GameConfig {
+            drc_level: 4,
+            ..sample_cfg
+        };
+        let cfg_max_wire = cfg_max.to_wire().unwrap();
+        let mut c_max = C3Client::new(MockTransport::new(vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            uac1,
+            mk_reply(Cmd::SetGameConfig, &[15]),
+            mk_reply(Cmd::GetGameConfig, &cfg_max_wire),
+        ]));
+        assert_eq!(c_max.set_game_config(&cfg_max, false).unwrap(), cfg_max);
+
+        // OOB (>= 35) returns InvalidFpsEqSlot before RO (>= 20) check.
+        let mut c_oob = C3Client::new(MockTransport::new(vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            uac1,
+            uac1,
+        ]));
+        assert!(matches!(
+            c_oob.set_fps_eq_mode_name(21, "ro", false),
+            Err(HidError::Safety(SafetyError::ReadonlyPreset(21)))
+        ));
+        assert!(matches!(
+            c_oob.set_fps_eq_mode_name(35, "oob", false),
+            Err(HidError::Proto(ProtoError::InvalidFpsEqSlot {
+                slot: 35,
+                max: 35
+            }))
+        ));
+
+        // cycle_drc: OFF -> (true, 0), (true, 4) -> (false, 4), FW 1.4 fails closed before 182/190.
+        let mut c_cyc = C3Client::new(MockTransport::new(vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            uac1,
+            mk_reply(Cmd::GetFpsModuleEnable, &[0, 0, 0]),
+            mk_reply(Cmd::GetFpsDrcMode, &[0]),
+            uac1,
+            mk_reply(Cmd::SetFpsDrcMode, &[0]),
+            mk_reply(Cmd::GetFpsDrcMode, &[0]),
+            uac1,
+            mk_reply(Cmd::SetFpsModuleEnable, &[1, 0, 0]),
+            mk_reply(Cmd::GetFpsModuleEnable, &[1, 0, 0]),
+            uac1,
+            mk_reply(Cmd::GetFpsModuleEnable, &[1, 0, 0]),
+            mk_reply(Cmd::GetFpsDrcMode, &[4]),
+            uac1,
+            mk_reply(Cmd::SetFpsModuleEnable, &[0, 0, 0]),
+            mk_reply(Cmd::GetFpsModuleEnable, &[0, 0, 0]),
+        ]));
+        assert_eq!(c_cyc.cycle_drc(false).unwrap(), (true, 0));
+        assert_eq!(c_cyc.cycle_drc(false).unwrap(), (false, 4));
+        let mod_writes: Vec<u8> = c_cyc
+            .transport
+            .sent
+            .iter()
+            .filter(|f| f[2] == Cmd::SetFpsModuleEnable as u8)
+            .map(|f| f[3])
+            .collect();
+        assert_eq!(mod_writes, vec![1, 0]);
+
+        let mut c_fw14 = C3Client::new(MockTransport::new(vec![mk_reply(
+            Cmd::GetFirmwareVersion,
+            &[0x01, 0x04, 0x00],
+        )]));
+        assert!(matches!(
+            c_fw14.cycle_drc(false),
+            Err(HidError::Safety(SafetyError::UntestedFirmware(_)))
+        ));
+        assert_eq!(c_fw14.transport.sent.len(), 1);
     }
 }
