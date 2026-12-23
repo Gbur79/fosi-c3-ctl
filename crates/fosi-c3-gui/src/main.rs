@@ -26,7 +26,7 @@ use fosi_c3_core::pipewire_hygiene::{
     MODE_MUSIC_HIFI_LABEL, MODE_WORK_CALL_LABEL, MODE_WORK_COMMS_CLARITY_LABEL,
     SWITCH_UAC1_ONLY_LABEL, SWITCH_UAC2_ONLY_LABEL, apply_music_hifi_mode_at, apply_profile_at,
     apply_work_call_comms_clarity_at, apply_work_call_mode_with_snapshot_at,
-    enable_fosi_duplex_profile, remove_pw_hybrid_peq_conf,
+    enable_fosi_duplex_profile, has_comms_clarity_conf_at, remove_pw_hybrid_peq_conf,
     restore_work_snapshot_with_comms_cleanup_at, stage_pipewire_unity, switch_uac_mode_safe_at,
     toggle_game_mode_safe_at, tune_pw_allowed_rates,
 };
@@ -114,6 +114,7 @@ struct Snapshot {
     stale_busy: bool,
     profile_names: Vec<String>,
     has_work_snapshot: bool,
+    comms_clarity_active: bool,
 }
 
 enum GuiAction {
@@ -229,6 +230,7 @@ fn resolve_snapshot_from_probe_with_plugins(
                 stale_busy: true,
                 profile_names: prev.map(|p| p.profile_names.clone()).unwrap_or_default(),
                 has_work_snapshot: prev.is_some_and(|p| p.has_work_snapshot),
+                comms_clarity_active: prev.is_some_and(|p| p.comms_clarity_active),
             }
         }
         ProbeOutcome::Error(msg) => {
@@ -257,6 +259,7 @@ fn resolve_snapshot_from_probe_with_plugins(
                 stale_busy: false,
                 profile_names: prev.map(|p| p.profile_names.clone()).unwrap_or_default(),
                 has_work_snapshot: prev.is_some_and(|p| p.has_work_snapshot),
+                comms_clarity_active: prev.is_some_and(|p| p.comms_clarity_active),
             }
         }
         ProbeOutcome::Ok {
@@ -286,6 +289,7 @@ fn resolve_snapshot_from_probe_with_plugins(
                 stale_busy: false,
                 profile_names: prev.map(|p| p.profile_names.clone()).unwrap_or_default(),
                 has_work_snapshot: prev.is_some_and(|p| p.has_work_snapshot),
+                comms_clarity_active: prev.is_some_and(|p| p.comms_clarity_active),
             }
         }
     }
@@ -342,10 +346,11 @@ fn collect_snapshot(prev: Option<&Snapshot>, banner: String) -> Snapshot {
         banner,
         Some(&plugins),
     );
-    if let Some(cfg_home) = resolve_config_home()
-        && let Ok(file) = load_profiles_at(&cfg_home)
-    {
-        snap.profile_names = file.profiles.into_iter().map(|p| p.name).collect();
+    if let Some(cfg_home) = resolve_config_home() {
+        snap.comms_clarity_active = has_comms_clarity_conf_at(&cfg_home);
+        if let Ok(file) = load_profiles_at(&cfg_home) {
+            snap.profile_names = file.profiles.into_iter().map(|p| p.name).collect();
+        }
     }
     snap.has_work_snapshot = resolve_state_home()
         .and_then(|s| load_work_snapshot_at(&s).ok().flatten())
@@ -1036,6 +1041,7 @@ fn apply_snapshot(ui: &MainWindow, snap: Snapshot, shared: &SharedSliderState) {
     }
     ui.set_selected_profile_index(next_idx);
     ui.set_has_work_snapshot(snap.has_work_snapshot);
+    ui.set_comms_clarity_active(snap.comms_clarity_active);
 
     let peak = worst_case_peak_boost_db(&snap.bands, &[44_100.0, 48_000.0, 96_000.0]);
     let net = f64::from(preamp_db) + peak;
@@ -2237,6 +2243,7 @@ mod tests {
             stale_busy: false,
             profile_names: vec![],
             has_work_snapshot: false,
+            comms_clarity_active: false,
         };
         apply_snapshot(&ui, connected, &shared);
 
@@ -2325,6 +2332,7 @@ mod tests {
             stale_busy: false,
             profile_names: vec![],
             has_work_snapshot: false,
+            comms_clarity_active: false,
         };
         apply_snapshot(&ui, snap, &shared);
 
@@ -2364,6 +2372,7 @@ mod tests {
             stale_busy: false,
             profile_names: vec![],
             has_work_snapshot: false,
+            comms_clarity_active: false,
         };
         apply_snapshot(&ui, mic_only_muted, &shared);
         assert!(ui.get_muted());
@@ -2401,6 +2410,7 @@ mod tests {
             stale_busy: false,
             profile_names: vec!["Work MMX".into()],
             has_work_snapshot: true,
+            comms_clarity_active: true,
         };
         apply_snapshot(&ui, u1_snap, &shared);
         assert!(ui.get_monitor_available());
@@ -2413,6 +2423,7 @@ mod tests {
         assert_eq!(ui.get_drc_label().as_str(), "80% (3)");
         assert_eq!(ui.get_drc_index(), 4);
         assert!(ui.get_has_work_snapshot());
+        assert!(ui.get_comms_clarity_active());
         assert_eq!(ui.get_profile_names().row_count(), 1);
         assert_eq!(ui.get_selected_profile_index(), 0);
 
@@ -2435,12 +2446,14 @@ mod tests {
             stale_busy: false,
             profile_names: vec![],
             has_work_snapshot: false,
+            comms_clarity_active: false,
         };
         apply_snapshot(&ui, u1_none_snap, &shared);
         assert!(!ui.get_monitor_available());
         assert!(!ui.get_voice_available());
         assert!(!ui.get_drc_available());
         assert!(!ui.get_has_work_snapshot());
+        assert!(!ui.get_comms_clarity_active());
         assert_eq!(ui.get_selected_profile_index(), -1);
         assert_eq!(voice_mode_from_index(3), Some(VoiceMode::Male));
         assert_eq!(voice_mode_from_index(99), None);

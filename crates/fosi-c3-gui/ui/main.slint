@@ -243,7 +243,7 @@ export component MainWindow inherits Window {
     in property <bool> write-certified: false;
     in property <string> uac-label: "OFFLINE";
     in property <string> fw-label: "FW —";
-    in property <string> app-version-label: "v0.3.2 · LOCAL";
+    in property <string> app-version-label: "v0.3.3 · LOCAL";
     in property <bool> app-update-clickable: false;
     in property <bool> app-update-busy: false;
     in property <string> app-update-tooltip: "";
@@ -288,6 +288,7 @@ export component MainWindow inherits Window {
     in-out property <int> selected-profile-index: -1;
     in-out property <string> profile-name-input: "";
     in property <bool> has-work-snapshot: false;
+    in property <bool> comms-clarity-active: false;
     in property <bool> muted: false;
     in property <bool> output-muted: false;
     in property <bool> high-gain: false;
@@ -1057,8 +1058,8 @@ export component MainWindow inherits Window {
                                 color: #94A3B8;
                                 wrap: word-wrap;
                             }
-                            ActionBtn { text: root.mode-work-label; enabled: !root.switch-busy && root.connected; active: root.is-uac1; accent: #F59E0B; clicked => { root.work-call-mode(); } }
-                            ActionBtn { text: root.mode-work-comms-label; enabled: !root.switch-busy && root.connected; active: root.is-uac1; accent: #22C55E; clicked => { root.work-call-comms-clarity(); } }
+                            ActionBtn { text: root.mode-work-label; enabled: !root.switch-busy && root.connected; active: root.is-uac1 && !root.comms-clarity-active; accent: #F59E0B; clicked => { root.work-call-mode(); } }
+                            ActionBtn { text: root.mode-work-comms-label; enabled: !root.switch-busy && root.connected; active: root.is-uac1 && root.comms-clarity-active; accent: #22C55E; clicked => { root.work-call-comms-clarity(); } }
                             ActionBtn { text: root.switch-uac1-label; enabled: !root.switch-busy && root.connected && !root.is-uac1; clicked => { root.switch-uac(true); } }
                             ActionBtn { text: root.nr-enabled ? "AI NR (FW 193 · exp.): ON" : "AI NR (FW 193 · exp.): OFF"; enabled: !root.switch-busy && root.is-uac1 && root.nr-available; active: root.nr-enabled; accent: #22C55E; clicked => { root.toggle-nr(); } }
                             ActionBtn { text: root.monitor-enabled ? "Mic Monitor / Sidetone: ON" : "Mic Monitor / Sidetone: OFF"; enabled: !root.switch-busy && root.is-uac1 && root.monitor-available; active: root.monitor-enabled; accent: #F59E0B; clicked => { root.toggle-monitor(); } }

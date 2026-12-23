@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.3] - 2026-12-23
+### Added
+- **CLI Version Flag (`fosi-c3`):** Added `-V` / `--version` / `version` printing `fosi-c3 <CARGO_PKG_VERSION>`.
+- **GUI & Tray Comms Clarity Action (`fosi-c3-core`, `fosi-c3-gui`, `fosi-c3-tray` — incl. `4b02570`):** Exposed 1-click `Work / Call + Comms Clarity (HPF 95 Hz + Mono)` in GUI Tab 2 and Tray menu via shared `apply_work_call_comms_clarity_at` / `_opts_at` (`NO-DOUBLE-EQ`, preserves `Custom 1`, saves pre-Work/Call snapshot when requested).
+
+### Fixed & Hardened
+- **`mic-check` Raw PipeWire Format (`fosi-c3-core::mic` — `4b02570`):** Added `--raw` to `pw-record` / `pw-play` so raw S16LE PCM streaming works cleanly without WAV headers interfering with RMS/peak diagnostics or playback.
+- **Unified `mode work --comms-clarity` SSOT (`pipewire_hygiene.rs`, `fosi-c3` CLI):** Eliminated duplicate `open_client` / `set_eq_enabled(false)` / `write_comms_clarity_conf_for_profile_with_autoeq_at` logic in CLI by extending `apply_work_call_comms_clarity_with` + `apply_work_call_comms_clarity_opts_at` with `CommsClarityApplyOpts` (optional `snapshot_state_home`, `--device` override via `RealSwitchDeps<'a>`, `allow_untested_fw`, `work_opts`, and offline `stage1_autoeq` under a single `RuntimeLock` without overwriting `Custom 1`).
+- **Mutually Exclusive Active-Mode Highlighting (`pipewire_hygiene.rs`, `fosi-c3-gui`, `main.slint`, `fosi-c3-tray`):** Added `has_comms_clarity_conf_at` (`61-fosi-c3-comms.conf` check inside worker/snapshot builders, zero UI-thread I/O), `comms-clarity-active` property in Slint (`Work / Call` uses `is-uac1 && !comms-clarity-active`, `Comms Clarity` uses `comms-clarity-active`), Tray `Checkmark` item + `[Work/Call+Comms]` tooltip badge (mutually exclusive with `Work / Call` and `Music / Hi-Fi`).
+
+### Audit Status
+- Priority 1 modules complete: `hid.rs`, `pipewire_hygiene.rs`, and `update.rs`.
+- Pending audit: Priority 2 (`fosi-c3-gui`, `main.slint`, `fosi-c3` CLI, `proto.rs`, `exec.rs` full review).
+
 ## [0.3.2] - 2026-12-23
 ### Fixed & Hardened
 - **Updater & Release Verification Hardening (`fosi-c3-core::update`, `exec.rs`, `hid.rs` — `BP-NEON-20261223-FOSI-C3-RFC-C`):**

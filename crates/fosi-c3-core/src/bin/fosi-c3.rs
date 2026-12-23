@@ -13,16 +13,17 @@ use fosi_c3_core::peq::{
     safe_hardware_preamp_db, safe_import_preamp_db, worst_case_peak_boost_db,
 };
 use fosi_c3_core::pipewire_hygiene::{
-    WorkModeOptions, apply_music_hifi_mode_at, apply_profile_at, apply_work_call_mode_opts_at,
+    CommsClarityApplyOpts, WorkModeOptions, apply_music_hifi_mode_at, apply_profile_at,
+    apply_work_call_comms_clarity_opts_at, apply_work_call_mode_opts_at,
     apply_work_call_mode_with_snapshot_at, enable_fosi_duplex_profile, preview_uac_switch_at,
     remove_pw_hybrid_peq_conf, restore_work_snapshot_with_comms_cleanup_at,
     set_game_mode_locked_at, stage_pipewire_unity, switch_uac_mode_safe_at, tune_pw_allowed_rates,
-    write_comms_clarity_conf_for_profile_with_autoeq_at, write_pw_hybrid_peq_conf,
+    write_pw_hybrid_peq_conf,
 };
 use fosi_c3_core::profiles::{
     LocalProfile, ProfileEqMode, ProfileUacMode, capture_profile_from_status, delete_profile,
-    find_profile, load_profiles_at, load_work_snapshot_at, mmx_330_pro_work_profile,
-    rename_profile, sanitize_profile_name, save_profiles_at, upsert_profile, validate_profile,
+    find_profile, load_profiles_at, load_work_snapshot_at, rename_profile, sanitize_profile_name,
+    save_profiles_at, upsert_profile, validate_profile,
 };
 use fosi_c3_core::proto::{
     FPS_EQ_BANDS, FpsEqBand, FpsEqFilterType, FpsModuleEnable, GAME_CONFIG_COUNT, GainMode,
@@ -192,6 +193,10 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     match cmd {
         "-h" | "--help" | "help" => {
             println!("{}", format_help_text());
+            Ok(())
+        }
+        "-V" | "--version" | "version" => {
+            println!("fosi-c3 {}", fosi_c3_core::VERSION);
             Ok(())
         }
         "status" => {
@@ -560,15 +565,31 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     return Ok(());
                 }
-                let cfg_home = if comms_clarity {
-                    Some(
-                        resolve_config_home()
-                            .ok_or("no absolute XDG_CONFIG_HOME/HOME for 61-fosi-c3-comms.conf")?,
-                    )
-                } else {
-                    None
-                };
-                let out = if snapshot {
+                let out = if comms_clarity {
+                    let cfg_home = resolve_config_home()
+                        .ok_or("no absolute XDG_CONFIG_HOME/HOME for 61-fosi-c3-comms.conf")?;
+                    let state_home = if snapshot {
+                        Some(
+                            resolve_state_home()
+                                .ok_or("no absolute XDG_STATE_HOME/HOME for work_snapshot.json")?,
+                        )
+                    } else {
+                        None
+                    };
+                    apply_work_call_comms_clarity_opts_at(
+                        &runtime_dir(),
+                        &cfg_home,
+                        Path::new("/sys/class/hidraw"),
+                        CommsClarityApplyOpts {
+                            snapshot_state_home: state_home.as_deref(),
+                            override_dev: flags.device.as_deref(),
+                            allow_untested_fw: flags.allow_untested_fw,
+                            work_opts: opts,
+                            stage1_autoeq,
+                            autoeq_path: autoeq.as_deref(),
+                        },
+                    )?
+                } else if snapshot {
                     let state_home = resolve_state_home()
                         .ok_or("no absolute XDG_STATE_HOME/HOME for work_snapshot.json")?;
                     apply_work_call_mode_with_snapshot_at(
@@ -586,33 +607,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                         opts,
                     )?
                 };
-                let mut extra_notes = Vec::new();
-                if let Some(cfg_home) = cfg_home {
-                    // Disable HW EQ before activating Comms Clarity so NO-DOUBLE-EQ is avoided even on first run.
-                    let (_lock, mut client) = open_client(flags.device.as_deref())?;
-                    client.set_eq_enabled(false, flags.allow_untested_fw)?;
-                    drop(client);
-                    let defaults = mmx_330_pro_work_profile();
-                    let (conf_path, warns) = write_comms_clarity_conf_for_profile_with_autoeq_at(
-                        &cfg_home,
-                        None,
-                        stage1_autoeq,
-                        defaults.comms_compressor,
-                        defaults.mic_mono,
-                        defaults.mic_hpf_hz,
-                        false,
-                    )?;
-                    if let (Some(p), Some(n)) = (autoeq.as_deref(), autoeq_filters) {
-                        extra_notes.push(format!("autoeq {} ({n} filters)", p.display()));
-                    }
-                    extra_notes.push(format!("wrote {}", conf_path.display()));
-                    extra_notes.extend(warns);
-                }
-                let full_msg = if extra_notes.is_empty() {
-                    out.message.clone()
-                } else {
-                    format!("{} | {}", out.message, extra_notes.join("; "))
-                };
+                let full_msg = out.message.clone();
                 if flags.json {
                     println!(
                         "{}",
@@ -2083,6 +2078,8 @@ mod tests {
     fn run_rejects_unknown_command_and_missing_required_args() {
         assert!(run(&args(&["no-such-cmd"])).is_err());
         assert!(run(&args(&["uac", "set"])).is_err());
+        assert!(run(&args(&["--version"])).is_ok());
+        assert!(run(&args(&["-V"])).is_ok());
         assert!(run(&args(&["uac", "set", "3"])).is_err());
         assert!(run(&args(&["mode"])).is_err());
         assert!(run(&args(&["mode", "invalid"])).is_err());

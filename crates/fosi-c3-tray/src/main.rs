@@ -19,8 +19,9 @@ use fosi_c3_core::pipewire_hygiene::{
     MODE_MUSIC_HIFI_LABEL, MODE_WORK_CALL_LABEL, MODE_WORK_COMMS_CLARITY_LABEL,
     SWITCH_UAC1_ONLY_LABEL, SWITCH_UAC2_ONLY_LABEL, apply_music_hifi_mode_at, apply_profile_at,
     apply_work_call_comms_clarity_at, apply_work_call_mode_with_snapshot_at,
-    enable_fosi_duplex_profile, restore_work_snapshot_with_comms_cleanup_at, stage_pipewire_unity,
-    switch_uac_mode_safe_at, toggle_game_mode_safe_at, tune_pw_allowed_rates,
+    enable_fosi_duplex_profile, has_comms_clarity_conf_at,
+    restore_work_snapshot_with_comms_cleanup_at, stage_pipewire_unity, switch_uac_mode_safe_at,
+    toggle_game_mode_safe_at, tune_pw_allowed_rates,
 };
 use fosi_c3_core::profiles::{find_profile, load_profiles_at, load_work_snapshot_at};
 use fosi_c3_core::proto::{
@@ -55,6 +56,7 @@ struct TrayState {
     app_update_note: Option<String>,
     profile_names: Vec<String>,
     has_work_snapshot: bool,
+    comms_clarity_active: bool,
 }
 
 struct FosiTray {
@@ -261,6 +263,7 @@ fn resolve_tray_state_from_probe_with_plugins(
                 app_update_note: prev.and_then(|p| p.app_update_note.clone()),
                 profile_names: prev.map(|p| p.profile_names.clone()).unwrap_or_default(),
                 has_work_snapshot: prev.is_some_and(|p| p.has_work_snapshot),
+                comms_clarity_active: prev.is_some_and(|p| p.comms_clarity_active),
             }
         }
         ProbeOutcome::Error(msg) => {
@@ -284,6 +287,7 @@ fn resolve_tray_state_from_probe_with_plugins(
                 app_update_note: prev.and_then(|p| p.app_update_note.clone()),
                 profile_names: prev.map(|p| p.profile_names.clone()).unwrap_or_default(),
                 has_work_snapshot: prev.is_some_and(|p| p.has_work_snapshot),
+                comms_clarity_active: prev.is_some_and(|p| p.comms_clarity_active),
             }
         }
         ProbeOutcome::Ok {
@@ -311,6 +315,7 @@ fn resolve_tray_state_from_probe_with_plugins(
                 app_update_note: prev.and_then(|p| p.app_update_note.clone()),
                 profile_names: prev.map(|p| p.profile_names.clone()).unwrap_or_default(),
                 has_work_snapshot: prev.is_some_and(|p| p.has_work_snapshot),
+                comms_clarity_active: prev.is_some_and(|p| p.comms_clarity_active),
             }
         }
     }
@@ -364,10 +369,11 @@ fn collect_state(prev: Option<&TrayState>) -> TrayState {
         &pw,
         Some(&plugins),
     );
-    if let Some(cfg_home) = resolve_config_home()
-        && let Ok(file) = load_profiles_at(&cfg_home)
-    {
-        st.profile_names = file.profiles.into_iter().map(|p| p.name).collect();
+    if let Some(cfg_home) = resolve_config_home() {
+        st.comms_clarity_active = has_comms_clarity_conf_at(&cfg_home);
+        if let Ok(file) = load_profiles_at(&cfg_home) {
+            st.profile_names = file.profiles.into_iter().map(|p| p.name).collect();
+        }
     }
     st.has_work_snapshot = resolve_state_home()
         .and_then(|s| load_work_snapshot_at(&s).ok().flatten())
@@ -388,6 +394,10 @@ fn write_stamp_logged(op: &str) {
     if let Err(e) = write_stamp_atomic(&runtime_dir(), op) {
         eprintln!("{}", format_action_error("stamp write", e));
     }
+}
+
+fn is_comms_clarity_mode_active(st: &DeviceStatus, comms_clarity_active: bool) -> bool {
+    comms_clarity_active && st.uac_mode.is_uac1()
 }
 
 fn is_work_call_mode_active(st: &DeviceStatus, has_work_snapshot: bool) -> bool {
@@ -419,7 +429,9 @@ fn format_tooltip(state: &TrayState) -> (String, String) {
                 .map(|d| format!("{d:.1} dB"))
                 .unwrap_or_else(|| "OUT MUTE".into());
             let mic_tag = if st.muted { " [Mic Muted]" } else { "" };
-            let mode_tag = if is_work_call_mode_active(st, state.has_work_snapshot) {
+            let mode_tag = if is_comms_clarity_mode_active(st, state.comms_clarity_active) {
+                " [Work/Call+Comms]"
+            } else if is_work_call_mode_active(st, state.has_work_snapshot) {
                 " [Work/Call]"
             } else if is_music_hifi_mode_active(st, state.has_work_snapshot) {
                 " [Music/Hi-Fi]"
@@ -695,11 +707,16 @@ impl Tray for FosiTray {
         }
 
         let busy = self.switch_busy.load(Ordering::Acquire);
-        let work_active = self
-            .state
-            .status
-            .as_ref()
-            .is_some_and(|st| is_work_call_mode_active(st, self.state.has_work_snapshot));
+        let comms_active =
+            self.state.status.as_ref().is_some_and(|st| {
+                is_comms_clarity_mode_active(st, self.state.comms_clarity_active)
+            });
+        let work_active = !comms_active
+            && self
+                .state
+                .status
+                .as_ref()
+                .is_some_and(|st| is_work_call_mode_active(st, self.state.has_work_snapshot));
         let music_active = self
             .state
             .status
@@ -716,8 +733,9 @@ impl Tray for FosiTray {
             ..Default::default()
         }));
         let tx_comms = self.event_tx.clone();
-        items.push(MenuItem::Standard(StandardItem {
+        items.push(MenuItem::Checkmark(CheckmarkItem {
             label: MODE_WORK_COMMS_CLARITY_LABEL.into(),
+            checked: comms_active,
             enabled: !busy,
             activate: Box::new(move |_| {
                 let _ = tx_comms.send(TrayEvent::Action(TrayAction::WorkCallCommsClarity));
@@ -1656,6 +1674,7 @@ mod tests {
             app_update_note: None,
             profile_names: vec![],
             has_work_snapshot: false,
+            comms_clarity_active: false,
         };
         let (title, desc) = format_tooltip(&st);
         assert!(title.contains("Disconnected"));
@@ -1680,6 +1699,7 @@ mod tests {
             app_update_note: None,
             profile_names: vec![],
             has_work_snapshot: false,
+            comms_clarity_active: false,
         };
         let (title, _) = format_tooltip(&st);
         assert!(title.contains("(UAC 2.0)"));
@@ -1764,6 +1784,7 @@ mod tests {
                 app_update_note: None,
                 profile_names: vec![],
                 has_work_snapshot: false,
+                comms_clarity_active: false,
             },
             event_tx: tx,
             switch_busy: Arc::new(AtomicBool::new(false)),
@@ -1957,6 +1978,7 @@ mod tests {
                 app_update_note: None,
                 profile_names: vec![],
                 has_work_snapshot: false,
+                comms_clarity_active: false,
             },
             event_tx: tx_busy,
             switch_busy: Arc::new(AtomicBool::new(true)),
@@ -2073,7 +2095,7 @@ mod tests {
         assert!(matches!(recv_action(&rx), TrayAction::ToggleLed));
         click_chk(&mut items, &mut tray, MODE_WORK_CALL_LABEL);
         assert!(matches!(recv_action(&rx), TrayAction::WorkCallMode));
-        click_std(&mut items, &mut tray, MODE_WORK_COMMS_CLARITY_LABEL);
+        click_chk(&mut items, &mut tray, MODE_WORK_COMMS_CLARITY_LABEL);
         assert!(matches!(recv_action(&rx), TrayAction::WorkCallCommsClarity));
         click_chk(&mut items, &mut tray, MODE_MUSIC_HIFI_LABEL);
         assert!(matches!(recv_action(&rx), TrayAction::MusicHiFiMode));
@@ -2152,6 +2174,7 @@ mod tests {
                 app_update_note: None,
                 profile_names: vec![],
                 has_work_snapshot: false,
+                comms_clarity_active: false,
             },
             event_tx: tx,
             switch_busy: Arc::new(AtomicBool::new(false)),
@@ -2229,6 +2252,7 @@ mod tests {
                 app_update_note: None,
                 profile_names: vec![],
                 has_work_snapshot: false,
+                comms_clarity_active: false,
             },
             event_tx: tx.clone(),
             switch_busy: Arc::new(AtomicBool::new(false)),
@@ -2301,6 +2325,7 @@ mod tests {
             app_update_note: Some("HTTP 429".into()),
             profile_names: vec!["Work_MMX".into()],
             has_work_snapshot: true,
+            comms_clarity_active: false,
         };
         let worker_next = TrayState {
             hw_params_label: "S32_LE 48000 Hz".into(),
@@ -2363,6 +2388,7 @@ mod tests {
                 app_update_note: None,
                 profile_names: vec!["Work_MMX_330".into(), "Music_HiFi".into()],
                 has_work_snapshot: true,
+                comms_clarity_active: false,
             },
             event_tx: tx,
             switch_busy: Arc::new(AtomicBool::new(false)),
@@ -2478,13 +2504,128 @@ mod tests {
             app_update_note: None,
             profile_names: vec![],
             has_work_snapshot: true,
+            comms_clarity_active: false,
         };
         assert!(format_tooltip(&tray_work).0.contains("[Work/Call]"));
+        let (tx_w, _rx_w) = mpsc::channel();
+        let tray_work_chk = FosiTray {
+            state: tray_work.clone(),
+            event_tx: tx_w,
+            switch_busy: Arc::new(AtomicBool::new(false)),
+            mic_busy: Arc::new(AtomicBool::new(false)),
+        };
+        let work_items = tray_work_chk.menu();
+        assert!(work_items.iter().any(|m| match m {
+            MenuItem::Checkmark(c) => c.label == MODE_WORK_CALL_LABEL && c.checked,
+            _ => false,
+        }));
+        assert!(work_items.iter().any(|m| match m {
+            MenuItem::Checkmark(c) => c.label == MODE_WORK_COMMS_CLARITY_LABEL && !c.checked,
+            _ => false,
+        }));
+        assert!(work_items.iter().any(|m| match m {
+            MenuItem::Checkmark(c) => c.label == MODE_MUSIC_HIFI_LABEL && !c.checked,
+            _ => false,
+        }));
+        let tray_comms = TrayState {
+            comms_clarity_active: true,
+            ..tray_work.clone()
+        };
+        assert!(format_tooltip(&tray_comms).0.contains("[Work/Call+Comms]"));
+        assert!(!format_tooltip(&tray_comms).0.contains("[Work/Call] "));
+        let (tx_c, _rx_c) = mpsc::channel();
+        let tray_chk = FosiTray {
+            state: tray_comms,
+            event_tx: tx_c,
+            switch_busy: Arc::new(AtomicBool::new(false)),
+            mic_busy: Arc::new(AtomicBool::new(false)),
+        };
+        let chk_items = tray_chk.menu();
+        assert!(chk_items.iter().any(|m| match m {
+            MenuItem::Checkmark(c) => c.label == MODE_WORK_COMMS_CLARITY_LABEL && c.checked,
+            _ => false,
+        }));
+        assert!(chk_items.iter().any(|m| match m {
+            MenuItem::Checkmark(c) => c.label == MODE_WORK_CALL_LABEL && !c.checked,
+            _ => false,
+        }));
+        assert!(chk_items.iter().any(|m| match m {
+            MenuItem::Checkmark(c) => c.label == MODE_MUSIC_HIFI_LABEL && !c.checked,
+            _ => false,
+        }));
         let tray_music = TrayState {
             status: Some(sample_status("UAC2.0", false)),
             has_work_snapshot: false,
-            ..tray_work
+            comms_clarity_active: false,
+            ..tray_work.clone()
         };
         assert!(format_tooltip(&tray_music).0.contains("[Music/Hi-Fi]"));
+        let (tx_m, _rx_m) = mpsc::channel();
+        let tray_music_chk = FosiTray {
+            state: tray_music,
+            event_tx: tx_m,
+            switch_busy: Arc::new(AtomicBool::new(false)),
+            mic_busy: Arc::new(AtomicBool::new(false)),
+        };
+        let music_items = tray_music_chk.menu();
+        assert!(music_items.iter().any(|m| match m {
+            MenuItem::Checkmark(c) => c.label == MODE_MUSIC_HIFI_LABEL && c.checked,
+            _ => false,
+        }));
+        assert!(music_items.iter().any(|m| match m {
+            MenuItem::Checkmark(c) => c.label == MODE_WORK_COMMS_CLARITY_LABEL && !c.checked,
+            _ => false,
+        }));
+        assert!(music_items.iter().any(|m| match m {
+            MenuItem::Checkmark(c) => c.label == MODE_WORK_CALL_LABEL && !c.checked,
+            _ => false,
+        }));
+        // Leftover 61-fosi-c3-comms.conf in UAC 2.0 must NOT activate Comms Clarity badge/checkmark.
+        let tray_uac2_stale_comms = TrayState {
+            status: Some(sample_status("UAC2.0", false)),
+            has_work_snapshot: false,
+            comms_clarity_active: true,
+            ..tray_work.clone()
+        };
+        assert!(
+            !format_tooltip(&tray_uac2_stale_comms)
+                .0
+                .contains("[Work/Call+Comms]")
+        );
+        let (tx_s, _rx_s) = mpsc::channel();
+        let stale_items = FosiTray {
+            state: tray_uac2_stale_comms,
+            event_tx: tx_s,
+            switch_busy: Arc::new(AtomicBool::new(false)),
+            mic_busy: Arc::new(AtomicBool::new(false)),
+        }
+        .menu();
+        assert!(stale_items.iter().any(|m| match m {
+            MenuItem::Checkmark(c) => c.label == MODE_WORK_COMMS_CLARITY_LABEL && !c.checked,
+            _ => false,
+        }));
+        assert!(stale_items.iter().any(|m| match m {
+            MenuItem::Checkmark(c) => c.label == MODE_MUSIC_HIFI_LABEL && c.checked,
+            _ => false,
+        }));
+        // Disconnected with leftover 61-fosi-c3-comms.conf must NOT check Comms Clarity.
+        let tray_offline_comms = TrayState {
+            status: None,
+            has_work_snapshot: false,
+            comms_clarity_active: true,
+            ..tray_work
+        };
+        let (tx_o, _rx_o) = mpsc::channel();
+        let off_items = FosiTray {
+            state: tray_offline_comms,
+            event_tx: tx_o,
+            switch_busy: Arc::new(AtomicBool::new(false)),
+            mic_busy: Arc::new(AtomicBool::new(false)),
+        }
+        .menu();
+        assert!(off_items.iter().any(|m| match m {
+            MenuItem::Checkmark(c) => c.label == MODE_WORK_COMMS_CLARITY_LABEL && !c.checked,
+            _ => false,
+        }));
     }
 }
