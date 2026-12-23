@@ -23,16 +23,22 @@ Provides a CLI (`fosi-c3`), system tray (`fosi-c3-tray`), and desktop GUI (`fosi
 sudo cp packaging/65-fosi-c3-uaccess.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
+To uninstall local binaries/desktop entries without removing `~/.config/fosi-c3/` or `~/.local/state/fosi-c3/`:
+```bash
+./dev-tools/install-local.sh --uninstall --dry-run
+./dev-tools/install-local.sh --uninstall --restart
+```
 
 ## Work / Call Mode & Profiles
 `fosi-c3` provides a snapshot-safe Work / Call workflow alongside Music / Hi-Fi listening and user-managed profiles stored in `~/.config/fosi-c3/profiles.toml` (`0600`, schema v1):
 
-- **Work / Call Mode (`--snapshot`, `--comms-clarity`):** Switches safely to UAC 1.0 (`NO-HDMI-BLAST-001` mute guard), enables duplex mic routing, optionally saves your prior setup to `~/.local/state/fosi-c3/work_snapshot.json`, and keeps `AI NR` / `Mic Monitor (Sidetone)` opt-in. With `--comms-clarity`, it writes `61-fosi-c3-comms.conf` **after** switching to UAC 1.0 and disabling HW EQ (4-stage cascade with mono mic hygiene and graceful EQ-only fallback when `lsp-plugins`/`swh-plugins` are not installed).
+- **Work / Call Mode (`--snapshot`, `--comms-clarity`, `--autoeq <file.txt>`):** Switches safely to UAC 1.0 (`NO-HDMI-BLAST-001` mute guard), enables duplex mic routing, optionally saves your prior setup to `~/.local/state/fosi-c3/work_snapshot.json`, and keeps `AI NR` / `Mic Monitor (Sidetone)` opt-in. With `--comms-clarity`, it writes `61-fosi-c3-comms.conf` **after** switching to UAC 1.0 and disabling HW EQ (4-stage cascade with mono mic hygiene and graceful EQ-only fallback when `lsp-plugins`/`swh-plugins` are not installed). Optional `--autoeq <file.txt>` loads a local AutoEQ/APO profile offline (`O_NOFOLLOW | O_NONBLOCK`, `65_536 B` cap) into Stage 1.
+- **Music / Hi-Fi Mode (`mode music`):** Removes any stale `61-fosi-c3-comms.conf` post-switch so PipeWire Comms Clarity filters are never left active during Hi-Fi playback.
 - **Restore Previous (`mode restore` / GUI & Tray button):** Removes `61-fosi-c3-comms.conf` **before** restoring hardware EQ (preventing `NO-DOUBLE-EQ`), restores your saved UAC mode/gain/EQ slot **without overwriting `Custom 1`**, and warns if any fallback sink was left muted.
-- **Profiles (CLI, GUI Tab 2, Tray `Profiles` submenu):** Create, save current hardware state, apply, rename, and delete named profiles across UAC 1.0 and UAC 2.0 (with `--json` and `--dry-run` support in CLI).
+- **Profiles (CLI, GUI Tab 2, Tray `Profiles` submenu):** Create, save current hardware state, apply, rename (returning the exact sanitized name), and delete named profiles across UAC 1.0 and UAC 2.0 (with `--json` and `--dry-run` support in CLI).
 
 ```bash
-fosi-c3 mode work --snapshot --comms-clarity
+fosi-c3 mode work --snapshot --comms-clarity --autoeq /path/to/autoeq.txt
 fosi-c3 mode restore
 fosi-c3 profile add "Work MMX" --uac 1 --gain low --eq comms --headphone "mmx 330 pro" --mic-mono --mic-hpf 95
 fosi-c3 profile list
@@ -52,14 +58,16 @@ fosi-c3 panic
 
 <img width="432" height="88" alt="image" src="https://github.com/user-attachments/assets/12fcf11b-d789-4476-87b9-9d8cc84588b0" />
 
-## Audit Status (`v0.3.0`)
-- **Audited & Hardened:**
+## Audit Status (`v0.3.2`)
+- **Audited & Hardened (Priority 1 complete):**
   - `crates/fosi-c3-core/src/hid.rs` & `proto.rs` (lock & stamp symlink/FIFO/UID guards, `O_NOFOLLOW`/char-device hidraw open, `O_CLOEXEC`, bounded sysfs reads, single-write `Set*` commands, `send_game_mode_once`, `panic_safe_drop`, `set_gain(High)` readback, EQ & FPS PEQ finite/bounds validation, live-verified 15-byte `SET_FPS_EQ_BAND (185)` fix & `SET_GAME_CONFIG (200)` roundtrip, `GameConfig` `57 B` decoder, `C3Client::cycle_drc`, OOB-before-RO slot guard, `ProbeOutcome::Error`, structured `HidError` variants, cancellable `StampWatcherHandle`)
-  - `crates/fosi-c3-core/src/profiles.rs`, `peq.rs`, `doctor.rs`, `pipewire_hygiene.rs`, `exec.rs`, `audio.rs` (atomic `0600` `profiles.toml` & `work_snapshot.json`, 4-stage Comms Clarity cascade with graceful plugin fallback, multi-distro LADSPA/LV2 scanner, mono mic hygiene & virtual source filtering, safe post-switch `61-fosi-c3-comms.conf` lifecycle, `NO-DOUBLE-EQ`/`DOUBLE-NR`/`DOUBLE-AEC`/`WORK-CALL-DSP` checks, timeout-bounded PipeWire/ALSA subprocesses, fail-closed `wpctl status` check, two-phase mute readback & post-settle verification, unified guarded UAC & Spatial 7.1 switching)
-  - `crates/fosi-c3-tray` (event loop, worker serialization, `switch_busy`/`mic_busy`/`panic_busy`, `Profiles` submenu with DBusMenu `_` escaping, `Restore Previous`, update-state SSOT merge, child reaping, `hid_contention` preservation, clean `shutdown().wait()`, unused `libc` removal)
+  - `crates/fosi-c3-core/src/update.rs` & `exec.rs` (strict segment-validated release URL allowlist, `O_NOFOLLOW | O_NONBLOCK` bounded `65_536 B` cache + atomic `0600` writes, structured `ReleaseError`/`ReleaseCheckOutcome` with `sanitize_inline` & `short_label()`, strict HTTP trailer & rate-limit/offline/timeout classification, TOCTOU-free `open_regular_nofollow` fd piped to `sha256sum -`, `SHA256SUMS` verifier, `ZERO-GL` symlink guard + `ldd --`, `"cargo"` allowlist closure + `TimeoutExecOpts`/`run_capture_timeout_ext`, timeout-bounded `git`/`cargo` updates with `GIT_TERMINAL_PROMPT=0`, pre-merge `is_valid_git_oid`, honest rollback reporting)
+  - `crates/fosi-c3-core/src/profiles.rs`, `peq.rs`, `doctor.rs`, `pipewire_hygiene.rs`, `audio.rs` (atomic `0600` `profiles.toml` & `work_snapshot.json`, sanitized `rename_profile` return, 4-stage Comms Clarity cascade with offline `--autoeq` & graceful plugin fallback, multi-distro `x86_64`/`aarch64` LADSPA/LV2 scanner, mono mic hygiene & virtual source filtering, safe post-switch `61-fosi-c3-comms.conf` lifecycle including `mode music` cleanup, `NO-DOUBLE-EQ`/`DOUBLE-NR`/`DOUBLE-AEC`/`WORK-CALL-DSP` checks, timeout-bounded PipeWire/ALSA subprocesses, fail-closed `wpctl status` check, two-phase mute readback & post-settle verification, unified guarded UAC & Spatial 7.1 switching)
+  - `crates/fosi-c3-tray` (event loop, worker serialization, `switch_busy`/`mic_busy`/`panic_busy`, `Profiles` submenu with DBusMenu `_` escaping, `Restore Previous`, update-state SSOT merge + concise `app_update_note`, child reaping, `hid_contention` preservation, clean `shutdown().wait()`, unused `libc` removal)
   - `crates/fosi-c3-core/src/mic.rs` (`timeout -k 2` bounds, `rate_hz == 0` guard, chunked writes, `EINTR` retry, `SIGTERM` forwarding to `timeout`)
-  - `crates/fosi-c3` CLI & `crates/fosi-c3-gui` (Tab 2 Voice/DRC `ComboBox` pickers, Profile Manager, `Restore Previous`, poll-safe `ModelRc` updates, `hid_contention` preservation, guarded Spatial 7.1 transitions, explicit `ProbeOutcome::Error`, watcher handle retention)
-- **Pending Future Audit:** `update.rs`, remaining full `fosi-c3-gui` / `main.slint`, and tooling scripts.
+  - `crates/fosi-c3` CLI & `crates/fosi-c3-gui` (Tab 2 Voice/DRC `ComboBox` pickers, Profile Manager, `Restore Previous`, poll-safe `ModelRc` updates, concise update error tooltips, `hid_contention` preservation, guarded Spatial 7.1 transitions, explicit `ProbeOutcome::Error`, watcher handle retention)
+  - `dev-tools/` (`install-local.sh` with `--uninstall` & `0700`/`0600` XDG logs, read-only `hid-probe.py` blocking `167/168`, `O_RDONLY` `hid-capture.py`, hardened `verify-rust.sh` / `lint-universalism.sh` / `test-verify-rust.sh`)
+- **Pending Future Audit (Priority 2):** remaining full `fosi-c3-gui` / `main.slint`, `fosi-c3` CLI, `proto.rs`, and `exec.rs` review.
 
 ## License
 MIT

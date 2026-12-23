@@ -31,7 +31,7 @@ Targeted options supported by `dev-tools/verify-rust.sh`:
 ## Workspace Lints & Code Conventions
 
 - **Formatting & Clippy:** `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --locked --offline -- -D warnings`. Workspace lints deny `dbg!`, `todo!`, and `unimplemented!`, and warn on `unwrap_used` in production code (allowed in tests via `clippy.toml`).
-- **Subprocess Execution:** Direct `std::process::Command::new` is disallowed by `clippy.toml`. Route external tools through `fosi_c3_core::exec::new_std_command` (allowlisted bare basenames, sanitized `PATH`, `LC_ALL=C`) or `new_self_command` for verified self/sibling binaries.
+- **Subprocess Execution:** Direct `std::process::Command::new` is disallowed by `clippy.toml`. Route external tools through `fosi_c3_core::exec::{new_std_command, run_capture_timeout, run_capture_timeout_ext}` (allowlisted bare basenames, sanitized `PATH`, `LC_ALL=C`, bounded `timeout -k`) or `new_self_command` for verified self/sibling binaries.
 - **Unsafe Code:** Avoid `unsafe` whenever safe Rust suffices. Every `unsafe` block requires an adjacent `// SAFETY:` justification comment.
 - **Pure Core Modules:** Modules under `crates/fosi-c3-core/src/*.rs` must remain unit-testable via `*_at(root: &Path)` helpers without reading live `/sys` or `/proc` directly.
 - **Version Sync:** Keep `[workspace.package].version` in `Cargo.toml` synchronized across member crates and release metadata.
@@ -41,7 +41,7 @@ Targeted options supported by `dev-tools/verify-rust.sh`:
 - **Zero-GL GUI:** `fosi-c3-gui` uses the Slint software renderer exclusively; never enable GL/Vulkan/GBM backends or features.
 - **Zero-Root Execution:** `fosi-c3-gui` and `fosi-c3-tray` refuse to run as `euid=0` because root breaks user PipeWire/D-Bus/Wayland sessions. The `fosi-c3` CLI warns when run as root so users can run diagnostics before installing `packaging/65-fosi-c3-uaccess.rules`.
 - **Hardware Safety:** Preserve ear-safety volume jump limits, safe-drop (`panic`) defaults, and UAC mode-switch mute guards. Never add DAC firmware-flashing or DFU commands.
-- **IPC, Process & Subprocess Hygiene:** Keep runtime locks and atomic stamp files symlink-safe (`O_NOFOLLOW | O_CLOEXEC`, `is_file() && uid == euid`, `create_new` for stamp temps), open `/dev/hidrawN` with `O_CLOEXEC`, retain `StampWatcherHandle` for clean shutdown, reap spawned children non-blockingly, escape `_` (`__`) in dynamic DBusMenu labels, and bound PipeWire `pw-record`/`pw-play` calls with `timeout -k 2`.
+- **IPC, Process & Subprocess Hygiene:** Keep runtime locks and atomic stamp files symlink-safe (`O_NOFOLLOW | O_CLOEXEC`, `is_file() && uid == euid`, `create_new` for stamp temps), open `/dev/hidrawN` with `O_CLOEXEC`, retain `StampWatcherHandle` for clean shutdown, reap spawned children non-blockingly, escape `_` (`__`) in dynamic DBusMenu labels, and bound external subprocesses (`pw-record`/`pw-play`, PipeWire/ALSA, `curl`, `git`, `cargo`, `sha256sum`, `ldd`) with `timeout -k`.
 - **No Personal Data / OPSEC:** Never commit hardcoded home directory paths, local IP addresses, hostnames, hardware serials, or internal planning/audit documents. `dev-tools/lint-universalism.sh` enforces these rules automatically.
 
 ## Testing Guidelines
