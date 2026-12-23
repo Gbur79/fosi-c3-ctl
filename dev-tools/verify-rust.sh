@@ -38,26 +38,32 @@ done
 target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
 cov_target_dir="$target_dir/llvm-cov"
 dirty_stamp="$target_dir/.fosi-mutants-dirty"
-log=$(mktemp /tmp/fosi-c3-verify.XXXXXX.log)
-diff_file=""; filtered_diff=""; list_out=""; mut_dir=""; keep_log=0
+log=""; diff_file=""; filtered_diff=""; list_out=""; mut_dir=""; keep_log=0
 
 clean_dirty_pkgs() {
-    [[ -f "$dirty_stamp" ]] || return 0
+    if [[ ! -f "$dirty_stamp" || -L "$dirty_stamp" ]]; then
+        return 0
+    fi
     local pkg
     while IFS= read -r pkg; do
-        [[ -n "$pkg" ]] && cargo clean --target-dir "$target_dir" -p "$pkg" >/dev/null 2>&1 || true
+        if [[ -n "$pkg" ]]; then
+            cargo clean --target-dir "$target_dir" -p "$pkg" >/dev/null 2>&1 || true
+        fi
     done < "$dirty_stamp"
     rm -f -- "$dirty_stamp"
 }
 cleanup() {
     clean_dirty_pkgs
-    [[ -n "$mut_dir" && -d "$mut_dir" ]] && rm -rf -- "$mut_dir"
-    [[ -n "$diff_file" && -e "$diff_file" ]] && rm -f -- "$diff_file"
-    [[ -n "$filtered_diff" && -e "$filtered_diff" ]] && rm -f -- "$filtered_diff"
-    [[ -n "$list_out" && -e "$list_out" ]] && rm -f -- "$list_out"
-    (( ! keep_log )) && [[ -n "$log" && -e "$log" ]] && rm -f -- "$log"
+    if [[ -n "$mut_dir" && -d "$mut_dir" ]]; then rm -rf -- "$mut_dir"; fi
+    if [[ -n "$diff_file" && -e "$diff_file" ]]; then rm -f -- "$diff_file"; fi
+    if [[ -n "$filtered_diff" && -e "$filtered_diff" ]]; then rm -f -- "$filtered_diff"; fi
+    if [[ -n "$list_out" && -e "$list_out" ]]; then rm -f -- "$list_out"; fi
+    if (( ! keep_log )) && [[ -n "$log" && -e "$log" ]]; then rm -f -- "$log"; fi
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+if (( quiet )); then
+    log=$(mktemp /tmp/fosi-c3-verify.XXXXXX.log)
+fi
 clean_dirty_pkgs
 
 require_cmd() { command -v "$1" >/dev/null 2>&1 || { printf 'VERIFY_RUST: FAIL (missing required tool: %s)\n' "$1" >&2; exit 1; }; }
@@ -117,10 +123,13 @@ print("\n".join(sorted(seen or touched)))
 PY
 }
 check_zero_gl() {
-    local gl_re='libGL\.so|libGLX\.so|libEGL\.so|libvulkan\.so|libgbm\.so|libOpenGL\.so' bin out
+    local gl_re='libGL\.so|libGLX\.so|libEGL\.so|libvulkan\.so|libgbm\.so|libOpenGL\.so' bin out bins_raw
     local bins=()
-    mapfile -t bins < <(PYTHONDONTWRITEBYTECODE=1 python3 -B -c 'import json,subprocess; m=json.loads(subprocess.check_output(["cargo","metadata","--offline","--no-deps","--format-version","1"])); print("\n".join(t["name"] for p in m["packages"] for t in p["targets"] if "bin" in t["kind"]))')
-    (( ${#bins[@]} > 0 )) || { printf 'ZERO-GL: no workspace binaries found\n' >&2; return 1; }
+    bins_raw=$(PYTHONDONTWRITEBYTECODE=1 python3 -B -c 'import json,subprocess; m=json.loads(subprocess.check_output(["cargo","metadata","--offline","--no-deps","--format-version","1"])); print("\n".join(t["name"] for p in m["packages"] for t in p["targets"] if "bin" in t["kind"]))') || {
+        printf 'ZERO-GL: failed to query workspace binaries\n' >&2; return 1
+    }
+    [[ -n "$bins_raw" ]] || { printf 'ZERO-GL: no workspace binaries found\n' >&2; return 1; }
+    mapfile -t bins <<<"$bins_raw"
     for bin in "${bins[@]}"; do
         local path="$target_dir/debug/$bin"
         [[ -x "$path" ]] || { printf 'ZERO-GL: missing binary %s\n' "$path" >&2; return 1; }
@@ -139,7 +148,7 @@ if (( ! mutants_only )); then
     shopt -s nullglob; sh_files=(dev-tools/*.sh); py_files=(dev-tools/*.py); shopt -u nullglob
     (( ${#sh_files[@]} > 0 )) || { printf 'VERIFY_RUST: FAIL (no dev-tools/*.sh found)\n' >&2; exit 1; }
     run_step "shellcheck" shellcheck -S warning "${sh_files[@]}"
-    (( ${#py_files[@]} > 0 )) && run_step "python-ast" env PYTHONDONTWRITEBYTECODE=1 python3 -B -c 'import ast,sys; [ast.parse(open(p,"rb").read(),p) for p in sys.argv[1:]]' "${py_files[@]}"
+    (( ${#py_files[@]} > 0 )) && run_step "python-ast" env PYTHONDONTWRITEBYTECODE=1 python3 -B -c 'import ast,pathlib,sys; [ast.parse(pathlib.Path(p).read_bytes(),p) for p in sys.argv[1:]]' "${py_files[@]}"
     run_step "packaging" check_packaging
     if (( quiet )); then run_step "lint-universalism" bash dev-tools/lint-universalism.sh -q
     else run_step "lint-universalism" bash dev-tools/lint-universalism.sh; fi

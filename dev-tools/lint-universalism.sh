@@ -60,7 +60,18 @@ def iter_prod_lines(text, is_rust):
                     pending = False
                 continue
         yield lineno, line
-out = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+if not root.is_dir():
+    print(f"LINT_UNIVERSALISM: FAIL (root directory not found: {root})", file=sys.stderr)
+    sys.exit(1)
+try:
+    out = subprocess.check_output(
+        ["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        stderr=subprocess.PIPE,
+    )
+except (subprocess.CalledProcessError, FileNotFoundError) as exc:
+    detail = exc.stderr.decode("utf-8", "replace").strip() if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else str(exc)
+    print(f"LINT_UNIVERSALISM: FAIL (git ls-files failed: {detail})", file=sys.stderr)
+    sys.exit(1)
 bin_prod = {}
 for rel in (p.decode("utf-8", "surrogateescape") for p in out.split(b"\0") if p):
     if FORBIDDEN_FILE_RE.search(rel):
