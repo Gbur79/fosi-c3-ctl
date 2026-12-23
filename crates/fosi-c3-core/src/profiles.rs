@@ -448,72 +448,8 @@ pub fn clear_work_snapshot_at(state_home: &Path) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::{
-        EqPresetCount, EqPresetMeta, FirmwareVersion, LedInfo, LedStatus, SampleFormat, UacMode,
-        VolumeAtten,
-    };
+    use crate::test_support::sample_device_status;
     use std::os::unix::fs::{PermissionsExt, symlink};
-
-    fn sample_status(uac1: bool, gain: GainMode, eq_on: bool, preset_idx: u8) -> DeviceStatus {
-        DeviceStatus {
-            device_path: PathBuf::from("/dev/hidraw9"),
-            vendor_id: 0x152b,
-            product_id: 0x21c1,
-            firmware: FirmwareVersion {
-                major: 1,
-                minor: 6,
-                patch: 2,
-            },
-            write_certified: true,
-            uac_mode: UacMode {
-                index: if uac1 { 1 } else { 2 },
-                name: if uac1 {
-                    "UAC1.0".into()
-                } else {
-                    "UAC2.0".into()
-                },
-            },
-            uac_modes_available: vec![],
-            sample_format: SampleFormat {
-                rate_hz: 48_000,
-                format_code: 0,
-            },
-            volume: VolumeAtten::HalfDb(40),
-            muted: false,
-            gain,
-            game_mode: GameMode::Off,
-            eq_enabled: eq_on,
-            eq_count: EqPresetCount {
-                predefined: 10,
-                total: 20,
-            },
-            active_preset: EqPresetMeta {
-                index: preset_idx,
-                name: "My Custom Tune".into(),
-                preamp_db: -3,
-                readonly: false,
-            },
-            led_info: LedInfo {
-                index: 0,
-                name: "Main".into(),
-            },
-            led_enabled: true,
-            led_status: LedStatus {
-                index: 0,
-                mode: 0,
-                raw_rgb: [0, 0, 0],
-            },
-            ns_process: Some(false),
-            listen_switch: Some(false),
-            ns_voice_mode: Some(VoiceMode::Original),
-            fps_module_enable: Some(FpsModuleEnable {
-                drc: false,
-                fps: false,
-                eq: false,
-            }),
-            fps_drc_mode: Some(0),
-        }
-    }
 
     #[test]
     fn sanitize_and_validate_profile_enforce_boundaries_and_comms_invariant() {
@@ -755,7 +691,8 @@ mod tests {
         assert_eq!(load_work_snapshot_at(state).unwrap(), None);
         assert!(!clear_work_snapshot_at(state).unwrap());
 
-        let snap = capture_work_snapshot(&sample_status(false, GainMode::High, true, 10), true);
+        let snap =
+            capture_work_snapshot(&sample_device_status(false, GainMode::High, true, 10), true);
         assert!(!snap.uac_is_uac1);
         assert_eq!(snap.active_preset_index, 10);
         assert_eq!(snap.active_preset_name, "My Custom Tune");

@@ -1967,112 +1967,13 @@ pub fn stage_pipewire_unity<T: Transport>(
 mod tests {
     use super::*;
     use crate::audio::SinkSummary;
-    use crate::hid::HidDeviceInfo;
     use crate::peq::{PwFilterKind, PwFilterNode, parse_apo_full};
-    use crate::proto::{self, Cmd, WIRE_LEN};
+    use crate::proto::Cmd;
+    use crate::test_support::{ScriptedTransport, mk_reply, mk_status_replies, mk_uac_payload};
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::os::unix::fs::symlink;
     use std::rc::Rc;
-
-    fn mk_reply(cmd: Cmd, payload: &[u8]) -> [u8; WIRE_LEN] {
-        let mut wire = [0u8; WIRE_LEN];
-        wire[0] = proto::REPORT_ID;
-        wire[1] = proto::SYNC_BYTE;
-        wire[2] = cmd as u8;
-        wire[3..3 + payload.len()].copy_from_slice(payload);
-        wire
-    }
-
-    fn mk_uac_payload(uac1: bool) -> Vec<u8> {
-        let mut p = vec![u8::from(uac1)];
-        let name = if uac1 { b"UAC1.0\0\0" } else { b"UAC2.0\0\0" };
-        p.extend_from_slice(name);
-        p
-    }
-
-    fn mk_status_replies(
-        uac1: bool,
-        game_mode: GameMode,
-        eq_predef: u8,
-        eq_total: u8,
-    ) -> Vec<[u8; WIRE_LEN]> {
-        let mut preset = vec![0u8, 0, 0, 0, 0];
-        preset.extend_from_slice(b"Flat");
-        preset.resize(21, 0);
-        vec![
-            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x01]),
-            mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(uac1)),
-            mk_reply(Cmd::GetUacModeInfo, &[2, 0, b'2', 0, 0, 1, b'1', 0, 0]),
-            mk_reply(Cmd::GetSampleFormat, &[0x80, 0xBB, 0x00, 0x00, 0x03]),
-            mk_reply(Cmd::GetVolume, &[40]),
-            mk_reply(Cmd::GetMuteSwitch, &[0]),
-            mk_reply(Cmd::GetGainMode, &[0]),
-            mk_reply(Cmd::GetGameMode, &[game_mode as u8]),
-            mk_reply(Cmd::GetEqEnable, &[0]),
-            mk_reply(Cmd::GetEqModeCount, &[eq_total, eq_predef]),
-            mk_reply(Cmd::GetEqMode, &preset),
-            mk_reply(Cmd::GetLedInfo, &[0, 0, 0, b'L', 0]),
-            mk_reply(Cmd::GetLedSwitch, &[0, 1]),
-            mk_reply(Cmd::GetLedStatus, &[0, 0, 0, 0, 0]),
-        ]
-    }
-
-    struct ScriptedTransport {
-        info: HidDeviceInfo,
-        replies: VecDeque<Result<[u8; WIRE_LEN], HidError>>,
-        written: Rc<RefCell<Vec<[u8; WIRE_LEN]>>>,
-        fail_write_cmd: Option<(u8, fn() -> HidError)>,
-    }
-
-    impl ScriptedTransport {
-        fn new(replies: Vec<[u8; WIRE_LEN]>) -> Self {
-            Self::new_logged(replies, Rc::new(RefCell::new(Vec::new())))
-        }
-
-        fn new_logged(
-            replies: Vec<[u8; WIRE_LEN]>,
-            written: Rc<RefCell<Vec<[u8; WIRE_LEN]>>>,
-        ) -> Self {
-            Self {
-                info: HidDeviceInfo {
-                    dev_path: PathBuf::from("/dev/hidraw9"),
-                    vendor_id: 0x35B2,
-                    product_id: 0x0026,
-                    hid_name: "Fosi Audio C3".into(),
-                    has_vendor_ff83: true,
-                    report_desc_len: 128,
-                },
-                replies: replies.into_iter().map(Ok).collect(),
-                written,
-                fail_write_cmd: None,
-            }
-        }
-    }
-
-    impl Transport for ScriptedTransport {
-        fn info(&self) -> &HidDeviceInfo {
-            &self.info
-        }
-
-        fn write_output(&mut self, wire: &[u8; WIRE_LEN]) -> Result<(), HidError> {
-            self.written.borrow_mut().push(*wire);
-            if let Some((cmd, make_err)) = self.fail_write_cmd
-                && wire[2] == cmd
-            {
-                return Err(make_err());
-            }
-            Ok(())
-        }
-
-        fn get_feature(&mut self) -> Result<[u8; WIRE_LEN], HidError> {
-            self.replies
-                .pop_front()
-                .unwrap_or(Err(HidError::Disconnected))
-        }
-
-        fn sleep(&mut self, _d: Duration) {}
-    }
 
     fn mk_pw_snap(
         sinks: Vec<SinkSummary>,

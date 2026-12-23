@@ -1949,16 +1949,8 @@ pub fn read_bounded(path: &Path, max_bytes: u64) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::mk_reply;
     use std::sync::OnceLock;
-
-    fn mk_reply(cmd: Cmd, data: &[u8]) -> [u8; WIRE_LEN] {
-        let mut r = [0u8; WIRE_LEN];
-        r[0] = REPORT_ID;
-        r[1] = proto::SYNC_BYTE;
-        r[2] = cmd as u8;
-        r[3..3 + data.len()].copy_from_slice(data);
-        r
-    }
 
     #[test]
     fn mock_client_enforces_unknown_fw_readonly() {
