@@ -23,8 +23,9 @@ use fosi_c3_core::peq::{
     worst_case_peak_boost_db,
 };
 use fosi_c3_core::pipewire_hygiene::{
-    MODE_MUSIC_HIFI_LABEL, MODE_WORK_CALL_LABEL, SWITCH_UAC1_ONLY_LABEL, SWITCH_UAC2_ONLY_LABEL,
-    apply_music_hifi_mode_at, apply_profile_at, apply_work_call_mode_with_snapshot_at,
+    MODE_MUSIC_HIFI_LABEL, MODE_WORK_CALL_LABEL, MODE_WORK_COMMS_CLARITY_LABEL,
+    SWITCH_UAC1_ONLY_LABEL, SWITCH_UAC2_ONLY_LABEL, apply_music_hifi_mode_at, apply_profile_at,
+    apply_work_call_comms_clarity_at, apply_work_call_mode_with_snapshot_at,
     enable_fosi_duplex_profile, remove_pw_hybrid_peq_conf,
     restore_work_snapshot_with_comms_cleanup_at, stage_pipewire_unity, switch_uac_mode_safe_at,
     toggle_game_mode_safe_at, tune_pw_allowed_rates,
@@ -130,6 +131,7 @@ enum GuiAction {
     SetDrc(Option<u8>),
     SwitchUac(bool),
     WorkCallMode,
+    WorkCallCommsClarity,
     RestoreWorkSnapshot,
     MusicHiFiMode,
     ProfileNew(String),
@@ -600,6 +602,27 @@ fn handle_action(action: GuiAction, shared: &Arc<SharedSliderState>) -> String {
                     Err(e) => format!("Work/Call mode failed: {e}"),
                 },
                 None => "Work/Call mode failed: no absolute XDG_STATE_HOME/HOME".into(),
+            };
+            shared.switch_busy.store(false, Ordering::Release);
+            msg
+        }
+        GuiAction::WorkCallCommsClarity => {
+            if shared.switch_busy.swap(true, Ordering::AcqRel) {
+                return "Mode switch already in progress...".into();
+            }
+            let msg = match (resolve_state_home(), resolve_config_home()) {
+                (Some(state_home), Some(cfg_home)) => match apply_work_call_comms_clarity_at(
+                    &runtime_dir(),
+                    &state_home,
+                    &cfg_home,
+                    Path::new("/sys/class/hidraw"),
+                    false,
+                    Default::default(),
+                ) {
+                    Ok(out) => out.message,
+                    Err(e) => format!("Work/Call Comms Clarity failed: {e}"),
+                },
+                _ => "Work/Call Comms Clarity failed: missing XDG_STATE_HOME/CONFIG_HOME".into(),
             };
             shared.switch_busy.store(false, Ordering::Release);
             msg
@@ -1254,6 +1277,7 @@ fn main() {
     ui.set_mic_test_full_label(MIC_TEST_LABEL_FULL.into());
     ui.set_mic_test_hint(mic_test_hint(false, false).into());
     ui.set_mode_work_label(MODE_WORK_CALL_LABEL.into());
+    ui.set_mode_work_comms_label(MODE_WORK_COMMS_CLARITY_LABEL.into());
     ui.set_mode_music_label(MODE_MUSIC_HIFI_LABEL.into());
     ui.set_switch_uac1_label(SWITCH_UAC1_ONLY_LABEL.into());
     ui.set_switch_uac2_label(SWITCH_UAC2_ONLY_LABEL.into());
@@ -1691,6 +1715,23 @@ fn main() {
                 app.set_status_banner("Applying Work / Call Mode (Custom 1 EQ)...".into());
             }
             let _ = tx.send(GuiAction::WorkCallMode);
+        });
+    }
+    {
+        let tx = tx.clone();
+        let sh = Arc::clone(&shared);
+        let w = ui.as_weak();
+        ui.on_work_call_comms_clarity(move || {
+            if sh.switch_busy.load(Ordering::Acquire) {
+                return;
+            }
+            if let Some(app) = w.upgrade() {
+                app.set_switch_busy(true);
+                app.set_status_banner(
+                    "Applying Work / Call + Comms Clarity (61-fosi-c3-comms.conf)...".into(),
+                );
+            }
+            let _ = tx.send(GuiAction::WorkCallCommsClarity);
         });
     }
     {

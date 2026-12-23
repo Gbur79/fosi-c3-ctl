@@ -20,7 +20,7 @@ use crate::peq::{
 };
 use crate::profiles::{
     LocalProfile, ProfileEqMode, WorkCallSnapshot, capture_work_snapshot, clear_work_snapshot_at,
-    load_work_snapshot_at, save_work_snapshot_at, validate_profile,
+    load_work_snapshot_at, mmx_330_pro_work_profile, save_work_snapshot_at, validate_profile,
 };
 use crate::proto::{
     EqBand, FilterType, FpsModuleEnable, GainMode, GameMode, STAGE_UNITY_MAX_HIGH_GAIN_ATTEN,
@@ -40,6 +40,7 @@ pub const ALLOWED_RATES_PW_VALUE: &str =
     "[ 44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000 ]";
 pub const VOICE_CALLS_PREAMP_DB: i32 = -4;
 pub const MODE_WORK_CALL_LABEL: &str = "Work / Call: UAC 1.0 + Low Gain + Voice EQ";
+pub const MODE_WORK_COMMS_CLARITY_LABEL: &str = "Work / Call + Comms Clarity (HPF 95 Hz + Mono)";
 pub const MODE_MUSIC_HIFI_LABEL: &str = "Music / Hi-Fi: UAC 2.0 + Low Gain + EQ Off";
 pub const SWITCH_UAC1_ONLY_LABEL: &str = "UAC 1.0 Only (Keep Gain/EQ)";
 pub const SWITCH_UAC2_ONLY_LABEL: &str = "UAC 2.0 Only (Keep Gain/EQ)";
@@ -1743,6 +1744,37 @@ pub fn apply_work_call_mode_at(
     )
 }
 
+fn format_comms_clarity_suffix(conf_path: &Path, warns: &[String]) -> String {
+    let mut notes = Vec::with_capacity(1 + warns.len());
+    notes.push(format!("wrote {}", conf_path.display()));
+    notes.extend(warns.iter().cloned());
+    format!(" | {}", notes.join("; "))
+}
+
+fn ensure_work_snapshot_saved<T, D>(
+    state_home: &Path,
+    hidraw_root: &Path,
+    has_hybrid_peq: bool,
+    deps: &mut D,
+) -> Result<(), HidError>
+where
+    T: Transport,
+    D: SwitchDeps<T>,
+{
+    // Preserve an existing pre-Work/Call snapshot so repeated Work/Call invocations never clobber it.
+    if load_work_snapshot_at(state_home)
+        .map_err(HidError::Io)?
+        .is_none()
+    {
+        let mut pre = deps.open_client(hidraw_root)?;
+        let status = pre.status()?;
+        drop(pre);
+        let snap = capture_work_snapshot(&status, has_hybrid_peq);
+        save_work_snapshot_at(state_home, &snap).map_err(HidError::Io)?;
+    }
+    Ok(())
+}
+
 /// Saves a pre-Work/Call snapshot into `state_home` before applying Work / Call Mode.
 /// Never overwrites `Custom 1` during subsequent `restore_work_snapshot_at`.
 pub fn apply_work_call_mode_with_snapshot_at(
@@ -1755,22 +1787,82 @@ pub fn apply_work_call_mode_with_snapshot_at(
     let _lock = RuntimeLock::acquire(lock_dir, UAC_LOCK_TIMEOUT)?;
     let has_hybrid_peq = resolve_config_home().is_some_and(|d| has_active_pw_eq_conf_at(&d));
     let mut deps = RealSwitchDeps;
-    // Preserve an existing pre-Work/Call snapshot so repeated Work/Call invocations never clobber it.
-    if load_work_snapshot_at(state_home)
-        .map_err(HidError::Io)?
-        .is_none()
-    {
-        let mut pre = deps.open_client(hidraw_root)?;
-        let status = pre.status()?;
-        drop(pre);
-        let snap = capture_work_snapshot(&status, has_hybrid_peq);
-        save_work_snapshot_at(state_home, &snap).map_err(HidError::Io)?;
-    }
+    ensure_work_snapshot_saved(state_home, hidraw_root, has_hybrid_peq, &mut deps)?;
     apply_work_call_mode_with(
         lock_dir,
         hidraw_root,
         allow_untested_fw,
         has_hybrid_peq,
+        opts,
+        &mut deps,
+        set_pw_sink_mute,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_work_call_comms_clarity_with<T, D, M>(
+    lock_dir: &Path,
+    state_home: &Path,
+    config_home: &Path,
+    hidraw_root: &Path,
+    allow_untested_fw: bool,
+    opts: WorkModeOptions,
+    deps: &mut D,
+    mute_fn: M,
+) -> Result<SwitchUacOutcome, HidError>
+where
+    T: Transport,
+    D: SwitchDeps<T>,
+    M: FnMut(u32, bool) -> io::Result<()>,
+{
+    let had_hybrid_peq = has_active_pw_eq_conf_at(config_home);
+    ensure_work_snapshot_saved(state_home, hidraw_root, had_hybrid_peq, deps)?;
+    // Pass `has_hybrid_peq = true` so `apply_work_call_mode_with` disables HW EQ in-place
+    // (NO-DOUBLE-EQ) without overwriting Custom 1 or reporting false "Custom 1 Voice EQ".
+    let mut outcome = apply_work_call_mode_with(
+        lock_dir,
+        hidraw_root,
+        allow_untested_fw,
+        true,
+        opts,
+        deps,
+        mute_fn,
+    )?;
+    let defaults = mmx_330_pro_work_profile();
+    let (conf_path, warns) = write_comms_clarity_conf_for_profile_with_autoeq_at(
+        config_home,
+        None,
+        None,
+        defaults.comms_compressor,
+        defaults.mic_mono,
+        defaults.mic_hpf_hz,
+        false,
+    )
+    .map_err(HidError::Io)?;
+    outcome
+        .message
+        .push_str(&format_comms_clarity_suffix(&conf_path, &warns));
+    Ok(outcome)
+}
+
+/// Saves a pre-Work/Call snapshot, switches safely to UAC 1.0 + Low Gain, disables HW EQ
+/// (`NO-DOUBLE-EQ`), and writes `61-fosi-c3-comms.conf` (MMX 330 PRO defaults: HPF 95 Hz + mono).
+pub fn apply_work_call_comms_clarity_at(
+    lock_dir: &Path,
+    state_home: &Path,
+    config_home: &Path,
+    hidraw_root: &Path,
+    allow_untested_fw: bool,
+    opts: WorkModeOptions,
+) -> Result<SwitchUacOutcome, HidError> {
+    let _lock = RuntimeLock::acquire(lock_dir, UAC_LOCK_TIMEOUT)?;
+    let mut deps = RealSwitchDeps;
+    apply_work_call_comms_clarity_with(
+        lock_dir,
+        state_home,
+        config_home,
+        hidraw_root,
+        allow_untested_fw,
         opts,
         &mut deps,
         set_pw_sink_mute,
@@ -4483,5 +4575,117 @@ mod tests {
         let body = std::fs::read_to_string(&written).unwrap();
         assert!(body.contains("AutoEQ + Comms Clarity"));
         assert!(body.contains("4200"));
+    }
+
+    #[test]
+    fn format_comms_clarity_suffix_includes_path_and_warnings() {
+        let p = Path::new("/cfg/pipewire/pipewire.conf.d/61-fosi-c3-comms.conf");
+        assert_eq!(
+            format_comms_clarity_suffix(p, &[]),
+            " | wrote /cfg/pipewire/pipewire.conf.d/61-fosi-c3-comms.conf"
+        );
+        let warns = vec!["eq-only fallback".to_string(), "note-2".to_string()];
+        assert_eq!(
+            format_comms_clarity_suffix(p, &warns),
+            " | wrote /cfg/pipewire/pipewire.conf.d/61-fosi-c3-comms.conf; eq-only fallback; note-2"
+        );
+    }
+
+    #[test]
+    fn ensure_work_snapshot_saved_captures_once_and_preserves_existing() {
+        let state = tempfile::tempdir().unwrap();
+        let hd = Path::new("/sys/class/hidraw");
+        let mut deps = FakeDeps::new();
+        let tr = ScriptedTransport::new(mk_status_replies(true, GameMode::Off, 4, 6));
+        deps.clients.push_back(Ok(C3Client::new(tr)));
+
+        ensure_work_snapshot_saved(state.path(), hd, true, &mut deps).unwrap();
+        let first = load_work_snapshot_at(state.path()).unwrap().unwrap();
+        assert!(first.uac_is_uac1);
+        assert!(first.had_hybrid_peq_conf);
+
+        // Calling again must preserve the first snapshot without opening a client.
+        ensure_work_snapshot_saved(state.path(), hd, false, &mut deps).unwrap();
+        let second = load_work_snapshot_at(state.path()).unwrap().unwrap();
+        assert_eq!(second, first);
+    }
+
+    #[test]
+    fn apply_work_call_comms_clarity_with_disables_hw_eq_and_writes_conf() {
+        let lock_dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        let hd = Path::new("/fake/hidraw");
+        let tx = Rc::new(RefCell::new(Vec::new()));
+
+        let mut deps = FakeDeps::new();
+        // 1. ensure_work_snapshot_saved client
+        deps.clients
+            .push_back(Ok(C3Client::new(ScriptedTransport::new(
+                mk_status_replies(true, GameMode::Off, 4, 6),
+            ))));
+        // 2. apply_work_call_mode_with preflight client
+        deps.clients
+            .push_back(Ok(C3Client::new(ScriptedTransport::new(vec![
+                mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+                mk_reply(Cmd::GetEqModeCount, &[6, 4]),
+            ]))));
+        // 3. switch_uac_mode_locked_with client (already UAC 1.0)
+        let mut r_sw = vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(true)),
+        ];
+        r_sw.extend(mk_status_replies(true, GameMode::Off, 4, 6));
+        deps.clients
+            .push_back(Ok(C3Client::new(ScriptedTransport::new(r_sw))));
+        // 4. post-switch work mode client (has_hybrid_peq=true disables HW EQ in-place)
+        let mut r_work = vec![
+            mk_reply(Cmd::GetEqModeCount, &[6, 4]),
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk_reply(Cmd::SetGainMode, &[0]),
+            mk_reply(Cmd::SetGameMode, &[0]),
+            mk_reply(Cmd::SetEqEnable, &[0]),
+            mk_reply(Cmd::GetFpsModuleEnable, &[0, 0, 0]),
+            mk_reply(Cmd::GetNsVoiceMode, &[0]),
+        ];
+        r_work.extend(mk_status_replies(true, GameMode::Off, 4, 6));
+        deps.clients
+            .push_back(Ok(C3Client::new(ScriptedTransport::new_logged(
+                r_work,
+                Rc::clone(&tx),
+            ))));
+
+        let outcome = apply_work_call_comms_clarity_with(
+            lock_dir.path(),
+            state.path(),
+            cfg.path(),
+            hd,
+            false,
+            WorkModeOptions::default(),
+            &mut deps,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+
+        let snap = load_work_snapshot_at(state.path()).unwrap().unwrap();
+        assert!(!snap.had_hybrid_peq_conf);
+        assert!(outcome.message.contains("61-fosi-c3-comms.conf"));
+        assert!(!outcome.message.contains("Custom 1 Voice EQ"));
+        let conf_path = cfg
+            .path()
+            .join("pipewire/pipewire.conf.d/61-fosi-c3-comms.conf");
+        let body = std::fs::read_to_string(&conf_path).unwrap();
+        assert!(body.contains("bq_highpass"));
+        assert!(body.contains("95"));
+        assert!(body.contains("effect_output.fosi_c3_mic_mono"));
+        let log = tx.borrow();
+        assert!(
+            log.iter()
+                .all(|w| w[2] != Cmd::SetModeGainAndName as u8 && w[2] != Cmd::SetEqMode as u8)
+        );
+        assert!(
+            log.iter()
+                .any(|w| w[2] == Cmd::SetEqEnable as u8 && w[3] == 0)
+        );
     }
 }

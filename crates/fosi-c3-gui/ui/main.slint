@@ -258,6 +258,7 @@ export component MainWindow inherits Window {
     in property <string> mic-test-full-label: "Test Default Mic (3s + Playback)";
     in property <string> mic-test-hint: "Records 3s from default PipeWire mic into RAM & plays back";
     in property <string> mode-work-label: "Work / Call: UAC 1.0 + Low Gain + Voice EQ";
+    in property <string> mode-work-comms-label: "Work / Call + Comms Clarity (HPF 95 Hz + Mono)";
     in property <string> mode-music-label: "Music / Hi-Fi: UAC 2.0 + Low Gain + EQ Off";
     in property <string> switch-uac1-label: "UAC 1.0 Only (Keep Gain/EQ)";
     in property <string> switch-uac2-label: "UAC 2.0 Only (Keep Gain/EQ)";
@@ -324,6 +325,7 @@ export component MainWindow inherits Window {
     callback mic-drag-end();
     callback switch-uac(bool);
     callback work-call-mode();
+    callback work-call-comms-clarity();
     callback music-hifi-mode();
     callback toggle-nr();
     callback toggle-monitor();
@@ -1056,6 +1058,7 @@ export component MainWindow inherits Window {
                                 wrap: word-wrap;
                             }
                             ActionBtn { text: root.mode-work-label; enabled: !root.switch-busy && root.connected; active: root.is-uac1; accent: #F59E0B; clicked => { root.work-call-mode(); } }
+                            ActionBtn { text: root.mode-work-comms-label; enabled: !root.switch-busy && root.connected; active: root.is-uac1; accent: #22C55E; clicked => { root.work-call-comms-clarity(); } }
                             ActionBtn { text: root.switch-uac1-label; enabled: !root.switch-busy && root.connected && !root.is-uac1; clicked => { root.switch-uac(true); } }
                             ActionBtn { text: root.nr-enabled ? "AI NR (FW 193 · exp.): ON" : "AI NR (FW 193 · exp.): OFF"; enabled: !root.switch-busy && root.is-uac1 && root.nr-available; active: root.nr-enabled; accent: #22C55E; clicked => { root.toggle-nr(); } }
                             ActionBtn { text: root.monitor-enabled ? "Mic Monitor / Sidetone: ON" : "Mic Monitor / Sidetone: OFF"; enabled: !root.switch-busy && root.is-uac1 && root.monitor-available; active: root.monitor-enabled; accent: #F59E0B; clicked => { root.toggle-monitor(); } }

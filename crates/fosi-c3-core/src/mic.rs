@@ -294,6 +294,45 @@ pub fn playback_timeout_secs(sample_count: usize, rate_hz: u32) -> u64 {
     secs + MIC_TIMEOUT_GRACE_SECS
 }
 
+/// Builds exact `pw-record` arguments for raw little-endian `S16_LE` stereo PCM on stdout.
+/// `--raw` is mandatory because without it `pw-record ... -` emits a 24-byte Sun `.au` header
+/// with big-endian samples, corrupting level analysis into false clipping.
+fn pw_record_raw_s16_args<'a>(timeout_arg: &'a str, rate_arg: &'a str) -> [&'a str; 12] {
+    [
+        "-k",
+        "2",
+        timeout_arg,
+        "pw-record",
+        "--raw",
+        "--format",
+        "s16",
+        "--rate",
+        rate_arg,
+        "--channels",
+        "2",
+        "-",
+    ]
+}
+
+/// Builds exact `pw-play` arguments for raw little-endian `S16_LE` stereo PCM on stdin.
+/// `--raw` is mandatory because without it `pw-play ... -` fails to detect raw PCM format.
+fn pw_play_raw_s16_args<'a>(timeout_arg: &'a str, rate_arg: &'a str) -> [&'a str; 12] {
+    [
+        "-k",
+        "2",
+        timeout_arg,
+        "pw-play",
+        "--raw",
+        "--format",
+        "s16",
+        "--rate",
+        rate_arg,
+        "--channels",
+        "2",
+        "-",
+    ]
+}
+
 /// Records `secs` seconds strictly into RAM via `pw-record` (zero disk writes, 100% private).
 pub fn record_s16le_stereo_ram(secs: u64, rate_hz: u32) -> io::Result<Vec<i16>> {
     if rate_hz == 0 {
@@ -304,21 +343,10 @@ pub fn record_s16le_stereo_ram(secs: u64, rate_hz: u32) -> io::Result<Vec<i16>> 
     }
     let clamped = secs.clamp(1, MIC_MAX_DURATION_SECS);
     let timeout_arg = record_timeout_secs(clamped).to_string();
+    let rate_arg = rate_hz.to_string();
     let target_bytes = (clamped as usize) * (rate_hz as usize) * 2 * 2; // stereo i16
     let mut child = new_std_command("timeout")?
-        .args([
-            "-k",
-            "2",
-            &timeout_arg,
-            "pw-record",
-            "--format",
-            "s16",
-            "--rate",
-            &rate_hz.to_string(),
-            "--channels",
-            "2",
-            "-",
-        ])
+        .args(pw_record_raw_s16_args(&timeout_arg, &rate_arg))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
@@ -379,20 +407,9 @@ pub fn playback_s16le_stereo_ram(samples: &[i16], rate_hz: u32) -> io::Result<()
         return Ok(());
     }
     let timeout_arg = playback_timeout_secs(samples.len(), rate_hz).to_string();
+    let rate_arg = rate_hz.to_string();
     let mut child = new_std_command("timeout")?
-        .args([
-            "-k",
-            "2",
-            &timeout_arg,
-            "pw-play",
-            "--format",
-            "s16",
-            "--rate",
-            &rate_hz.to_string(),
-            "--channels",
-            "2",
-            "-",
-        ])
+        .args(pw_play_raw_s16_args(&timeout_arg, &rate_arg))
         .stdin(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
@@ -500,6 +517,25 @@ mod tests {
             io::ErrorKind::InvalidInput
         );
         assert!(playback_s16le_stereo_ram(&[], 48_000).is_ok());
+    }
+
+    #[test]
+    fn pw_record_and_play_raw_args_include_raw_flag() {
+        let rec = pw_record_raw_s16_args("8", "48000");
+        assert_eq!(rec[3], "pw-record");
+        assert!(rec.contains(&"--raw"));
+        assert_eq!(
+            rec[5..12],
+            ["--format", "s16", "--rate", "48000", "--channels", "2", "-"]
+        );
+
+        let play = pw_play_raw_s16_args("8", "48000");
+        assert_eq!(play[3], "pw-play");
+        assert!(play.contains(&"--raw"));
+        assert_eq!(
+            play[5..12],
+            ["--format", "s16", "--rate", "48000", "--channels", "2", "-"]
+        );
     }
 
     #[test]

@@ -16,8 +16,9 @@ use fosi_c3_core::hid::{
 use fosi_c3_core::mic::{MIC_TEST_LABEL_FULL, playback_s16le_stereo_ram, record_s16le_stereo_ram};
 use fosi_c3_core::peq::{AudioPluginAvailability, detect_audio_plugins};
 use fosi_c3_core::pipewire_hygiene::{
-    MODE_MUSIC_HIFI_LABEL, MODE_WORK_CALL_LABEL, SWITCH_UAC1_ONLY_LABEL, SWITCH_UAC2_ONLY_LABEL,
-    apply_music_hifi_mode_at, apply_profile_at, apply_work_call_mode_with_snapshot_at,
+    MODE_MUSIC_HIFI_LABEL, MODE_WORK_CALL_LABEL, MODE_WORK_COMMS_CLARITY_LABEL,
+    SWITCH_UAC1_ONLY_LABEL, SWITCH_UAC2_ONLY_LABEL, apply_music_hifi_mode_at, apply_profile_at,
+    apply_work_call_comms_clarity_at, apply_work_call_mode_with_snapshot_at,
     enable_fosi_duplex_profile, restore_work_snapshot_with_comms_cleanup_at, stage_pipewire_unity,
     switch_uac_mode_safe_at, toggle_game_mode_safe_at, tune_pw_allowed_rates,
 };
@@ -99,6 +100,7 @@ enum TrayAction {
     SetGameMode(GameMode),
     SwitchUac(bool),
     WorkCallMode,
+    WorkCallCommsClarity,
     RestoreWorkSnapshot,
     ApplyProfile(String),
     MusicHiFiMode,
@@ -171,6 +173,9 @@ enum WorkCmd {
         _guard: BusyGuard,
     },
     WorkCallMode {
+        _guard: BusyGuard,
+    },
+    WorkCallCommsClarity {
         _guard: BusyGuard,
     },
     RestoreWorkSnapshot {
@@ -710,6 +715,15 @@ impl Tray for FosiTray {
             }),
             ..Default::default()
         }));
+        let tx_comms = self.event_tx.clone();
+        items.push(MenuItem::Standard(StandardItem {
+            label: MODE_WORK_COMMS_CLARITY_LABEL.into(),
+            enabled: !busy,
+            activate: Box::new(move |_| {
+                let _ = tx_comms.send(TrayEvent::Action(TrayAction::WorkCallCommsClarity));
+            }),
+            ..Default::default()
+        }));
         if self.state.has_work_snapshot {
             let tx_res = self.event_tx.clone();
             items.push(MenuItem::Standard(StandardItem {
@@ -1099,6 +1113,27 @@ fn run_work_cmd(cmd: WorkCmd) {
                 Err(e) => eprintln!("{}", format_action_error("Work/Call mode", e)),
             }
         }
+        WorkCmd::WorkCallCommsClarity { _guard } => {
+            let res = match (resolve_state_home(), resolve_config_home()) {
+                (Some(state_home), Some(cfg_home)) => apply_work_call_comms_clarity_at(
+                    &runtime_dir(),
+                    &state_home,
+                    &cfg_home,
+                    Path::new("/sys/class/hidraw"),
+                    false,
+                    Default::default(),
+                ),
+                _ => Err(fosi_c3_core::hid::HidError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "missing XDG_STATE_HOME/CONFIG_HOME",
+                ))),
+            };
+            drop(_guard);
+            match res {
+                Ok(out) => eprintln!("fosi-c3-tray: {}", out.message),
+                Err(e) => eprintln!("{}", format_action_error("Work/Call Comms Clarity", e)),
+            }
+        }
         WorkCmd::RestoreWorkSnapshot { _guard } => {
             let res = match (resolve_state_home(), resolve_config_home()) {
                 (Some(state_home), Some(cfg_home)) => restore_work_snapshot_with_comms_cleanup_at(
@@ -1379,6 +1414,17 @@ fn main() {
                             && let Err(e) = work_tx.send(WorkCmd::WorkCallMode { _guard: guard })
                         {
                             eprintln!("{}", format_action_error("enqueue Work/Call mode", e));
+                        }
+                    }
+                    TrayAction::WorkCallCommsClarity => {
+                        if let Some(guard) = try_reserve_busy(&switch_busy, Some(event_tx.clone()))
+                            && let Err(e) =
+                                work_tx.send(WorkCmd::WorkCallCommsClarity { _guard: guard })
+                        {
+                            eprintln!(
+                                "{}",
+                                format_action_error("enqueue Work/Call Comms Clarity", e)
+                            );
                         }
                     }
                     TrayAction::RestoreWorkSnapshot => {
@@ -1798,6 +1844,7 @@ mod tests {
             .expect("missing app update error menu item");
         assert!(!err_item.enabled);
         assert!(labels.contains(&MODE_WORK_CALL_LABEL.to_string()));
+        assert!(labels.contains(&MODE_WORK_COMMS_CLARITY_LABEL.to_string()));
         assert!(labels.contains(&MODE_MUSIC_HIFI_LABEL.to_string()));
         assert!(labels.contains(&SWITCH_UAC1_ONLY_LABEL.to_string()));
         assert!(labels.contains(&MIC_TEST_LABEL_FULL.to_string()));
@@ -1917,6 +1964,7 @@ mod tests {
         };
         for target_label in [
             MODE_WORK_CALL_LABEL,
+            MODE_WORK_COMMS_CLARITY_LABEL,
             MODE_MUSIC_HIFI_LABEL,
             SWITCH_UAC2_ONLY_LABEL,
             MIC_TEST_LABEL_FULL,
@@ -2025,6 +2073,8 @@ mod tests {
         assert!(matches!(recv_action(&rx), TrayAction::ToggleLed));
         click_chk(&mut items, &mut tray, MODE_WORK_CALL_LABEL);
         assert!(matches!(recv_action(&rx), TrayAction::WorkCallMode));
+        click_std(&mut items, &mut tray, MODE_WORK_COMMS_CLARITY_LABEL);
+        assert!(matches!(recv_action(&rx), TrayAction::WorkCallCommsClarity));
         click_chk(&mut items, &mut tray, MODE_MUSIC_HIFI_LABEL);
         assert!(matches!(recv_action(&rx), TrayAction::MusicHiFiMode));
         click_std(&mut items, &mut tray, SWITCH_UAC2_ONLY_LABEL);
