@@ -270,6 +270,20 @@ mod tests {
         fs::set_permissions(path, perms).unwrap();
     }
 
+    // Parallel `cargo test` threads can fork while `make_exec` briefly holds an open write fd,
+    // leaking that fd into a sibling child until its `execve` completes (`ETXTBSY` / code 26).
+    fn retry_etxtbsy<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        for _ in 0..40 {
+            match f() {
+                Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                other => return other,
+            }
+        }
+        f()
+    }
+
     #[test]
     fn sanitize_path_filters_relative_and_falls_back() {
         assert_eq!(
@@ -340,9 +354,11 @@ mod tests {
         assert_eq!(sanitized, tmp.path().as_os_str());
         assert_eq!(cmd.get_program(), bin.as_os_str());
 
-        let out = run_capture_with_path("wpctl", &["ok"], Some(&raw_path)).unwrap();
+        let out =
+            retry_etxtbsy(|| run_capture_with_path("wpctl", &["ok"], Some(&raw_path))).unwrap();
         assert_eq!(out.trim(), "C:ok");
-        let err = run_capture_with_path("wpctl", &["fail"], Some(&raw_path)).unwrap_err();
+        let err = retry_etxtbsy(|| run_capture_with_path("wpctl", &["fail"], Some(&raw_path)))
+            .unwrap_err();
         assert!(err.to_string().contains("boom"));
         assert!(new_std_command("/bin/true").is_err());
         assert!(run_capture("sh", &[]).is_err());
@@ -364,38 +380,44 @@ mod tests {
         );
         let raw_path = OsString::from(format!(":.:{}", tmp.path().display()));
 
-        let out = run_capture_timeout_opts_with_path(
-            "wpctl",
-            &["status"],
-            0,
-            0,
-            TimeoutExecOpts::default(),
-            Some(&raw_path),
-        )
+        let out = retry_etxtbsy(|| {
+            run_capture_timeout_opts_with_path(
+                "wpctl",
+                &["status"],
+                0,
+                0,
+                TimeoutExecOpts::default(),
+                Some(&raw_path),
+            )
+        })
         .unwrap();
         assert_eq!(out.trim(), format!("C|-k|1|1|{}|status", target.display()));
 
         for code in ["t124", "t137"] {
-            let err = run_capture_timeout_opts_with_path(
+            let err = retry_etxtbsy(|| {
+                run_capture_timeout_opts_with_path(
+                    "wpctl",
+                    &[code],
+                    3,
+                    DEFAULT_KILL_AFTER_SECS,
+                    TimeoutExecOpts::default(),
+                    Some(&raw_path),
+                )
+            })
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut, "code={code}");
+        }
+
+        let err = retry_etxtbsy(|| {
+            run_capture_timeout_opts_with_path(
                 "wpctl",
-                &[code],
+                &["fail"],
                 3,
                 DEFAULT_KILL_AFTER_SECS,
                 TimeoutExecOpts::default(),
                 Some(&raw_path),
             )
-            .unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::TimedOut, "code={code}");
-        }
-
-        let err = run_capture_timeout_opts_with_path(
-            "wpctl",
-            &["fail"],
-            3,
-            DEFAULT_KILL_AFTER_SECS,
-            TimeoutExecOpts::default(),
-            Some(&raw_path),
-        )
+        })
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Other);
         assert!(err.to_string().contains("err"));
@@ -435,15 +457,16 @@ mod tests {
         make_exec(&fake_timeout, "#!/bin/sh\nshift 3\nexec \"$@\"\n");
         let stdin_path = tmp.path().join("input.txt");
         fs::write(&stdin_path, "payload").unwrap();
-        let stdin_file = File::open(&stdin_path).unwrap();
         let raw_path = OsString::from(tmp.path().display().to_string());
-        let opts = TimeoutExecOpts {
-            env_set: &[("FOO", "set_val"), ("BAR", "temp_val")],
-            env_remove: &["BAR"],
-            stdin_file: Some(stdin_file),
-        };
-        let out =
-            run_capture_timeout_opts_with_path("cargo", &[], 10, 5, opts, Some(&raw_path)).unwrap();
+        let out = retry_etxtbsy(|| {
+            let opts = TimeoutExecOpts {
+                env_set: &[("FOO", "set_val"), ("BAR", "temp_val")],
+                env_remove: &["BAR"],
+                stdin_file: Some(File::open(&stdin_path)?),
+            };
+            run_capture_timeout_opts_with_path("cargo", &[], 10, 5, opts, Some(&raw_path))
+        })
+        .unwrap();
         assert_eq!(out.trim(), "set_val|UNSET|payload");
         assert!(
             run_capture_timeout("git", &["--version"], 5)
