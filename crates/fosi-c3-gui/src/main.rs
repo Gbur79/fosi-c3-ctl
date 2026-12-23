@@ -699,10 +699,11 @@ fn handle_action(action: GuiAction, shared: &Arc<SharedSliderState>) -> String {
                 return "Profile error: missing XDG_CONFIG_HOME/HOME".into();
             };
             match load_profiles_at(&cfg_home).and_then(|mut f| {
-                rename_profile(&mut f, &old_name, &new_name)?;
-                save_profiles_at(&cfg_home, &f)
+                let clean_new = rename_profile(&mut f, &old_name, &new_name)?;
+                save_profiles_at(&cfg_home, &f)?;
+                Ok(clean_new)
             }) {
-                Ok(_) => format!("Renamed '{old_name}' -> '{}'", new_name.trim()),
+                Ok(clean_new) => format!("Renamed '{old_name}' -> '{clean_new}'"),
                 Err(e) => format!("Profile rename error: {e}"),
             }
         }
@@ -724,11 +725,15 @@ fn handle_action(action: GuiAction, shared: &Arc<SharedSliderState>) -> String {
             }
         }
         GuiAction::MusicHiFiMode => {
+            let Some(cfg_home) = resolve_config_home() else {
+                return "Music/Hi-Fi mode error: missing XDG_CONFIG_HOME/HOME".into();
+            };
             if shared.switch_busy.swap(true, Ordering::AcqRel) {
                 return "Mode switch already in progress...".into();
             }
             let msg = match apply_music_hifi_mode_at(
                 &runtime_dir(),
+                &cfg_home,
                 Path::new("/sys/class/hidraw"),
                 false,
             ) {

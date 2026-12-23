@@ -1135,8 +1135,18 @@ fn run_work_cmd(cmd: WorkCmd) {
             }
         }
         WorkCmd::MusicHiFiMode { _guard } => {
-            let res =
-                apply_music_hifi_mode_at(&runtime_dir(), Path::new("/sys/class/hidraw"), false);
+            let res = match resolve_config_home() {
+                Some(cfg_home) => apply_music_hifi_mode_at(
+                    &runtime_dir(),
+                    &cfg_home,
+                    Path::new("/sys/class/hidraw"),
+                    false,
+                ),
+                None => Err(fosi_c3_core::hid::HidError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "missing XDG_CONFIG_HOME/HOME",
+                ))),
+            };
             drop(_guard);
             match res {
                 Ok(out) => eprintln!("fosi-c3-tray: {}", out.message),

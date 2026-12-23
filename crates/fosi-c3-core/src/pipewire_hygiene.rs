@@ -824,10 +824,33 @@ pub fn write_comms_clarity_conf_for_profile_at(
     mic_hpf_hz: Option<u16>,
     dry_run: bool,
 ) -> io::Result<(PathBuf, Vec<String>)> {
+    write_comms_clarity_conf_for_profile_with_autoeq_at(
+        config_home,
+        headphone_query,
+        None,
+        with_compressor,
+        mic_mono,
+        mic_hpf_hz,
+        dry_run,
+    )
+}
+
+/// Builds and writes `61-fosi-c3-comms.conf` for a Comms Clarity Work/Call profile,
+/// optionally seeding Stage 1 with a pre-parsed offline AutoEQ/APO profile.
+/// Uses graceful fallback when LADSPA/LV2 compressor plugins are absent on the host.
+pub fn write_comms_clarity_conf_for_profile_with_autoeq_at(
+    config_home: &Path,
+    headphone_query: Option<&str>,
+    stage1_autoeq: Option<ApoFullProfile>,
+    with_compressor: bool,
+    mic_mono: bool,
+    mic_hpf_hz: Option<u16>,
+    dry_run: bool,
+) -> io::Result<(PathBuf, Vec<String>)> {
     let plugins = detect_audio_plugins();
     let req = CommsCascadeRequest {
         headphone_query: headphone_query.map(str::to_string),
-        stage1_autoeq: None,
+        stage1_autoeq,
         enable_stage2_comms_clarity: true,
         compressor: with_compressor.then(CompressorConfig::default),
     };
@@ -2130,6 +2153,7 @@ pub fn apply_profile_at(
 
 fn apply_music_hifi_mode_with<T, D, M>(
     lock_dir: &Path,
+    config_home: &Path,
     hidraw_root: &Path,
     allow_untested_fw: bool,
     deps: &mut D,
@@ -2147,6 +2171,8 @@ where
     }
 
     let left = outcome.fallbacks_left_muted.clone();
+    let removed_comms = remove_pw_comms_clarity_conf_at(config_home, false)
+        .map_err(|e| wrap_post_switch_err("Music / Hi-Fi Mode", &left, HidError::Io(e)))?;
     let res = (|| -> Result<DeviceStatus, HidError> {
         let mut client = deps.open_client(hidraw_root)?;
         client.set_gain(GainMode::Low, allow_untested_fw)?;
@@ -2155,17 +2181,24 @@ where
     })();
     outcome.status = res.map_err(|e| wrap_post_switch_err("Music / Hi-Fi Mode", &left, e))?;
     let _ = deps.write_stamp(lock_dir, "mode-music");
+    let comms_note = if removed_comms.is_some() {
+        " | removed 61-fosi-c3-comms.conf"
+    } else {
+        ""
+    };
     outcome.message = format!(
-        "Music / Hi-Fi Mode active (UAC 2.0, Low Gain, EQ OFF){}",
+        "Music / Hi-Fi Mode active (UAC 2.0, Low Gain, EQ OFF){comms_note}{}",
         format_muted_suffix(&outcome.fallbacks_left_muted, " | ")
     );
     Ok(outcome)
 }
 
 /// 1-click **Music / Hi-Fi Mode** (single `RuntimeLock`):
-/// switches safely to UAC 2.0, sets Low Gain, disables HW EQ (preserves user presets).
+/// switches safely to UAC 2.0, removes any active `61-fosi-c3-comms.conf`,
+/// sets Low Gain, and disables HW EQ (preserves user presets).
 pub fn apply_music_hifi_mode_at(
     lock_dir: &Path,
+    config_home: &Path,
     hidraw_root: &Path,
     allow_untested_fw: bool,
 ) -> Result<SwitchUacOutcome, HidError> {
@@ -2173,6 +2206,7 @@ pub fn apply_music_hifi_mode_at(
     let mut deps = RealSwitchDeps;
     apply_music_hifi_mode_with(
         lock_dir,
+        config_home,
         hidraw_root,
         allow_untested_fw,
         &mut deps,
@@ -2978,12 +3012,20 @@ mod tests {
             None,
         )));
         // Fail unmute on restore so fallbacks_left_muted = [51]
-        let err = apply_music_hifi_mode_with(lock_dir, hd, false, &mut deps_m, |_, m| {
-            if !m {
-                return Err(io::Error::other("still muted"));
-            }
-            Ok(())
-        })
+        let music_cfg = tempfile::tempdir().unwrap();
+        let err = apply_music_hifi_mode_with(
+            lock_dir,
+            music_cfg.path(),
+            hd,
+            false,
+            &mut deps_m,
+            |_, m| {
+                if !m {
+                    return Err(io::Error::other("still muted"));
+                }
+                Ok(())
+            },
+        )
         .unwrap_err();
         assert_eq!(deps_m.stamps, vec!["uac"]);
         assert!(err.to_string().contains("wpctl set-mute 51 0"));
@@ -3490,7 +3532,11 @@ mod tests {
             .is_err()
         );
         assert!(apply_work_call_mode_at(lock_dir.path(), hidraw_dir.path(), false).is_err());
-        assert!(apply_music_hifi_mode_at(lock_dir.path(), hidraw_dir.path(), false).is_err());
+        let cfg_dir = tempfile::tempdir().unwrap();
+        assert!(
+            apply_music_hifi_mode_at(lock_dir.path(), cfg_dir.path(), hidraw_dir.path(), false)
+                .is_err()
+        );
     }
 
     #[test]
@@ -4287,5 +4333,155 @@ mod tests {
                 .iter()
                 .any(|w| w[2] == Cmd::SetFpsModuleEnable as u8 && w[3] == 0)
         );
+    }
+
+    #[test]
+    fn music_hifi_mode_removes_comms_conf_and_wraps_removal_error() {
+        let lock_dir = tempfile::tempdir().unwrap();
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let hidraw = tempfile::tempdir().unwrap();
+        let conf = comms_clarity_conf_path_at(cfg_dir.path());
+        std::fs::create_dir_all(conf.parent().unwrap()).unwrap();
+        std::fs::write(&conf, "# stale comms\n").unwrap();
+
+        let mk_music_deps = |uac_is_1: bool, left_muted: bool| {
+            let mut deps = FakeDeps::new();
+            if uac_is_1 {
+                let c_sw1 = C3Client::new(ScriptedTransport::new(vec![
+                    mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+                    mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(true)),
+                    mk_reply(Cmd::SetUacMode, &[0]),
+                ]));
+                let mut r2 = vec![mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(false))];
+                r2.extend(mk_status_replies(false, GameMode::Off, 4, 8));
+                let c_sw2 = C3Client::new(ScriptedTransport::new(r2));
+                deps.clients.push_back(Ok(c_sw1));
+                deps.clients.push_back(Ok(c_sw2));
+                deps.pw_queue.push_back(Ok(mk_pw_snap(
+                    vec![
+                        sink(51, "HDMI", true, false),
+                        sink(85, "Fosi Audio C3", false, false),
+                    ],
+                    Some(85),
+                    false,
+                    None,
+                )));
+                deps.pw_queue.push_back(Ok(mk_pw_snap(
+                    vec![
+                        sink(51, "HDMI", true, true),
+                        sink(85, "Fosi Audio C3", false, false),
+                    ],
+                    Some(85),
+                    false,
+                    None,
+                )));
+                deps.pw_queue.push_back(Ok(mk_pw_snap(
+                    vec![
+                        sink(51, "HDMI", false, true),
+                        sink(85, "Fosi Audio C3", true, false),
+                    ],
+                    Some(85),
+                    true,
+                    None,
+                )));
+            } else {
+                let mut r_pre = vec![
+                    mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+                    mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(false)),
+                ];
+                r_pre.extend(mk_status_replies(false, GameMode::Off, 4, 8));
+                deps.clients
+                    .push_back(Ok(C3Client::new(ScriptedTransport::new(r_pre))));
+                deps.pw_queue.push_back(Ok(mk_pw_snap(
+                    vec![sink(85, "Fosi Audio C3", true, false)],
+                    Some(85),
+                    true,
+                    None,
+                )));
+            }
+            if !left_muted {
+                let mut replies = vec![
+                    mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+                    mk_reply(Cmd::SetGainMode, &[0x00]),
+                    mk_reply(Cmd::SetEqEnable, &[0x00]),
+                ];
+                replies.extend(mk_status_replies(false, GameMode::Off, 4, 8));
+                deps.clients
+                    .push_back(Ok(C3Client::new(ScriptedTransport::new(replies))));
+            }
+            deps
+        };
+
+        // 1. Removes 61-fosi-c3-comms.conf and reports removal in outcome.message.
+        let mut deps_ok = mk_music_deps(false, false);
+        let out = apply_music_hifi_mode_with(
+            lock_dir.path(),
+            cfg_dir.path(),
+            hidraw.path(),
+            false,
+            &mut deps_ok,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert!(!conf.exists());
+        assert!(out.message.contains("removed 61-fosi-c3-comms.conf"));
+        assert_eq!(deps_ok.stamps, vec!["mode-music"]);
+
+        // 2. When no comms conf exists, message omits the removal note.
+        let mut deps_clean = mk_music_deps(false, false);
+        let out_clean = apply_music_hifi_mode_with(
+            lock_dir.path(),
+            cfg_dir.path(),
+            hidraw.path(),
+            false,
+            &mut deps_clean,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert!(!out_clean.message.contains("removed 61-fosi-c3-comms.conf"));
+
+        // 3. Removal error post-switch wraps via wrap_post_switch_err (preserving wpctl hint).
+        let bad_cfg = tempfile::tempdir().unwrap();
+        std::fs::write(bad_cfg.path().join("pipewire"), b"not-a-dir").unwrap();
+        let mut deps_err = mk_music_deps(true, true);
+        let err = apply_music_hifi_mode_with(
+            lock_dir.path(),
+            bad_cfg.path(),
+            hidraw.path(),
+            false,
+            &mut deps_err,
+            |_, m| {
+                if !m {
+                    return Err(io::Error::other("still muted"));
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, HidError::GuardedSwitchFailed { .. }));
+        assert!(err.to_string().contains("Music / Hi-Fi Mode"));
+        assert!(err.to_string().contains("wpctl set-mute 51 0"));
+        assert_eq!(deps_err.stamps, vec!["uac"]);
+    }
+
+    #[test]
+    fn write_comms_clarity_conf_with_autoeq_injects_stage1() {
+        let autoeq =
+            parse_apo_full("Preamp: -2.0 dB\nFilter 1: ON PK Fc 4200 Hz Gain 2.5 dB Q 1.5\n")
+                .unwrap();
+        let out_cfg = tempfile::tempdir().unwrap();
+        let (written, _warns) = write_comms_clarity_conf_for_profile_with_autoeq_at(
+            out_cfg.path(),
+            None,
+            Some(autoeq),
+            false,
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+        let body = std::fs::read_to_string(&written).unwrap();
+        assert!(body.contains("AutoEQ + Comms Clarity"));
+        assert!(body.contains("4200"));
     }
 }

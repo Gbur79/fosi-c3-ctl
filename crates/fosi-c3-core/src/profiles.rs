@@ -302,7 +302,12 @@ pub fn upsert_profile(file: &mut ProfilesFile, mut profile: LocalProfile) -> io:
 }
 
 /// Renames a profile (case-insensitive source lookup; rejects collision with another profile).
-pub fn rename_profile(file: &mut ProfilesFile, old_name: &str, new_name: &str) -> io::Result<()> {
+/// Returns the sanitized name actually persisted to `profiles.toml`.
+pub fn rename_profile(
+    file: &mut ProfilesFile,
+    old_name: &str,
+    new_name: &str,
+) -> io::Result<String> {
     let clean_new = sanitize_profile_name(new_name)?;
     let Some(idx) = file
         .profiles
@@ -325,8 +330,8 @@ pub fn rename_profile(file: &mut ProfilesFile, old_name: &str, new_name: &str) -
             format!("profile '{clean_new}' already exists"),
         ));
     }
-    file.profiles[idx].name = clean_new;
-    Ok(())
+    file.profiles[idx].name = clean_new.clone();
+    Ok(clean_new)
 }
 
 /// Deletes a profile by case-insensitive name; returns `true` if removed.
@@ -643,10 +648,14 @@ mod tests {
                 .ai_nr
         );
 
-        // Rename & collision check.
+        // Rename & collision check (returns exact sanitized name).
         assert!(rename_profile(&mut store, "Music Hi-Fi", "work-call (mmx 330 pro)").is_err());
         assert!(rename_profile(&mut store, "missing", "New").is_err());
-        rename_profile(&mut store, "Music Hi-Fi", "Evening Music").unwrap();
+        let saved_name = rename_profile(&mut store, "Music Hi-Fi", "  Evening/Music\t ").unwrap();
+        assert_eq!(saved_name, "EveningMusic");
+        assert!(find_profile(&store, "EveningMusic").is_some());
+        let saved_name = rename_profile(&mut store, "EveningMusic", "Evening Music").unwrap();
+        assert_eq!(saved_name, "Evening Music");
         assert!(find_profile(&store, "Evening Music").is_some());
 
         // Atomic save with 0o600 permissions + TOML roundtrip.

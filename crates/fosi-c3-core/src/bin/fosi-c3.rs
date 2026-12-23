@@ -2,22 +2,22 @@ use fosi_c3_core::audio::{probe_alsa_c3, probe_pipewire, resolve_config_home, re
 use fosi_c3_core::doctor::{DoctorInput, Severity, evaluate_doctor, udev_rule_exists};
 use fosi_c3_core::hid::{
     C3Client, HidError, LinuxHidTransport, ProbeOutcome, RuntimeLock, Transport, check_not_root,
-    current_euid, discover_devices_at, probe_holders_and_status_checked, runtime_dir,
+    current_euid, discover_devices_at, probe_holders_and_status_checked, read_bounded, runtime_dir,
     select_single_device, write_stamp_atomic,
 };
 use fosi_c3_core::mic::{
     analyze_pcm_s16le_stereo, playback_s16le_stereo_ram, record_s16le_stereo_ram,
 };
 use fosi_c3_core::peq::{
-    detect_audio_plugins, format_apo, parse_apo_full, parse_apo_hw, safe_hardware_preamp_db,
-    safe_import_preamp_db, worst_case_peak_boost_db,
+    ApoFullProfile, detect_audio_plugins, format_apo, parse_apo_full, parse_apo_hw,
+    safe_hardware_preamp_db, safe_import_preamp_db, worst_case_peak_boost_db,
 };
 use fosi_c3_core::pipewire_hygiene::{
     WorkModeOptions, apply_music_hifi_mode_at, apply_profile_at, apply_work_call_mode_opts_at,
     apply_work_call_mode_with_snapshot_at, enable_fosi_duplex_profile, preview_uac_switch_at,
     remove_pw_hybrid_peq_conf, restore_work_snapshot_with_comms_cleanup_at,
     set_game_mode_locked_at, stage_pipewire_unity, switch_uac_mode_safe_at, tune_pw_allowed_rates,
-    write_comms_clarity_conf_for_profile_at, write_pw_hybrid_peq_conf,
+    write_comms_clarity_conf_for_profile_with_autoeq_at, write_pw_hybrid_peq_conf,
 };
 use fosi_c3_core::profiles::{
     LocalProfile, ProfileEqMode, ProfileUacMode, capture_profile_from_status, delete_profile,
@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_AUTOEQ_BYTES: u64 = 65_536;
 const UDEV_RULE_PATH: &str = "/etc/udev/rules.d/65-fosi-c3-uaccess.rules";
 
 struct GlobalFlags {
@@ -124,7 +125,7 @@ fn format_help_text() -> String {
          \x20 game [off|fps|spatial]         Get or set gaming DSP mode (mutually exclusive with EQ)\n\
          \x20 uac                            Show current UAC mode & mic availability\n\
          \x20 uac set <1|2> [--dry-run]      Safe UAC 1.0/2.0 switch (NO-HDMI-BLAST-001 guard)\n\
-         \x20 mode <work [--snapshot] [--comms-clarity] [--monitor|--no-monitor] [--drc 0..4]|restore|music>\n\
+         \x20 mode <work [--snapshot] [--comms-clarity [--autoeq <file.txt>]] [--monitor|--no-monitor] [--drc 0..4]|restore|music>\n\
          \x20                                1-click Work/Call, Restore Previous, or Music/Hi-Fi mode\n\
          \x20 profile <list|add|save|apply|rename|delete>  Manage ~/.config/fosi-c3/profiles.toml\n\
          \x20 nr [on|off|toggle]             AI Noise Reduction (FW 193/194, UAC 1.0 only)\n\
@@ -527,11 +528,18 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 opts,
                 snapshot,
                 comms_clarity,
+                autoeq,
             } => {
+                let stage1_autoeq = autoeq.as_deref().map(load_autoeq_profile).transpose()?;
+                let autoeq_filters = stage1_autoeq.as_ref().map(|p| p.filters.len());
+                let autoeq_preamp_db = stage1_autoeq.as_ref().and_then(|p| p.preamp_db);
                 if flags.dry_run {
-                    let msg = format!(
-                        "DRY-RUN: mode work (snapshot={snapshot}, comms_clarity={comms_clarity}, monitor={:?}, drc={:?})",
-                        opts.monitor, opts.drc_level
+                    let msg = format_work_dry_run_msg(
+                        snapshot,
+                        comms_clarity,
+                        opts,
+                        autoeq.as_deref(),
+                        stage1_autoeq.as_ref(),
                     );
                     if flags.json {
                         println!(
@@ -541,6 +549,9 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                                 "action": "mode_work",
                                 "snapshot": snapshot,
                                 "comms_clarity": comms_clarity,
+                                "autoeq_file": autoeq.as_ref().map(|p| p.display().to_string()),
+                                "autoeq_filters": autoeq_filters,
+                                "autoeq_preamp_db": autoeq_preamp_db,
                                 "message": msg,
                             }))?
                         );
@@ -582,14 +593,18 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     client.set_eq_enabled(false, flags.allow_untested_fw)?;
                     drop(client);
                     let defaults = mmx_330_pro_work_profile();
-                    let (conf_path, warns) = write_comms_clarity_conf_for_profile_at(
+                    let (conf_path, warns) = write_comms_clarity_conf_for_profile_with_autoeq_at(
                         &cfg_home,
                         None,
+                        stage1_autoeq,
                         defaults.comms_compressor,
                         defaults.mic_mono,
                         defaults.mic_hpf_hz,
                         false,
                     )?;
+                    if let (Some(p), Some(n)) = (autoeq.as_deref(), autoeq_filters) {
+                        extra_notes.push(format!("autoeq {} ({n} filters)", p.display()));
+                    }
                     extra_notes.push(format!("wrote {}", conf_path.display()));
                     extra_notes.extend(warns);
                 }
@@ -605,6 +620,9 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                             "action": "mode_work",
                             "switched": out.switched,
                             "fallbacks_left_muted": out.fallbacks_left_muted,
+                            "autoeq_file": autoeq.as_ref().map(|p| p.display().to_string()),
+                            "autoeq_filters": autoeq_filters,
+                            "autoeq_preamp_db": autoeq_preamp_db,
                             "message": full_msg,
                         }))?
                     );
@@ -664,7 +682,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             ModeAction::Music => {
                 if flags.dry_run {
-                    let msg = "DRY-RUN: mode music (UAC 2.0, Low Gain, HW EQ OFF)";
+                    let msg = "DRY-RUN: mode music (UAC 2.0, Low Gain, HW EQ OFF; removes 61-fosi-c3-comms.conf if present)";
                     if flags.json {
                         println!(
                             "{}",
@@ -679,8 +697,11 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     return Ok(());
                 }
+                let cfg_home = resolve_config_home()
+                    .ok_or("no absolute XDG_CONFIG_HOME/HOME for 61-fosi-c3-comms.conf")?;
                 let out = apply_music_hifi_mode_at(
                     &runtime_dir(),
+                    &cfg_home,
                     Path::new("/sys/class/hidraw"),
                     flags.allow_untested_fw,
                 )?;
@@ -981,11 +1002,59 @@ fn parse_input_source(raw: &str) -> Result<InputSource, String> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct WorkCliArgs {
     opts: WorkModeOptions,
     snapshot: bool,
     comms_clarity: bool,
+    autoeq: Option<PathBuf>,
+}
+
+fn load_autoeq_profile(path: &Path) -> Result<ApoFullProfile, String> {
+    let raw = read_bounded(path, MAX_AUTOEQ_BYTES + 1)
+        .map_err(|e| format!("failed to read --autoeq '{}': {e}", path.display()))?;
+    if raw.len() as u64 > MAX_AUTOEQ_BYTES {
+        return Err(format!(
+            "--autoeq '{}' exceeds max size ({MAX_AUTOEQ_BYTES} bytes)",
+            path.display()
+        ));
+    }
+    let prof =
+        parse_apo_full(&raw).map_err(|e| format!("invalid --autoeq '{}': {e}", path.display()))?;
+    if prof.filters.is_empty() {
+        return Err(format!(
+            "invalid --autoeq '{}': no active filters found",
+            path.display()
+        ));
+    }
+    Ok(prof)
+}
+
+fn format_work_dry_run_msg(
+    snapshot: bool,
+    comms_clarity: bool,
+    opts: WorkModeOptions,
+    autoeq_path: Option<&Path>,
+    stage1_autoeq: Option<&ApoFullProfile>,
+) -> String {
+    let autoeq_note = match (autoeq_path, stage1_autoeq) {
+        (Some(path), Some(prof)) => {
+            let preamp = prof
+                .preamp_db
+                .map(|v| format!("{v:.2} dB"))
+                .unwrap_or_else(|| "auto".to_string());
+            format!(
+                ", autoeq={} [{} filters, preamp {preamp}]",
+                path.display(),
+                prof.filters.len()
+            )
+        }
+        _ => String::new(),
+    };
+    format!(
+        "DRY-RUN: mode work (snapshot={snapshot}, comms_clarity={comms_clarity}, monitor={:?}, drc={:?}{autoeq_note})",
+        opts.monitor, opts.drc_level
+    )
 }
 
 fn parse_work_mode_args_ext(args: &[String]) -> Result<WorkCliArgs, String> {
@@ -993,6 +1062,7 @@ fn parse_work_mode_args_ext(args: &[String]) -> Result<WorkCliArgs, String> {
         opts: WorkModeOptions::default(),
         snapshot: false,
         comms_clarity: false,
+        autoeq: None,
     };
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -1001,6 +1071,13 @@ fn parse_work_mode_args_ext(args: &[String]) -> Result<WorkCliArgs, String> {
             "--no-monitor" => parsed.opts.monitor = Some(false),
             "--snapshot" => parsed.snapshot = true,
             "--comms-clarity" => parsed.comms_clarity = true,
+            "--autoeq" => {
+                let val = it.next().ok_or("missing path for --autoeq <file.txt>")?;
+                if val.trim().is_empty() {
+                    return Err("empty path for --autoeq <file.txt>".to_string());
+                }
+                parsed.autoeq = Some(PathBuf::from(val));
+            }
             "--drc" => {
                 let val = it.next().ok_or("missing level for --drc (expected 0..4)")?;
                 let lvl: u8 = val
@@ -1013,10 +1090,13 @@ fn parse_work_mode_args_ext(args: &[String]) -> Result<WorkCliArgs, String> {
             }
             other => {
                 return Err(format!(
-                    "unknown mode work option '{other}' (--snapshot|--comms-clarity|--monitor|--no-monitor|--drc <0..4>)"
+                    "unknown mode work option '{other}' (--snapshot|--comms-clarity|--autoeq <file.txt>|--monitor|--no-monitor|--drc <0..4>)"
                 ));
             }
         }
+    }
+    if parsed.autoeq.is_some() && !parsed.comms_clarity {
+        return Err("--autoeq requires --comms-clarity".to_string());
     }
     Ok(parsed)
 }
@@ -1026,12 +1106,13 @@ fn parse_work_mode_args(args: &[String]) -> Result<WorkModeOptions, String> {
     Ok(parse_work_mode_args_ext(args)?.opts)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ModeAction {
     Work {
         opts: WorkModeOptions,
         snapshot: bool,
         comms_clarity: bool,
+        autoeq: Option<PathBuf>,
     },
     Restore,
     Music,
@@ -1045,12 +1126,13 @@ fn parse_mode_action(args: &[String]) -> Result<ModeAction, String> {
                 opts: w.opts,
                 snapshot: w.snapshot,
                 comms_clarity: w.comms_clarity,
+                autoeq: w.autoeq,
             })
         }
         Some("restore") => Ok(ModeAction::Restore),
         Some("music" | "hifi" | "hi-fi") => Ok(ModeAction::Music),
         _ => Err(
-            "usage: fosi-c3 mode <work [--snapshot] [--comms-clarity] [--monitor|--no-monitor] [--drc 0..4]|restore|music>"
+            "usage: fosi-c3 mode <work [--snapshot] [--comms-clarity [--autoeq <file.txt>]] [--monitor|--no-monitor] [--drc 0..4]|restore|music>"
                 .into(),
         ),
     }
@@ -1229,7 +1311,8 @@ fn handle_profile_cmd_at(
             let new_name = rest
                 .get(2)
                 .ok_or("usage: fosi-c3 profile rename <old> <new>")?;
-            rename_profile(&mut file, old_name, new_name).map_err(|e| e.to_string())?;
+            let clean_new =
+                rename_profile(&mut file, old_name, new_name).map_err(|e| e.to_string())?;
             if !dry_run {
                 save_profiles_at(cfg_home, &file).map_err(|e| e.to_string())?;
             }
@@ -1238,7 +1321,7 @@ fn handle_profile_cmd_at(
                     "dry_run": dry_run,
                     "action": "rename",
                     "old": old_name,
-                    "new": new_name,
+                    "new": clean_new,
                 }))
                 .map_err(|e| e.to_string())
             } else {
@@ -1247,7 +1330,7 @@ fn handle_profile_cmd_at(
                 } else {
                     "Renamed"
                 };
-                Ok(format!("{prefix} '{old_name}' -> '{new_name}'"))
+                Ok(format!("{prefix} '{old_name}' -> '{clean_new}'"))
             }
         }
         Some("delete" | "rm") => {
@@ -2058,14 +2141,21 @@ mod tests {
         assert!(parse_work_mode_args(&args(&["--bad"])).is_err());
 
         let help = format_help_text();
-        assert!(help.contains("monitor") && help.contains("drc") && help.contains("fps-eq"));
+        assert!(
+            help.contains("monitor")
+                && help.contains("drc")
+                && help.contains("fps-eq")
+                && help.contains("--autoeq")
+        );
 
         assert_eq!(
             parse_mode_action(&args(&[
                 "work",
                 "--monitor",
                 "--snapshot",
-                "--comms-clarity"
+                "--comms-clarity",
+                "--autoeq",
+                "/tmp/mmx.txt"
             ]))
             .unwrap(),
             ModeAction::Work {
@@ -2075,16 +2165,84 @@ mod tests {
                 },
                 snapshot: true,
                 comms_clarity: true,
+                autoeq: Some(PathBuf::from("/tmp/mmx.txt")),
             }
         );
+        // Flag order independence: --autoeq before --comms-clarity succeeds.
+        assert!(
+            parse_mode_action(&args(&[
+                "work",
+                "--autoeq",
+                "/tmp/mmx.txt",
+                "--comms-clarity",
+            ]))
+            .is_ok()
+        );
+        // Fail-closed: --autoeq without --comms-clarity, missing path, empty path.
+        assert!(parse_mode_action(&args(&["work", "--autoeq", "/tmp/mmx.txt"])).is_err());
+        assert!(parse_mode_action(&args(&["work", "--comms-clarity", "--autoeq"])).is_err());
+        assert!(parse_mode_action(&args(&["work", "--comms-clarity", "--autoeq", "  "])).is_err());
         assert_eq!(
             parse_mode_action(&args(&["call"])).unwrap(),
             ModeAction::Work {
                 opts: WorkModeOptions::default(),
                 snapshot: false,
                 comms_clarity: false,
+                autoeq: None,
             }
         );
+
+        // load_autoeq_profile boundaries & dry-run formatting.
+        let tmp_ae = tempfile::tempdir().unwrap();
+        let ae_valid = tmp_ae.path().join("valid.txt");
+        let base_apo = "Preamp: -3.5 dB\nFilter 1: ON PK Fc 2500 Hz Gain 2.0 dB Q 1.4\n";
+        std::fs::write(&ae_valid, base_apo).unwrap();
+        let loaded = load_autoeq_profile(&ae_valid).unwrap();
+        assert_eq!(loaded.filters.len(), 1);
+        assert_eq!(loaded.preamp_db, Some(-3.5));
+        let dry_msg = format_work_dry_run_msg(
+            true,
+            true,
+            WorkModeOptions::default(),
+            Some(&ae_valid),
+            Some(&loaded),
+        );
+        assert!(dry_msg.contains("1 filters") && dry_msg.contains("-3.50 dB"));
+        let ae_no_pre = tmp_ae.path().join("no_pre.txt");
+        std::fs::write(
+            &ae_no_pre,
+            "Filter 1: ON PK Fc 1000 Hz Gain -1.5 dB Q 1.0\n",
+        )
+        .unwrap();
+        let loaded_no_pre = load_autoeq_profile(&ae_no_pre).unwrap();
+        let dry_no_pre = format_work_dry_run_msg(
+            false,
+            true,
+            WorkModeOptions::default(),
+            Some(&ae_no_pre),
+            Some(&loaded_no_pre),
+        );
+        assert!(dry_no_pre.contains("preamp auto"));
+        let dry_plain =
+            format_work_dry_run_msg(false, false, WorkModeOptions::default(), None, None);
+        assert!(!dry_plain.contains("autoeq="));
+
+        // Missing, empty/comment-only, invalid filter, exact cap vs cap+1 (padded AFTER valid APO).
+        assert!(load_autoeq_profile(&tmp_ae.path().join("missing.txt")).is_err());
+        let ae_empty = tmp_ae.path().join("empty.txt");
+        std::fs::write(&ae_empty, "# only comments\n\n").unwrap();
+        assert!(load_autoeq_profile(&ae_empty).is_err());
+        let ae_bad = tmp_ae.path().join("bad.txt");
+        std::fs::write(&ae_bad, "Filter 1: MAYBE PK Fc 100 Hz Gain 1 dB Q 1\n").unwrap();
+        assert!(load_autoeq_profile(&ae_bad).is_err());
+        let ae_exact = tmp_ae.path().join("exact.txt");
+        let pad_exact = " ".repeat(MAX_AUTOEQ_BYTES as usize - base_apo.len());
+        std::fs::write(&ae_exact, format!("{base_apo}{pad_exact}")).unwrap();
+        assert!(load_autoeq_profile(&ae_exact).is_ok());
+        let ae_over = tmp_ae.path().join("over.txt");
+        let pad_over = " ".repeat(MAX_AUTOEQ_BYTES as usize - base_apo.len() + 1);
+        std::fs::write(&ae_over, format!("{base_apo}{pad_over}")).unwrap();
+        assert!(load_autoeq_profile(&ae_over).is_err());
         assert_eq!(
             parse_mode_action(&args(&["restore"])).unwrap(),
             ModeAction::Restore
@@ -2128,9 +2286,26 @@ mod tests {
                 .unwrap()
                 .contains("\"Work MMX\"")
         );
+        let renamed_txt = handle_profile_cmd_at(
+            &args(&["rename", "Work MMX", "  Calls/Desk\t"]),
+            tmp_cfg.path(),
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(renamed_txt.contains("'CallsDesk'"));
+        let renamed_json = handle_profile_cmd_at(
+            &args(&["rename", "CallsDesk", "  Calls/Main "]),
+            tmp_cfg.path(),
+            true,
+            true,
+        )
+        .unwrap();
+        let renamed_val: serde_json::Value = serde_json::from_str(&renamed_json).unwrap();
+        assert_eq!(renamed_val["new"], "CallsMain");
         assert!(
             handle_profile_cmd_at(
-                &args(&["rename", "Work MMX", "Calls"]),
+                &args(&["rename", "CallsDesk", "Calls"]),
                 tmp_cfg.path(),
                 false,
                 true
@@ -2139,7 +2314,7 @@ mod tests {
             .contains("DRY-RUN")
         );
         handle_profile_cmd_at(
-            &args(&["rename", "Work MMX", "Calls"]),
+            &args(&["rename", "CallsDesk", "Calls"]),
             tmp_cfg.path(),
             false,
             false,

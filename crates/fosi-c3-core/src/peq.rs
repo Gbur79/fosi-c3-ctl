@@ -830,24 +830,29 @@ pub fn collect_plugin_search_dirs(
     dirs
 }
 
-/// Probes standard Linux LADSPA/LV2 plugin directories (Arch, Fedora/RHEL, Debian/Ubuntu)
+const DEFAULT_LADSPA_DIRS: [&str; 5] = [
+    "/usr/lib/ladspa",
+    "/usr/lib64/ladspa",
+    "/usr/lib/x86_64-linux-gnu/ladspa",
+    "/usr/lib/aarch64-linux-gnu/ladspa",
+    "/usr/local/lib/ladspa",
+];
+const DEFAULT_LV2_DIRS: [&str; 5] = [
+    "/usr/lib/lv2",
+    "/usr/lib64/lv2",
+    "/usr/lib/x86_64-linux-gnu/lv2",
+    "/usr/lib/aarch64-linux-gnu/lv2",
+    "/usr/local/lib/lv2",
+];
+
+/// Probes standard Linux LADSPA/LV2 plugin directories (Arch, Fedora/RHEL, Debian/Ubuntu x86_64 & ARM64)
 /// plus `LADSPA_PATH` / `LV2_PATH` env overrides (read-only, absolute paths only).
 pub fn detect_audio_plugins_with_env(
     ladspa_env: Option<&std::ffi::OsStr>,
     lv2_env: Option<&std::ffi::OsStr>,
 ) -> AudioPluginAvailability {
-    let ladspa_defaults = [
-        Path::new("/usr/lib/ladspa"),
-        Path::new("/usr/lib64/ladspa"),
-        Path::new("/usr/lib/x86_64-linux-gnu/ladspa"),
-        Path::new("/usr/local/lib/ladspa"),
-    ];
-    let lv2_defaults = [
-        Path::new("/usr/lib/lv2"),
-        Path::new("/usr/lib64/lv2"),
-        Path::new("/usr/lib/x86_64-linux-gnu/lv2"),
-        Path::new("/usr/local/lib/lv2"),
-    ];
+    let ladspa_defaults = DEFAULT_LADSPA_DIRS.map(Path::new);
+    let lv2_defaults = DEFAULT_LV2_DIRS.map(Path::new);
     let ladspa_bufs = collect_plugin_search_dirs(&ladspa_defaults, ladspa_env);
     let lv2_bufs = collect_plugin_search_dirs(&lv2_defaults, lv2_env);
     let ladspa_refs: Vec<&Path> = ladspa_bufs
@@ -1342,5 +1347,9 @@ Filter 3: ON PK Fc 3300 Hz Gain 3.5 dB Q 1.8\n";
         );
         assert!(found.has_lsp_compressor);
         assert!(found.has_swh_compressor);
+        assert!(DEFAULT_LADSPA_DIRS.contains(&"/usr/lib/aarch64-linux-gnu/ladspa"));
+        assert!(DEFAULT_LV2_DIRS.contains(&"/usr/lib/aarch64-linux-gnu/lv2"));
+        assert!(DEFAULT_LADSPA_DIRS.contains(&"/usr/lib/x86_64-linux-gnu/ladspa"));
+        assert!(DEFAULT_LV2_DIRS.contains(&"/usr/lib/x86_64-linux-gnu/lv2"));
     }
 }

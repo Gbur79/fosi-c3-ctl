@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.3.1] - 2026-12-23
+### Added
+- **Offline AutoEQ for Comms Clarity (`fosi-c3-core`, CLI):** Added optional `--autoeq <file.txt>` to `fosi-c3 mode work --comms-clarity`, wired directly into `CommsCascadeRequest.stage1_autoeq` via `write_comms_clarity_conf_for_profile_with_autoeq_at` (100% offline, `read_bounded` `O_NOFOLLOW | O_NONBLOCK` + `65_536 B` cap, rejects missing/empty/comment-only/invalid APO files and `--autoeq` without `--comms-clarity` before any device/PipeWire mutation, full `--dry-run` & `--json` output).
+- **ARM64 Debian/Ubuntu Plugin Paths (`peq.rs`):** Added `/usr/lib/aarch64-linux-gnu/ladspa` and `/usr/lib/aarch64-linux-gnu/lv2` to `detect_audio_plugins_with_env` alongside `x86_64-linux-gnu`.
+- **Safe Uninstall Helper (`dev-tools/install-local.sh`):** Added exact-path `--uninstall` (`--dry-run`, `--restart`, preserves `~/.config/fosi-c3/` & `~/.local/state/fosi-c3/`).
+
+### Fixed & Hardened
+- **`mode music` Stale Filter Cleanup (`pipewire_hygiene.rs`, CLI, GUI, Tray):** `apply_music_hifi_mode_{at,with}` now accepts `config_home: &Path` and removes `61-fosi-c3-comms.conf` post-switch (preventing stale Comms Clarity filter-chains when switching directly from `mode work --comms-clarity` to `mode music`), reporting `" | removed 61-fosi-c3-comms.conf"` in `outcome.message` and wrapping removal errors via `wrap_post_switch_err` to preserve `wpctl set-mute` hints.
+- **Profile Rename Output Alignment (`profiles.rs`, CLI, GUI):** `rename_profile` now returns `io::Result<String>` with the exact sanitized name persisted to `profiles.toml` so CLI text/`--json` and the GUI banner always match disk state.
+- **Tooling Hardening (`dev-tools/`):** Hardened `install-local.sh`, `hid-capture.py`, `hid-probe.py` (strictly read-only, `167/168` blocked), `verify-rust.sh`, `lint-universalism.sh`, and `test-verify-rust.sh` (`BP-NEON-20261223-FOSI-DEVTOOLS`).
+
+### Audit Status
+- Audited & hardened: Session 1 tooling (`BP-NEON-20261223-FOSI-DEVTOOLS`) and Session 2 polish + offline `--autoeq` (`BP-NEON-20261223-FOSI-C3-S2`).
+- Pending audit: `update.rs` and remaining full `fosi-c3-gui` / `main.slint` audit.
+
 ## [0.3.0] - 2026-12-23
 ### Added
 - **Local Profiles (`fosi-c3-core`, CLI, GUI, Tray):** Added `~/.config/fosi-c3/profiles.toml` (`schema_version = 1`, atomic `O_NOFOLLOW` `0o600`, case-insensitive duplicate rejection, `MAX_PROFILES = 64`) and `~/.local/state/fosi-c3/work_snapshot.json` (`WorkCallSnapshot` capture/load/clear). Added CLI `profile list|add|save|apply|rename|delete` (`--json` & `--dry-run`), GUI Tab 2 Profile Manager (`New`, `Save Current`, `Apply`, `Rename`, `Delete`, conditional `Restore Previous`), and Tray `Profiles` submenu (with DBusMenu `_` escaping) + `Restore Previous`.
