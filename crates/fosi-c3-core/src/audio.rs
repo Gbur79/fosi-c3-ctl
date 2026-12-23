@@ -47,6 +47,8 @@ pub struct PipeWireSnapshot {
     pub fosi_source_volume: Option<f64>,
     pub fosi_source_muted: bool,
     pub has_user_peq_conf: bool,
+    #[serde(default)]
+    pub has_user_comms_conf: bool,
     pub has_user_rates_conf: bool,
 }
 
@@ -239,7 +241,7 @@ pub fn parse_wpctl_status_full(text: &str) -> ParsedWpctlStatus {
             } else {
                 line
             };
-            if rest.to_ascii_lowercase().contains("fosi") {
+            if is_fosi_hardware_source_name(rest) {
                 out.fosi_source_present = true;
                 if out.fosi_source_id.is_none()
                     && let Some((id_str, desc)) = rest.split_once('.')
@@ -283,6 +285,23 @@ pub fn is_fosi_hardware_sink_name(name: &str) -> bool {
     lower.contains("fosi") && !is_fosi_filter_chain_sink_name(name)
 }
 
+/// Returns `true` if a PipeWire source description or object name refers to a Fosi C3
+/// `filter-chain` virtual microphone source (e.g. `effect_output.fosi_c3_mic_mono`)
+/// rather than the physical hardware microphone (`alsa_input.usb-XMOS_Fosi_Audio_C3-*`).
+pub fn is_fosi_filter_chain_source_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("effect_output.fosi_c3_mic")
+        || lower.contains("fosi c3 mic")
+        || lower.contains("fosi c3 comms mic")
+}
+
+/// Returns `true` if a PipeWire source description or object name refers to the physical
+/// Fosi Audio C3 hardware microphone (excluding `filter-chain` mono hygiene sources).
+pub fn is_fosi_hardware_source_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("fosi") && !is_fosi_filter_chain_source_name(name)
+}
+
 /// Validates a PipeWire card/sink object name against safe ASCII identifier characters.
 pub fn is_safe_pw_object_name(name: &str) -> bool {
     !name.is_empty()
@@ -313,7 +332,7 @@ pub(crate) fn resolve_config_home_from(
 }
 
 /// Resolves the active user's absolute config directory per XDG Base Directory rules.
-pub(crate) fn resolve_config_home() -> Option<PathBuf> {
+pub fn resolve_config_home() -> Option<PathBuf> {
     resolve_config_home_from(
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
         std::env::var_os("HOME").as_deref(),
@@ -341,7 +360,7 @@ pub(crate) fn resolve_state_home_from(
 }
 
 /// Resolves the active user's absolute state directory per XDG Base Directory rules.
-pub(crate) fn resolve_state_home() -> Option<PathBuf> {
+pub fn resolve_state_home() -> Option<PathBuf> {
     resolve_state_home_from(
         std::env::var_os("XDG_STATE_HOME").as_deref(),
         std::env::var_os("HOME").as_deref(),
@@ -384,6 +403,25 @@ pub fn parse_fosi_pw_sink_name(pactl_sinks_short: &str) -> Option<String> {
         };
         if name.starts_with("alsa_output.")
             && is_fosi_hardware_sink_name(name)
+            && is_safe_pw_object_name(name)
+        {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+/// Extracts and validates the physical Fosi C3 hardware source object name from
+/// `pactl list sources short` (e.g. `alsa_input.usb-XMOS_Fosi_Audio_C3-00.*`),
+/// excluding `effect_output.fosi_c3_mic_mono` and `.monitor` pseudo-sources.
+pub fn parse_fosi_pw_source_name(pactl_sources_short: &str) -> Option<String> {
+    for line in pactl_sources_short.lines() {
+        let Some(name) = line.split_whitespace().nth(1) else {
+            continue;
+        };
+        if name.starts_with("alsa_input.")
+            && !name.ends_with(".monitor")
+            && is_fosi_hardware_source_name(name)
             && is_safe_pw_object_name(name)
         {
             return Some(name.to_string());
@@ -448,15 +486,16 @@ fn build_pipewire_snapshot(meta: &str, status: &str) -> PipeWireSnapshot {
     let default_sink_is_fosi = fosi_sink.is_some_and(|s| s.is_default);
 
     let cfg_dir = resolve_config_home();
-    let (has_user_peq_conf, has_user_rates_conf) = cfg_dir
+    let (has_user_peq_conf, has_user_comms_conf, has_user_rates_conf) = cfg_dir
         .map(|d| {
             let pw = d.join("pipewire/pipewire.conf.d");
             (
                 pw.join("60-fosi-c3-peq.conf").exists(),
+                pw.join("61-fosi-c3-comms.conf").exists(),
                 pw.join("50-fosi-c3-rates.conf").exists(),
             )
         })
-        .unwrap_or((false, false));
+        .unwrap_or((false, false, false));
 
     PipeWireSnapshot {
         clock_rate,
@@ -471,6 +510,7 @@ fn build_pipewire_snapshot(meta: &str, status: &str) -> PipeWireSnapshot {
         fosi_source_volume: parsed.fosi_source_volume,
         fosi_source_muted: parsed.fosi_source_muted,
         has_user_peq_conf,
+        has_user_comms_conf,
         has_user_rates_conf,
     }
 }
@@ -649,6 +689,52 @@ Audio
             "Fosi C3 Comms Clarity (MMX 330 PRO)"
         ));
         assert!(is_fosi_hardware_sink_name("Fosi Audio C3 Analog Stereo"));
+
+        assert!(is_fosi_filter_chain_source_name(
+            "effect_output.fosi_c3_mic_mono"
+        ));
+        assert!(is_fosi_filter_chain_source_name(
+            "Fosi C3 Mic Hygiene (Mono)"
+        ));
+        assert!(is_fosi_filter_chain_source_name("Fosi C3 Comms Mic (Mono)"));
+        assert!(!is_fosi_filter_chain_source_name(
+            "alsa_input.usb-XMOS_Fosi_Audio_C3-00.analog-stereo"
+        ));
+        assert!(!is_fosi_hardware_source_name(
+            "effect_output.fosi_c3_mic_mono"
+        ));
+        assert!(is_fosi_hardware_source_name(
+            "alsa_input.usb-XMOS_Fosi_Audio_C3-00.analog-stereo"
+        ));
+
+        let wp_with_virtual_mic = "\
+Audio
+ ├─ Sinks:
+ │      85. Fosi Audio C3 Analog Stereo [vol: 1.00]
+ ├─ Sources:
+ │  *   90. Fosi C3 Mic Hygiene (Mono) [vol: 1.00]
+ │      91. Fosi Audio C3 Analog Stereo [vol: 0.45 MUTED]
+ ├─ Filters:
+";
+        let parsed_vm = parse_wpctl_status_full(wp_with_virtual_mic);
+        assert!(parsed_vm.fosi_source_present);
+        assert_eq!(parsed_vm.fosi_source_id, Some(91));
+        assert_eq!(parsed_vm.fosi_source_volume, Some(0.45));
+        assert!(parsed_vm.fosi_source_muted);
+
+        let sources_short = "\
+90\teffect_output.fosi_c3_mic_mono\tPipeWire\tfloat32le 1ch 48000Hz\tRUNNING
+91\talsa_output.usb-XMOS_Fosi_Audio_C3-00.analog-stereo.monitor\tPipeWire\ts24le 2ch 48000Hz\tIDLE
+92\talsa_input.usb-XMOS_Fosi_Audio_C3-00.analog-stereo\tPipeWire\ts24le 2ch 48000Hz\tSUSPENDED
+";
+        assert_eq!(
+            parse_fosi_pw_source_name(sources_short).as_deref(),
+            Some("alsa_input.usb-XMOS_Fosi_Audio_C3-00.analog-stereo")
+        );
+        assert_eq!(
+            parse_fosi_pw_source_name("1\talsa_input.fosi;bad\tPipeWire\n"),
+            None
+        );
 
         let sinks_short = "\
 42\teffect_input.fosi_c3_peq\tPipeWire\tfloat32le 2ch 48000Hz\tRUNNING

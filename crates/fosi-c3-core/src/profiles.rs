@@ -368,6 +368,48 @@ pub fn mmx_330_pro_work_profile() -> LocalProfile {
     }
 }
 
+/// Builds a `LocalProfile` capturing the device's current live state (safe default for `profile save`).
+pub fn capture_profile_from_status(name: &str, status: &DeviceStatus) -> io::Result<LocalProfile> {
+    let clean_name = sanitize_profile_name(name)?;
+    let eq_mode = if status.eq_enabled {
+        ProfileEqMode::HwPreset
+    } else {
+        ProfileEqMode::Off
+    };
+    let eq_slot = if status.eq_enabled {
+        Some(status.active_preset.index)
+    } else {
+        None
+    };
+    let drc_level = match (status.fps_module_enable, status.fps_drc_mode) {
+        (Some(m), Some(lvl)) if m.drc && lvl <= MAX_PROFILE_DRC_LEVEL => Some(lvl),
+        _ => None,
+    };
+    let profile = LocalProfile {
+        name: clean_name,
+        uac_mode: if status.uac_mode.is_uac1() {
+            ProfileUacMode::Uac1
+        } else {
+            ProfileUacMode::Uac2
+        },
+        gain: status.gain,
+        eq_mode,
+        eq_slot,
+        headphone_model: None,
+        ai_nr: status.ns_process.unwrap_or(false),
+        monitor_opt_in: status.listen_switch.unwrap_or(false),
+        drc_level,
+        voice_mode: status.ns_voice_mode.unwrap_or(VoiceMode::Original),
+        game_mode: status.game_mode,
+        stepsense_preset: None,
+        comms_compressor: false,
+        mic_mono: false,
+        mic_hpf_hz: None,
+    };
+    validate_profile(&profile)?;
+    Ok(profile)
+}
+
 /// Builds a serializable pre-Work/Call snapshot from the active hardware status.
 pub fn capture_work_snapshot(status: &DeviceStatus, had_hybrid_peq_conf: bool) -> WorkCallSnapshot {
     WorkCallSnapshot {
@@ -710,5 +752,39 @@ mod tests {
             load_work_snapshot_at(state).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn capture_profile_from_status_maps_uac_eq_and_drc() {
+        let mut st = sample_device_status(true, GainMode::High, true, 5);
+        st.game_mode = GameMode::FpsStepSense;
+        st.ns_process = Some(true);
+        st.listen_switch = Some(false);
+        st.ns_voice_mode = Some(VoiceMode::Male);
+        st.fps_module_enable = Some(FpsModuleEnable {
+            drc: true,
+            fps: false,
+            eq: false,
+        });
+        st.fps_drc_mode = Some(3);
+
+        let p = capture_profile_from_status("  My/Gaming  ", &st).unwrap();
+        assert_eq!(p.name, "MyGaming");
+        assert_eq!(p.uac_mode, ProfileUacMode::Uac1);
+        assert_eq!(p.gain, GainMode::High);
+        assert_eq!(p.eq_mode, ProfileEqMode::HwPreset);
+        assert_eq!(p.eq_slot, Some(5));
+        assert!(p.ai_nr);
+        assert!(!p.monitor_opt_in);
+        assert_eq!(p.drc_level, Some(3));
+        assert_eq!(p.voice_mode, VoiceMode::Male);
+        assert_eq!(p.game_mode, GameMode::FpsStepSense);
+
+        let st_uac2 = sample_device_status(false, GainMode::Low, false, 0);
+        let p2 = capture_profile_from_status("Music", &st_uac2).unwrap();
+        assert_eq!(p2.uac_mode, ProfileUacMode::Uac2);
+        assert_eq!(p2.eq_mode, ProfileEqMode::Off);
+        assert_eq!(p2.eq_slot, None);
+        assert_eq!(p2.drc_level, None);
     }
 }

@@ -1,4 +1,4 @@
-use fosi_c3_core::audio::{probe_alsa_c3, probe_pipewire};
+use fosi_c3_core::audio::{probe_alsa_c3, probe_pipewire, resolve_config_home, resolve_state_home};
 use fosi_c3_core::doctor::{DoctorInput, Severity, evaluate_doctor, udev_rule_exists};
 use fosi_c3_core::hid::{
     C3Client, HidError, LinuxHidTransport, ProbeOutcome, RuntimeLock, Transport, check_not_root,
@@ -9,14 +9,20 @@ use fosi_c3_core::mic::{
     analyze_pcm_s16le_stereo, playback_s16le_stereo_ram, record_s16le_stereo_ram,
 };
 use fosi_c3_core::peq::{
-    format_apo, parse_apo_full, parse_apo_hw, safe_hardware_preamp_db, safe_import_preamp_db,
-    worst_case_peak_boost_db,
+    detect_audio_plugins, format_apo, parse_apo_full, parse_apo_hw, safe_hardware_preamp_db,
+    safe_import_preamp_db, worst_case_peak_boost_db,
 };
 use fosi_c3_core::pipewire_hygiene::{
-    WorkModeOptions, apply_music_hifi_mode_at, apply_work_call_mode_opts_at,
-    enable_fosi_duplex_profile, preview_uac_switch_at, remove_pw_hybrid_peq_conf,
+    WorkModeOptions, apply_music_hifi_mode_at, apply_profile_at, apply_work_call_mode_opts_at,
+    apply_work_call_mode_with_snapshot_at, enable_fosi_duplex_profile, preview_uac_switch_at,
+    remove_pw_hybrid_peq_conf, restore_work_snapshot_with_comms_cleanup_at,
     set_game_mode_locked_at, stage_pipewire_unity, switch_uac_mode_safe_at, tune_pw_allowed_rates,
-    write_pw_hybrid_peq_conf,
+    write_comms_clarity_conf_for_profile_at, write_pw_hybrid_peq_conf,
+};
+use fosi_c3_core::profiles::{
+    LocalProfile, ProfileEqMode, ProfileUacMode, capture_profile_from_status, delete_profile,
+    find_profile, load_profiles_at, load_work_snapshot_at, mmx_330_pro_work_profile,
+    rename_profile, sanitize_profile_name, save_profiles_at, upsert_profile, validate_profile,
 };
 use fosi_c3_core::proto::{
     FPS_EQ_BANDS, FpsEqBand, FpsEqFilterType, FpsModuleEnable, GAME_CONFIG_COUNT, GainMode,
@@ -118,7 +124,9 @@ fn format_help_text() -> String {
          \x20 game [off|fps|spatial]         Get or set gaming DSP mode (mutually exclusive with EQ)\n\
          \x20 uac                            Show current UAC mode & mic availability\n\
          \x20 uac set <1|2> [--dry-run]      Safe UAC 1.0/2.0 switch (NO-HDMI-BLAST-001 guard)\n\
-         \x20 mode <work [--monitor] [--drc 0..4]|music>  1-click Work/Call or Music/Hi-Fi mode\n\
+         \x20 mode <work [--snapshot] [--comms-clarity] [--monitor|--no-monitor] [--drc 0..4]|restore|music>\n\
+         \x20                                1-click Work/Call, Restore Previous, or Music/Hi-Fi mode\n\
+         \x20 profile <list|add|save|apply|rename|delete>  Manage ~/.config/fosi-c3/profiles.toml\n\
          \x20 nr [on|off|toggle]             AI Noise Reduction (FW 193/194, UAC 1.0 only)\n\
          \x20 monitor [on|off|toggle]        Mic Monitor / Sidetone (FW 179/180, UAC 1.0 only)\n\
          \x20 voice [original|cartoon|female|male|monster]  Voice Change (FW 195/196, UAC 1.0 only)\n\
@@ -291,6 +299,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     return Err(format!("device probe error: {msg}").into());
                 }
             };
+            let plugins = detect_audio_plugins();
             let report = evaluate_doctor(&DoctorInput {
                 udev_rule_present: udev_ok,
                 device_status: st.as_ref(),
@@ -298,6 +307,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 holders: &holders,
                 alsa: alsa.as_ref(),
                 pipewire: &pw,
+                audio_plugins: Some(&plugins),
             });
             if flags.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -513,26 +523,190 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         "mode" => match parse_mode_action(&flags.rest[1..])? {
-            ModeAction::Work(opts) => {
-                let out = apply_work_call_mode_opts_at(
+            ModeAction::Work {
+                opts,
+                snapshot,
+                comms_clarity,
+            } => {
+                if flags.dry_run {
+                    let msg = format!(
+                        "DRY-RUN: mode work (snapshot={snapshot}, comms_clarity={comms_clarity}, monitor={:?}, drc={:?})",
+                        opts.monitor, opts.drc_level
+                    );
+                    if flags.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "dry_run": true,
+                                "action": "mode_work",
+                                "snapshot": snapshot,
+                                "comms_clarity": comms_clarity,
+                                "message": msg,
+                            }))?
+                        );
+                    } else {
+                        println!("{msg}");
+                    }
+                    return Ok(());
+                }
+                let cfg_home = if comms_clarity {
+                    Some(
+                        resolve_config_home()
+                            .ok_or("no absolute XDG_CONFIG_HOME/HOME for 61-fosi-c3-comms.conf")?,
+                    )
+                } else {
+                    None
+                };
+                let out = if snapshot {
+                    let state_home = resolve_state_home()
+                        .ok_or("no absolute XDG_STATE_HOME/HOME for work_snapshot.json")?;
+                    apply_work_call_mode_with_snapshot_at(
+                        &runtime_dir(),
+                        &state_home,
+                        Path::new("/sys/class/hidraw"),
+                        flags.allow_untested_fw,
+                        opts,
+                    )?
+                } else {
+                    apply_work_call_mode_opts_at(
+                        &runtime_dir(),
+                        Path::new("/sys/class/hidraw"),
+                        flags.allow_untested_fw,
+                        opts,
+                    )?
+                };
+                let mut extra_notes = Vec::new();
+                if let Some(cfg_home) = cfg_home {
+                    // Disable HW EQ before activating Comms Clarity so NO-DOUBLE-EQ is avoided even on first run.
+                    let (_lock, mut client) = open_client(flags.device.as_deref())?;
+                    client.set_eq_enabled(false, flags.allow_untested_fw)?;
+                    drop(client);
+                    let defaults = mmx_330_pro_work_profile();
+                    let (conf_path, warns) = write_comms_clarity_conf_for_profile_at(
+                        &cfg_home,
+                        None,
+                        defaults.comms_compressor,
+                        defaults.mic_mono,
+                        defaults.mic_hpf_hz,
+                        false,
+                    )?;
+                    extra_notes.push(format!("wrote {}", conf_path.display()));
+                    extra_notes.extend(warns);
+                }
+                let full_msg = if extra_notes.is_empty() {
+                    out.message.clone()
+                } else {
+                    format!("{} | {}", out.message, extra_notes.join("; "))
+                };
+                if flags.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "action": "mode_work",
+                            "switched": out.switched,
+                            "fallbacks_left_muted": out.fallbacks_left_muted,
+                            "message": full_msg,
+                        }))?
+                    );
+                } else {
+                    println!("{full_msg}");
+                }
+                Ok(())
+            }
+            ModeAction::Restore => {
+                let state_home = resolve_state_home()
+                    .ok_or("no absolute XDG_STATE_HOME/HOME for work_snapshot.json")?;
+                let cfg_home = resolve_config_home()
+                    .ok_or("no absolute XDG_CONFIG_HOME/HOME for 61-fosi-c3-comms.conf")?;
+                if flags.dry_run {
+                    let has_snap = load_work_snapshot_at(&state_home)?.is_some();
+                    let msg = if has_snap {
+                        "DRY-RUN: would remove 61-fosi-c3-comms.conf before restoring work_snapshot.json (preserving Custom 1)"
+                    } else {
+                        "DRY-RUN: no work_snapshot.json found to restore"
+                    };
+                    if flags.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "dry_run": true,
+                                "action": "mode_restore",
+                                "has_snapshot": has_snap,
+                                "message": msg,
+                            }))?
+                        );
+                    } else {
+                        println!("{msg}");
+                    }
+                    return Ok(());
+                }
+                let out = restore_work_snapshot_with_comms_cleanup_at(
                     &runtime_dir(),
+                    &state_home,
+                    &cfg_home,
                     Path::new("/sys/class/hidraw"),
                     flags.allow_untested_fw,
-                    opts,
                 )?;
-                println!("{}", out.message);
+                if flags.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "action": "mode_restore",
+                            "switched": out.switched,
+                            "fallbacks_left_muted": out.fallbacks_left_muted,
+                            "message": out.message,
+                        }))?
+                    );
+                } else {
+                    println!("{}", out.message);
+                }
                 Ok(())
             }
             ModeAction::Music => {
+                if flags.dry_run {
+                    let msg = "DRY-RUN: mode music (UAC 2.0, Low Gain, HW EQ OFF)";
+                    if flags.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "dry_run": true,
+                                "action": "mode_music",
+                                "message": msg,
+                            }))?
+                        );
+                    } else {
+                        println!("{msg}");
+                    }
+                    return Ok(());
+                }
                 let out = apply_music_hifi_mode_at(
                     &runtime_dir(),
                     Path::new("/sys/class/hidraw"),
                     flags.allow_untested_fw,
                 )?;
-                println!("{}", out.message);
+                if flags.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "action": "mode_music",
+                            "switched": out.switched,
+                            "fallbacks_left_muted": out.fallbacks_left_muted,
+                            "message": out.message,
+                        }))?
+                    );
+                } else {
+                    println!("{}", out.message);
+                }
                 Ok(())
             }
         },
+        "profile" => {
+            let cfg_home = resolve_config_home()
+                .ok_or("no absolute XDG_CONFIG_HOME/HOME for profiles.toml")?;
+            let output = handle_profile_cmd(&flags, &cfg_home)?;
+            println!("{output}");
+            Ok(())
+        }
         "nr" => {
             let (_lock, mut client) = open_client(flags.device.as_deref())?;
             if let Some(arg) = flags.rest.get(1) {
@@ -807,13 +981,26 @@ fn parse_input_source(raw: &str) -> Result<InputSource, String> {
     }
 }
 
-fn parse_work_mode_args(args: &[String]) -> Result<WorkModeOptions, String> {
-    let mut opts = WorkModeOptions::default();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WorkCliArgs {
+    opts: WorkModeOptions,
+    snapshot: bool,
+    comms_clarity: bool,
+}
+
+fn parse_work_mode_args_ext(args: &[String]) -> Result<WorkCliArgs, String> {
+    let mut parsed = WorkCliArgs {
+        opts: WorkModeOptions::default(),
+        snapshot: false,
+        comms_clarity: false,
+    };
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--monitor" => opts.monitor = Some(true),
-            "--no-monitor" => opts.monitor = Some(false),
+            "--monitor" => parsed.opts.monitor = Some(true),
+            "--no-monitor" => parsed.opts.monitor = Some(false),
+            "--snapshot" => parsed.snapshot = true,
+            "--comms-clarity" => parsed.comms_clarity = true,
             "--drc" => {
                 let val = it.next().ok_or("missing level for --drc (expected 0..4)")?;
                 let lvl: u8 = val
@@ -822,29 +1009,347 @@ fn parse_work_mode_args(args: &[String]) -> Result<WorkModeOptions, String> {
                 if lvl > 4 {
                     return Err(format!("invalid --drc level '{val}' (expected 0..4)"));
                 }
-                opts.drc_level = Some(lvl);
+                parsed.opts.drc_level = Some(lvl);
             }
             other => {
                 return Err(format!(
-                    "unknown mode work option '{other}' (--monitor|--no-monitor|--drc <0..4>)"
+                    "unknown mode work option '{other}' (--snapshot|--comms-clarity|--monitor|--no-monitor|--drc <0..4>)"
                 ));
             }
         }
     }
-    Ok(opts)
+    Ok(parsed)
+}
+
+#[cfg(test)]
+fn parse_work_mode_args(args: &[String]) -> Result<WorkModeOptions, String> {
+    Ok(parse_work_mode_args_ext(args)?.opts)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModeAction {
-    Work(WorkModeOptions),
+    Work {
+        opts: WorkModeOptions,
+        snapshot: bool,
+        comms_clarity: bool,
+    },
+    Restore,
     Music,
 }
 
 fn parse_mode_action(args: &[String]) -> Result<ModeAction, String> {
     match args.first().map(String::as_str) {
-        Some("work" | "call" | "calls") => Ok(ModeAction::Work(parse_work_mode_args(&args[1..])?)),
+        Some("work" | "call" | "calls") => {
+            let w = parse_work_mode_args_ext(&args[1..])?;
+            Ok(ModeAction::Work {
+                opts: w.opts,
+                snapshot: w.snapshot,
+                comms_clarity: w.comms_clarity,
+            })
+        }
+        Some("restore") => Ok(ModeAction::Restore),
         Some("music" | "hifi" | "hi-fi") => Ok(ModeAction::Music),
-        _ => Err("usage: fosi-c3 mode <work [--monitor] [--drc 0..4]|music>".into()),
+        _ => Err(
+            "usage: fosi-c3 mode <work [--snapshot] [--comms-clarity] [--monitor|--no-monitor] [--drc 0..4]|restore|music>"
+                .into(),
+        ),
+    }
+}
+
+fn parse_profile_eq_mode(raw: &str) -> Result<ProfileEqMode, String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "off" | "none" => Ok(ProfileEqMode::Off),
+        "hw" | "hw_preset" | "preset" => Ok(ProfileEqMode::HwPreset),
+        "pw" | "pw-hybrid" | "pw_hybrid" | "hybrid" => Ok(ProfileEqMode::PwHybrid),
+        "comms" | "comms-clarity" | "comms_clarity" => Ok(ProfileEqMode::CommsClarity),
+        other => Err(format!(
+            "invalid --eq mode '{other}' (off|hw|pw-hybrid|comms)"
+        )),
+    }
+}
+
+fn parse_profile_add_args(name: &str, args: &[String]) -> Result<LocalProfile, String> {
+    let clean_name = sanitize_profile_name(name).map_err(|e| e.to_string())?;
+    let mut profile = LocalProfile {
+        name: clean_name,
+        uac_mode: ProfileUacMode::Uac2,
+        gain: GainMode::Low,
+        eq_mode: ProfileEqMode::Off,
+        eq_slot: None,
+        headphone_model: None,
+        ai_nr: false,
+        monitor_opt_in: false,
+        drc_level: None,
+        voice_mode: VoiceMode::Original,
+        game_mode: GameMode::Off,
+        stepsense_preset: None,
+        comms_compressor: false,
+        mic_mono: false,
+        mic_hpf_hz: None,
+    };
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--uac" => {
+                let v = it.next().ok_or("missing value after --uac (1|2)")?;
+                profile.uac_mode = match v.as_str() {
+                    "1" | "1.0" => ProfileUacMode::Uac1,
+                    "2" | "2.0" => ProfileUacMode::Uac2,
+                    other => return Err(format!("invalid --uac '{other}' (1|2)")),
+                };
+            }
+            "--gain" => {
+                let v = it.next().ok_or("missing value after --gain (low|high)")?;
+                profile.gain = match v.to_ascii_lowercase().as_str() {
+                    "low" => GainMode::Low,
+                    "high" => GainMode::High,
+                    other => return Err(format!("invalid --gain '{other}' (low|high)")),
+                };
+            }
+            "--eq" => {
+                let v = it
+                    .next()
+                    .ok_or("missing value after --eq (off|hw|pw-hybrid|comms)")?;
+                profile.eq_mode = parse_profile_eq_mode(v)?;
+            }
+            "--slot" => {
+                let v = it.next().ok_or("missing value after --slot")?;
+                profile.eq_slot = Some(
+                    v.parse::<u8>()
+                        .map_err(|_| format!("invalid --slot '{v}'"))?,
+                );
+            }
+            "--headphone" => {
+                let v = it.next().ok_or("missing query after --headphone")?;
+                profile.headphone_model = Some(v.to_string());
+            }
+            "--ai-nr" => profile.ai_nr = true,
+            "--monitor" => profile.monitor_opt_in = true,
+            "--drc" => {
+                let v = it.next().ok_or("missing level after --drc (0..4)")?;
+                profile.drc_level = Some(
+                    v.parse::<u8>()
+                        .map_err(|_| format!("invalid --drc '{v}' (0..4)"))?,
+                );
+            }
+            "--voice" => {
+                let v = it.next().ok_or("missing mode after --voice")?;
+                profile.voice_mode = parse_voice_mode(v)?;
+            }
+            "--compressor" => profile.comms_compressor = true,
+            "--mic-mono" => profile.mic_mono = true,
+            "--mic-hpf" => {
+                let v = it.next().ok_or("missing Hz after --mic-hpf (80..100)")?;
+                profile.mic_hpf_hz = Some(
+                    v.parse::<u16>()
+                        .map_err(|_| format!("invalid --mic-hpf '{v}' (80..100)"))?,
+                );
+            }
+            other => return Err(format!("unknown profile add option '{other}'")),
+        }
+    }
+    validate_profile(&profile).map_err(|e| e.to_string())?;
+    Ok(profile)
+}
+
+fn format_profile_summary(p: &LocalProfile) -> String {
+    let uac = if p.uac_mode.is_uac1() {
+        "UAC 1.0"
+    } else {
+        "UAC 2.0"
+    };
+    let eq = match p.eq_mode {
+        ProfileEqMode::Off => "EQ Off".to_string(),
+        ProfileEqMode::HwPreset => format!(
+            "HW EQ slot {}",
+            p.eq_slot
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "current".into())
+        ),
+        ProfileEqMode::PwHybrid => "PW Hybrid".to_string(),
+        ProfileEqMode::CommsClarity => "Comms Clarity".to_string(),
+    };
+    format!("{} — {uac}, {} Gain, {eq}", p.name, p.gain.label())
+}
+
+fn handle_profile_cmd_at(
+    rest: &[String],
+    cfg_home: &Path,
+    json: bool,
+    dry_run: bool,
+) -> Result<String, String> {
+    let mut file = load_profiles_at(cfg_home).map_err(|e| e.to_string())?;
+    match rest.first().map(String::as_str) {
+        Some("list") | None => {
+            if json {
+                return serde_json::to_string_pretty(&file).map_err(|e| e.to_string());
+            }
+            if file.profiles.is_empty() {
+                return Ok("No saved profiles yet (use `fosi-c3 profile add|save <name>`).".into());
+            }
+            Ok(file
+                .profiles
+                .iter()
+                .map(format_profile_summary)
+                .collect::<Vec<_>>()
+                .join("\n"))
+        }
+        Some("add") => {
+            let name = rest
+                .get(1)
+                .ok_or("usage: fosi-c3 profile add <name> [flags]")?;
+            let profile = parse_profile_add_args(name, &rest[2..])?;
+            upsert_profile(&mut file, profile.clone()).map_err(|e| e.to_string())?;
+            if !dry_run {
+                save_profiles_at(cfg_home, &file).map_err(|e| e.to_string())?;
+            }
+            if json {
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "dry_run": dry_run,
+                    "action": "add",
+                    "profile": profile,
+                }))
+                .map_err(|e| e.to_string())
+            } else {
+                let prefix = if dry_run {
+                    "DRY-RUN: would save"
+                } else {
+                    "Saved"
+                };
+                Ok(format!(
+                    "{prefix} profile: {}",
+                    format_profile_summary(&profile)
+                ))
+            }
+        }
+        Some("rename") => {
+            let old_name = rest
+                .get(1)
+                .ok_or("usage: fosi-c3 profile rename <old> <new>")?;
+            let new_name = rest
+                .get(2)
+                .ok_or("usage: fosi-c3 profile rename <old> <new>")?;
+            rename_profile(&mut file, old_name, new_name).map_err(|e| e.to_string())?;
+            if !dry_run {
+                save_profiles_at(cfg_home, &file).map_err(|e| e.to_string())?;
+            }
+            if json {
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "dry_run": dry_run,
+                    "action": "rename",
+                    "old": old_name,
+                    "new": new_name,
+                }))
+                .map_err(|e| e.to_string())
+            } else {
+                let prefix = if dry_run {
+                    "DRY-RUN: would rename"
+                } else {
+                    "Renamed"
+                };
+                Ok(format!("{prefix} '{old_name}' -> '{new_name}'"))
+            }
+        }
+        Some("delete" | "rm") => {
+            let name = rest.get(1).ok_or("usage: fosi-c3 profile delete <name>")?;
+            if !delete_profile(&mut file, name) {
+                return Err(format!("profile '{name}' not found"));
+            }
+            if !dry_run {
+                save_profiles_at(cfg_home, &file).map_err(|e| e.to_string())?;
+            }
+            if json {
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "dry_run": dry_run,
+                    "action": "delete",
+                    "name": name,
+                }))
+                .map_err(|e| e.to_string())
+            } else {
+                let prefix = if dry_run {
+                    "DRY-RUN: would delete"
+                } else {
+                    "Deleted"
+                };
+                Ok(format!("{prefix} profile '{name}'"))
+            }
+        }
+        Some(other) => Err(format!(
+            "unknown profile subcommand '{other}' (list|add|save|apply|rename|delete)"
+        )),
+    }
+}
+
+fn handle_profile_cmd(flags: &GlobalFlags, cfg_home: &Path) -> Result<String, String> {
+    let rest = &flags.rest[1..];
+    match rest.first().map(String::as_str) {
+        Some("save") => {
+            let name = rest.get(1).ok_or("usage: fosi-c3 profile save <name>")?;
+            let (_lock, mut client) =
+                open_client(flags.device.as_deref()).map_err(|e| e.to_string())?;
+            let st = client.status().map_err(|e| e.to_string())?;
+            let profile = capture_profile_from_status(name, &st).map_err(|e| e.to_string())?;
+            let mut file = load_profiles_at(cfg_home).map_err(|e| e.to_string())?;
+            upsert_profile(&mut file, profile.clone()).map_err(|e| e.to_string())?;
+            if !flags.dry_run {
+                save_profiles_at(cfg_home, &file).map_err(|e| e.to_string())?;
+            }
+            if flags.json {
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "dry_run": flags.dry_run,
+                    "action": "save",
+                    "profile": profile,
+                }))
+                .map_err(|e| e.to_string())
+            } else {
+                let prefix = if flags.dry_run {
+                    "DRY-RUN: would save"
+                } else {
+                    "Saved"
+                };
+                Ok(format!("{prefix} current state as '{}'", profile.name))
+            }
+        }
+        Some("apply") => {
+            let name = rest.get(1).ok_or("usage: fosi-c3 profile apply <name>")?;
+            let file = load_profiles_at(cfg_home).map_err(|e| e.to_string())?;
+            let profile = find_profile(&file, name)
+                .ok_or_else(|| format!("profile '{name}' not found"))?
+                .clone();
+            if flags.dry_run {
+                let msg = format!("DRY-RUN: would apply {}", format_profile_summary(&profile));
+                if flags.json {
+                    return serde_json::to_string_pretty(&serde_json::json!({
+                        "dry_run": true,
+                        "action": "apply",
+                        "profile": profile,
+                        "message": msg,
+                    }))
+                    .map_err(|e| e.to_string());
+                }
+                return Ok(msg);
+            }
+            let out = apply_profile_at(
+                &runtime_dir(),
+                cfg_home,
+                Path::new("/sys/class/hidraw"),
+                &profile,
+                flags.allow_untested_fw,
+            )
+            .map_err(|e| e.to_string())?;
+            if flags.json {
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "action": "apply",
+                    "switched": out.switched,
+                    "fallbacks_left_muted": out.fallbacks_left_muted,
+                    "message": out.message,
+                }))
+                .map_err(|e| e.to_string())
+            } else {
+                Ok(out.message)
+            }
+        }
+        _ => handle_profile_cmd_at(rest, cfg_home, flags.json, flags.dry_run),
     }
 }
 
@@ -1556,15 +2061,33 @@ mod tests {
         assert!(help.contains("monitor") && help.contains("drc") && help.contains("fps-eq"));
 
         assert_eq!(
-            parse_mode_action(&args(&["work", "--monitor"])).unwrap(),
-            ModeAction::Work(WorkModeOptions {
-                monitor: Some(true),
-                drc_level: None,
-            })
+            parse_mode_action(&args(&[
+                "work",
+                "--monitor",
+                "--snapshot",
+                "--comms-clarity"
+            ]))
+            .unwrap(),
+            ModeAction::Work {
+                opts: WorkModeOptions {
+                    monitor: Some(true),
+                    drc_level: None,
+                },
+                snapshot: true,
+                comms_clarity: true,
+            }
         );
         assert_eq!(
             parse_mode_action(&args(&["call"])).unwrap(),
-            ModeAction::Work(WorkModeOptions::default())
+            ModeAction::Work {
+                opts: WorkModeOptions::default(),
+                snapshot: false,
+                comms_clarity: false,
+            }
+        );
+        assert_eq!(
+            parse_mode_action(&args(&["restore"])).unwrap(),
+            ModeAction::Restore
         );
         assert_eq!(
             parse_mode_action(&args(&["music"])).unwrap(),
@@ -1575,6 +2098,64 @@ mod tests {
             ModeAction::Music
         );
         assert!(parse_mode_action(&args(&["bad"])).is_err());
+
+        let tmp_cfg = tempfile::tempdir().unwrap();
+        let added = handle_profile_cmd_at(
+            &args(&[
+                "add",
+                "Work MMX",
+                "--uac",
+                "1",
+                "--gain",
+                "low",
+                "--eq",
+                "comms",
+                "--headphone",
+                "mmx 330 pro",
+                "--compressor",
+                "--mic-mono",
+                "--mic-hpf",
+                "95",
+            ]),
+            tmp_cfg.path(),
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(added.contains("Work MMX"));
+        assert!(
+            handle_profile_cmd_at(&args(&["list"]), tmp_cfg.path(), true, false)
+                .unwrap()
+                .contains("\"Work MMX\"")
+        );
+        assert!(
+            handle_profile_cmd_at(
+                &args(&["rename", "Work MMX", "Calls"]),
+                tmp_cfg.path(),
+                false,
+                true
+            )
+            .unwrap()
+            .contains("DRY-RUN")
+        );
+        handle_profile_cmd_at(
+            &args(&["rename", "Work MMX", "Calls"]),
+            tmp_cfg.path(),
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(
+            handle_profile_cmd_at(&args(&["list"]), tmp_cfg.path(), false, false)
+                .unwrap()
+                .contains("Calls")
+        );
+        handle_profile_cmd_at(&args(&["delete", "Calls"]), tmp_cfg.path(), false, false).unwrap();
+        assert!(
+            handle_profile_cmd_at(&args(&["delete", "Calls"]), tmp_cfg.path(), false, false)
+                .is_err()
+        );
+        assert!(parse_profile_eq_mode("bad").is_err());
 
         assert!(resolve_toggle_arg("on", false, "u").unwrap());
         assert!(!resolve_toggle_arg("off", true, "u").unwrap());

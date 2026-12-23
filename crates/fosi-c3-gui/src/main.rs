@@ -1,7 +1,8 @@
 mod peq_plot;
 
 use fosi_c3_core::audio::{
-    probe_alsa_c3, probe_alsa_hw_params, probe_pipewire, set_pw_source_volume,
+    probe_alsa_c3, probe_alsa_hw_params, probe_pipewire, resolve_config_home, resolve_state_home,
+    set_pw_source_volume,
 };
 use fosi_c3_core::doctor::{
     DoctorInput, DoctorReport, Severity, evaluate_doctor, udev_rule_exists,
@@ -17,22 +18,32 @@ use fosi_c3_core::mic::{
     MIC_TEST_LABEL_FULL, MIC_TEST_LABEL_SHORT, mic_test_hint, playback_s16le_stereo_ram,
     record_s16le_stereo_ram,
 };
-use fosi_c3_core::peq::{safe_hardware_preamp_db, worst_case_peak_boost_db};
+use fosi_c3_core::peq::{
+    AudioPluginAvailability, detect_audio_plugins, safe_hardware_preamp_db,
+    worst_case_peak_boost_db,
+};
 use fosi_c3_core::pipewire_hygiene::{
     MODE_MUSIC_HIFI_LABEL, MODE_WORK_CALL_LABEL, SWITCH_UAC1_ONLY_LABEL, SWITCH_UAC2_ONLY_LABEL,
-    apply_music_hifi_mode_at, apply_work_call_mode_at, enable_fosi_duplex_profile,
-    remove_pw_hybrid_peq_conf, stage_pipewire_unity, switch_uac_mode_safe_at,
+    apply_music_hifi_mode_at, apply_profile_at, apply_work_call_mode_with_snapshot_at,
+    enable_fosi_duplex_profile, remove_pw_hybrid_peq_conf,
+    restore_work_snapshot_with_comms_cleanup_at, stage_pipewire_unity, switch_uac_mode_safe_at,
     toggle_game_mode_safe_at, tune_pw_allowed_rates,
 };
+use fosi_c3_core::profiles::{
+    LocalProfile, capture_profile_from_status, delete_profile, find_profile, load_profiles_at,
+    load_work_snapshot_at, mmx_330_pro_work_profile, rename_profile, sanitize_profile_name,
+    save_profiles_at, upsert_profile,
+};
 use fosi_c3_core::proto::{
-    EqBand, GainMode, GameMode, MAX_SAFE_STEP_UP_HALF_DB, VolumeAtten, format_drc_label,
+    EqBand, GainMode, GameMode, MAX_SAFE_STEP_UP_HALF_DB, VoiceMode, VolumeAtten, format_drc_label,
+    max_drc_level,
 };
 use fosi_c3_core::update::{
     AppUpdateView, InstallOrigin, check_upstream_release, detect_install_origin,
     execute_git_update_at, format_app_update_view, is_allowed_release_url,
 };
 use peq_plot::{PLOT_HEIGHT, PLOT_WIDTH, render_peq_rgba};
-use slint::{Color, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
+use slint::{Color, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -51,6 +62,43 @@ const VOL_TICK_INTERVAL: Duration = Duration::from_millis(66); // ~15 Hz coalesc
 const VOL_UP_SLEW_HALF_DB_PER_TICK: u8 = 2; // +1.0 dB / 66 ms (max +15 dB/s, capped +5 dB/drag)
 const PENDING_NONE: u8 = u8::MAX;
 
+const VOICES: [VoiceMode; 5] = [
+    VoiceMode::Original,
+    VoiceMode::Cartoon,
+    VoiceMode::Female,
+    VoiceMode::Male,
+    VoiceMode::Monster,
+];
+
+fn voice_index_from_mode(mode: VoiceMode) -> i32 {
+    VOICES.iter().position(|&v| v == mode).unwrap_or(0) as i32
+}
+
+fn voice_mode_from_index(idx: i32) -> Option<VoiceMode> {
+    usize::try_from(idx)
+        .ok()
+        .and_then(|i| VOICES.get(i).copied())
+}
+
+fn drc_index_from_state(enabled: bool, level: u8, max_level: u8) -> i32 {
+    if enabled {
+        i32::from(level.min(max_level)) + 1
+    } else {
+        0
+    }
+}
+
+fn drc_target_from_index(idx: i32, max_level: u8) -> Option<Option<u8>> {
+    if idx == 0 {
+        Some(None)
+    } else {
+        u8::try_from(idx.checked_sub(1)?)
+            .ok()
+            .filter(|&l| l <= max_level)
+            .map(Some)
+    }
+}
+
 #[derive(Clone)]
 struct Snapshot {
     status: Option<DeviceStatus>,
@@ -62,6 +110,8 @@ struct Snapshot {
     banner: String,
     vol_cap_warning: bool,
     stale_busy: bool,
+    profile_names: Vec<String>,
+    has_work_snapshot: bool,
 }
 
 enum GuiAction {
@@ -75,11 +125,17 @@ enum GuiAction {
     ToggleSpatial71,
     ToggleNr,
     ToggleMonitor,
-    CycleVoice,
-    CycleDrc,
+    SetVoice(VoiceMode),
+    SetDrc(Option<u8>),
     SwitchUac(bool),
     WorkCallMode,
+    RestoreWorkSnapshot,
     MusicHiFiMode,
+    ProfileNew(String),
+    ProfileSaveCurrent(String),
+    ProfileApply(String),
+    ProfileRename(String, String),
+    ProfileDelete(String),
     Panic,
     CopySafeEq,
     DisablePwPeq,
@@ -121,7 +177,8 @@ fn open_client() -> Result<(RuntimeLock, C3Client<LinuxHidTransport>), fosi_c3_c
     Ok((lock, C3Client::new(transport)))
 }
 
-fn resolve_snapshot_from_probe(
+#[allow(clippy::too_many_arguments)]
+fn resolve_snapshot_from_probe_with_plugins(
     prev: Option<&Snapshot>,
     outcome: ProbeOutcome,
     hw_params_text: String,
@@ -129,6 +186,7 @@ fn resolve_snapshot_from_probe(
     alsa: Option<&fosi_c3_core::audio::AlsaStreamInfo>,
     pw: &fosi_c3_core::audio::PipeWireSnapshot,
     banner: String,
+    audio_plugins: Option<&AudioPluginAvailability>,
 ) -> Snapshot {
     match outcome {
         ProbeOutcome::LockBusy => {
@@ -150,6 +208,7 @@ fn resolve_snapshot_from_probe(
                 holders: &[],
                 alsa,
                 pipewire: pw,
+                audio_plugins,
             });
             Snapshot {
                 status: None,
@@ -165,6 +224,8 @@ fn resolve_snapshot_from_probe(
                 },
                 vol_cap_warning: false,
                 stale_busy: true,
+                profile_names: prev.map(|p| p.profile_names.clone()).unwrap_or_default(),
+                has_work_snapshot: prev.is_some_and(|p| p.has_work_snapshot),
             }
         }
         ProbeOutcome::Error(msg) => {
@@ -175,6 +236,7 @@ fn resolve_snapshot_from_probe(
                 holders: &[],
                 alsa,
                 pipewire: pw,
+                audio_plugins,
             });
             Snapshot {
                 status: None,
@@ -190,6 +252,8 @@ fn resolve_snapshot_from_probe(
                 },
                 vol_cap_warning: false,
                 stale_busy: false,
+                profile_names: prev.map(|p| p.profile_names.clone()).unwrap_or_default(),
+                has_work_snapshot: prev.is_some_and(|p| p.has_work_snapshot),
             }
         }
         ProbeOutcome::Ok {
@@ -205,6 +269,7 @@ fn resolve_snapshot_from_probe(
                 holders: &holders,
                 alsa,
                 pipewire: pw,
+                audio_plugins,
             });
             Snapshot {
                 status,
@@ -216,9 +281,33 @@ fn resolve_snapshot_from_probe(
                 banner,
                 vol_cap_warning: false,
                 stale_busy: false,
+                profile_names: prev.map(|p| p.profile_names.clone()).unwrap_or_default(),
+                has_work_snapshot: prev.is_some_and(|p| p.has_work_snapshot),
             }
         }
     }
+}
+
+#[cfg(test)]
+fn resolve_snapshot_from_probe(
+    prev: Option<&Snapshot>,
+    outcome: ProbeOutcome,
+    hw_params_text: String,
+    udev_ok: bool,
+    alsa: Option<&fosi_c3_core::audio::AlsaStreamInfo>,
+    pw: &fosi_c3_core::audio::PipeWireSnapshot,
+    banner: String,
+) -> Snapshot {
+    resolve_snapshot_from_probe_with_plugins(
+        prev,
+        outcome,
+        hw_params_text,
+        udev_ok,
+        alsa,
+        pw,
+        banner,
+        None,
+    )
 }
 
 fn collect_snapshot(prev: Option<&Snapshot>, banner: String) -> Snapshot {
@@ -239,7 +328,8 @@ fn collect_snapshot(prev: Option<&Snapshot>, banner: String) -> Snapshot {
         None,
     );
 
-    resolve_snapshot_from_probe(
+    let plugins = detect_audio_plugins();
+    let mut snap = resolve_snapshot_from_probe_with_plugins(
         prev,
         outcome,
         hw_params_text,
@@ -247,7 +337,17 @@ fn collect_snapshot(prev: Option<&Snapshot>, banner: String) -> Snapshot {
         alsa.as_ref(),
         &pw,
         banner,
-    )
+        Some(&plugins),
+    );
+    if let Some(cfg_home) = resolve_config_home()
+        && let Ok(file) = load_profiles_at(&cfg_home)
+    {
+        snap.profile_names = file.profiles.into_iter().map(|p| p.name).collect();
+    }
+    snap.has_work_snapshot = resolve_state_home()
+        .and_then(|s| load_work_snapshot_at(&s).ok().flatten())
+        .is_some();
+    snap
 }
 
 fn norm_to_vol_atten(norm: f32) -> VolumeAtten {
@@ -426,27 +526,43 @@ fn handle_action(action: GuiAction, shared: &Arc<SharedSliderState>) -> String {
             }
             Err(e) => format!("Device error: {e}"),
         },
-        GuiAction::CycleVoice => match open_client() {
-            Ok((_l, mut c)) => {
-                match c
-                    .ns_voice_mode()
-                    .and_then(|vm| c.set_ns_voice_mode(vm.next(), false))
-                {
-                    Ok(vm) => {
-                        let _ = write_stamp_atomic(&runtime_dir(), "voice");
-                        format!("Voice Change: {}", vm.label())
-                    }
-                    Err(e) => format!("Voice error: {e}"),
+        GuiAction::SetVoice(mode) => match open_client() {
+            Ok((_l, mut c)) => match c.set_ns_voice_mode(mode, false) {
+                Ok(vm) => {
+                    let _ = write_stamp_atomic(&runtime_dir(), "voice");
+                    format!("Voice Change: {}", vm.label())
                 }
-            }
+                Err(e) => format!("Voice error: {e}"),
+            },
             Err(e) => format!("Device error: {e}"),
         },
-        GuiAction::CycleDrc => match open_client() {
-            Ok((_l, mut c)) => match c.cycle_drc(false) {
-                Ok((en, lvl)) => {
-                    let _ = write_stamp_atomic(&runtime_dir(), "drc");
-                    format!("Blast DRC: {}", format_drc_label(en, lvl))
-                }
+        GuiAction::SetDrc(target_lvl) => match open_client() {
+            Ok((_l, mut c)) => match c.fps_module_enable() {
+                Ok(cur) => match target_lvl {
+                    None => {
+                        let next = fosi_c3_core::proto::FpsModuleEnable { drc: false, ..cur };
+                        match c.set_fps_module_enable(next, false) {
+                            Ok(_) => {
+                                let _ = write_stamp_atomic(&runtime_dir(), "drc");
+                                "Blast DRC: OFF".into()
+                            }
+                            Err(e) => format!("Blast DRC error: {e}"),
+                        }
+                    }
+                    Some(lvl) => match c.set_fps_drc_mode(lvl, false) {
+                        Ok(applied_lvl) => {
+                            let next = fosi_c3_core::proto::FpsModuleEnable { drc: true, ..cur };
+                            match c.set_fps_module_enable(next, false) {
+                                Ok(_) => {
+                                    let _ = write_stamp_atomic(&runtime_dir(), "drc");
+                                    format!("Blast DRC: {}", format_drc_label(true, applied_lvl))
+                                }
+                                Err(e) => format!("Blast DRC error: {e}"),
+                            }
+                        }
+                        Err(e) => format!("Blast DRC error: {e}"),
+                    },
+                },
                 Err(e) => format!("Blast DRC error: {e}"),
             },
             Err(e) => format!("Device error: {e}"),
@@ -471,16 +587,141 @@ fn handle_action(action: GuiAction, shared: &Arc<SharedSliderState>) -> String {
             if shared.switch_busy.swap(true, Ordering::AcqRel) {
                 return "Mode switch already in progress...".into();
             }
-            let msg = match apply_work_call_mode_at(
-                &runtime_dir(),
-                Path::new("/sys/class/hidraw"),
-                false,
-            ) {
-                Ok(out) => out.message,
-                Err(e) => format!("Work/Call mode failed: {e}"),
+            let msg = match resolve_state_home() {
+                Some(state_home) => match apply_work_call_mode_with_snapshot_at(
+                    &runtime_dir(),
+                    &state_home,
+                    Path::new("/sys/class/hidraw"),
+                    false,
+                    Default::default(),
+                ) {
+                    Ok(out) => out.message,
+                    Err(e) => format!("Work/Call mode failed: {e}"),
+                },
+                None => "Work/Call mode failed: no absolute XDG_STATE_HOME/HOME".into(),
             };
             shared.switch_busy.store(false, Ordering::Release);
             msg
+        }
+        GuiAction::RestoreWorkSnapshot => {
+            if shared.switch_busy.swap(true, Ordering::AcqRel) {
+                return "Mode switch already in progress...".into();
+            }
+            let msg = match (resolve_state_home(), resolve_config_home()) {
+                (Some(state_home), Some(cfg_home)) => {
+                    match restore_work_snapshot_with_comms_cleanup_at(
+                        &runtime_dir(),
+                        &state_home,
+                        &cfg_home,
+                        Path::new("/sys/class/hidraw"),
+                        false,
+                    ) {
+                        Ok(out) => out.message,
+                        Err(e) => format!("Restore previous failed: {e}"),
+                    }
+                }
+                _ => "Restore previous failed: missing XDG_STATE_HOME/CONFIG_HOME".into(),
+            };
+            shared.switch_busy.store(false, Ordering::Release);
+            msg
+        }
+        GuiAction::ProfileNew(raw_name) => {
+            let Some(cfg_home) = resolve_config_home() else {
+                return "Profile error: missing XDG_CONFIG_HOME/HOME".into();
+            };
+            let clean = match sanitize_profile_name(&raw_name) {
+                Ok(n) => n,
+                Err(e) => return format!("Invalid profile name: {e}"),
+            };
+            let mut profile: LocalProfile = mmx_330_pro_work_profile();
+            profile.name = clean.clone();
+            profile.headphone_model = None;
+            match load_profiles_at(&cfg_home).and_then(|mut f| {
+                upsert_profile(&mut f, profile)?;
+                save_profiles_at(&cfg_home, &f)
+            }) {
+                Ok(_) => format!("Created profile '{clean}' (Work/Call defaults)"),
+                Err(e) => format!("Profile create error: {e}"),
+            }
+        }
+        GuiAction::ProfileSaveCurrent(raw_name) => {
+            let Some(cfg_home) = resolve_config_home() else {
+                return "Profile error: missing XDG_CONFIG_HOME/HOME".into();
+            };
+            match open_client() {
+                Ok((_l, mut c)) => match c.status() {
+                    Ok(st) => match capture_profile_from_status(&raw_name, &st) {
+                        Ok(profile) => {
+                            let name = profile.name.clone();
+                            match load_profiles_at(&cfg_home).and_then(|mut f| {
+                                upsert_profile(&mut f, profile)?;
+                                save_profiles_at(&cfg_home, &f)
+                            }) {
+                                Ok(_) => format!("Saved current state as '{name}'"),
+                                Err(e) => format!("Profile save error: {e}"),
+                            }
+                        }
+                        Err(e) => format!("Invalid profile: {e}"),
+                    },
+                    Err(e) => format!("Status error: {e}"),
+                },
+                Err(e) => format!("Device error: {e}"),
+            }
+        }
+        GuiAction::ProfileApply(name) => {
+            let Some(cfg_home) = resolve_config_home() else {
+                return "Profile error: missing XDG_CONFIG_HOME/HOME".into();
+            };
+            if shared.switch_busy.swap(true, Ordering::AcqRel) {
+                return "Profile switch already in progress...".into();
+            }
+            let msg = match load_profiles_at(&cfg_home) {
+                Ok(file) => match find_profile(&file, &name) {
+                    Some(p) => match apply_profile_at(
+                        &runtime_dir(),
+                        &cfg_home,
+                        Path::new("/sys/class/hidraw"),
+                        p,
+                        false,
+                    ) {
+                        Ok(out) => out.message,
+                        Err(e) => format!("Apply profile failed: {e}"),
+                    },
+                    None => format!("Profile '{name}' not found"),
+                },
+                Err(e) => format!("Load profiles error: {e}"),
+            };
+            shared.switch_busy.store(false, Ordering::Release);
+            msg
+        }
+        GuiAction::ProfileRename(old_name, new_name) => {
+            let Some(cfg_home) = resolve_config_home() else {
+                return "Profile error: missing XDG_CONFIG_HOME/HOME".into();
+            };
+            match load_profiles_at(&cfg_home).and_then(|mut f| {
+                rename_profile(&mut f, &old_name, &new_name)?;
+                save_profiles_at(&cfg_home, &f)
+            }) {
+                Ok(_) => format!("Renamed '{old_name}' -> '{}'", new_name.trim()),
+                Err(e) => format!("Profile rename error: {e}"),
+            }
+        }
+        GuiAction::ProfileDelete(name) => {
+            let Some(cfg_home) = resolve_config_home() else {
+                return "Profile error: missing XDG_CONFIG_HOME/HOME".into();
+            };
+            match load_profiles_at(&cfg_home).and_then(|mut f| {
+                if !delete_profile(&mut f, &name) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("profile '{name}' not found"),
+                    ));
+                }
+                save_profiles_at(&cfg_home, &f)
+            }) {
+                Ok(_) => format!("Deleted profile '{name}'"),
+                Err(e) => format!("Profile delete error: {e}"),
+            }
         }
         GuiAction::MusicHiFiMode => {
             if shared.switch_busy.swap(true, Ordering::AcqRel) {
@@ -689,16 +930,26 @@ fn apply_snapshot(ui: &MainWindow, snap: Snapshot, shared: &SharedSliderState) {
         ui.set_monitor_available(is_uac1 && st.listen_switch.is_some());
         ui.set_monitor_enabled(st.listen_switch.unwrap_or(false));
         ui.set_voice_available(is_uac1 && st.ns_voice_mode.is_some());
-        ui.set_voice_label(
-            st.ns_voice_mode
-                .map(|v| v.label())
-                .unwrap_or("original")
-                .into(),
-        );
+        let vm = st.ns_voice_mode.unwrap_or(VoiceMode::Original);
+        ui.set_voice_label(vm.label().into());
+        ui.set_voice_index(voice_index_from_mode(vm));
         ui.set_drc_available(is_uac1 && st.fps_module_enable.is_some());
         let drc_on = st.fps_module_enable.is_some_and(|m| m.drc);
+        let max_lvl = max_drc_level(st.firmware).unwrap_or(1);
+        let mut drc_opts: Vec<SharedString> = vec!["OFF".into()];
+        for lvl in 0..=max_lvl {
+            drc_opts.push(format_drc_label(true, lvl).into());
+        }
+        if ui.get_drc_options().row_count() != drc_opts.len() {
+            ui.set_drc_options(ModelRc::from(Rc::new(VecModel::from(drc_opts))));
+        }
         ui.set_drc_enabled(drc_on);
         ui.set_drc_label(format_drc_label(drc_on, st.fps_drc_mode.unwrap_or(0)).into());
+        ui.set_drc_index(drc_index_from_state(
+            drc_on,
+            st.fps_drc_mode.unwrap_or(0),
+            max_lvl,
+        ));
         ui.set_muted(st.muted);
         ui.set_output_muted(output_muted);
         ui.set_high_gain(st.gain == GainMode::High);
@@ -729,12 +980,33 @@ fn apply_snapshot(ui: &MainWindow, snap: Snapshot, shared: &SharedSliderState) {
         ui.set_monitor_enabled(false);
         ui.set_voice_available(false);
         ui.set_voice_label("original".into());
+        ui.set_voice_index(0);
         ui.set_drc_available(false);
         ui.set_drc_enabled(false);
         ui.set_drc_label("OFF".into());
+        ui.set_drc_index(0);
         ui.set_output_muted(false);
         ui.set_uac_pcm_active(false);
     }
+
+    let prof_items: Vec<SharedString> = snap
+        .profile_names
+        .iter()
+        .map(|s| SharedString::from(s.as_str()))
+        .collect();
+    let prev_idx = ui.get_selected_profile_index();
+    let next_idx = if prof_items.is_empty() {
+        -1
+    } else if prev_idx >= 0 && (prev_idx as usize) < prof_items.len() {
+        prev_idx
+    } else {
+        0
+    };
+    if ui.get_profile_names().iter().collect::<Vec<_>>() != prof_items {
+        ui.set_profile_names(ModelRc::from(Rc::new(VecModel::from(prof_items))));
+    }
+    ui.set_selected_profile_index(next_idx);
+    ui.set_has_work_snapshot(snap.has_work_snapshot);
 
     let peak = worst_case_peak_boost_db(&snap.bands, &[44_100.0, 48_000.0, 96_000.0]);
     let net = f64::from(preamp_db) + peak;
@@ -1254,8 +1526,104 @@ fn main() {
     wire_action!(on_toggle_fps, GuiAction::ToggleFps);
     wire_action!(on_toggle_nr, GuiAction::ToggleNr);
     wire_action!(on_toggle_monitor, GuiAction::ToggleMonitor);
-    wire_action!(on_cycle_voice, GuiAction::CycleVoice);
-    wire_action!(on_cycle_drc, GuiAction::CycleDrc);
+    {
+        let tx = tx.clone();
+        ui.on_set_voice(move |idx| {
+            if let Some(mode) = voice_mode_from_index(idx) {
+                let _ = tx.send(GuiAction::SetVoice(mode));
+            }
+        });
+    }
+    {
+        let tx = tx.clone();
+        let w = ui.as_weak();
+        ui.on_set_drc(move |idx| {
+            let max_lvl = w
+                .upgrade()
+                .map(|app| (app.get_drc_options().row_count().saturating_sub(2)) as u8)
+                .unwrap_or(4);
+            if let Some(target) = drc_target_from_index(idx, max_lvl) {
+                let _ = tx.send(GuiAction::SetDrc(target));
+            }
+        });
+    }
+    {
+        let tx = tx.clone();
+        let sh = Arc::clone(&shared);
+        let w = ui.as_weak();
+        ui.on_restore_previous(move || {
+            if sh.switch_busy.load(Ordering::Acquire) {
+                return;
+            }
+            if let Some(app) = w.upgrade() {
+                app.set_switch_busy(true);
+                app.set_status_banner(
+                    "Restoring previous state (removing 61-fosi-c3-comms.conf)...".into(),
+                );
+            }
+            let _ = tx.send(GuiAction::RestoreWorkSnapshot);
+        });
+    }
+    {
+        let tx = tx.clone();
+        ui.on_profile_new(move |name| {
+            let _ = tx.send(GuiAction::ProfileNew(name.to_string()));
+        });
+    }
+    {
+        let tx = tx.clone();
+        ui.on_profile_save_current(move |name| {
+            let _ = tx.send(GuiAction::ProfileSaveCurrent(name.to_string()));
+        });
+    }
+    {
+        let tx = tx.clone();
+        let sh = Arc::clone(&shared);
+        let w = ui.as_weak();
+        ui.on_profile_apply(move |idx| {
+            if sh.switch_busy.load(Ordering::Acquire) || idx < 0 {
+                return;
+            }
+            if let Some(app) = w.upgrade()
+                && let Some(name) = app.get_profile_names().row_data(idx as usize)
+            {
+                app.set_switch_busy(true);
+                app.set_status_banner(format!("Applying profile '{name}'...").into());
+                let _ = tx.send(GuiAction::ProfileApply(name.to_string()));
+            }
+        });
+    }
+    {
+        let tx = tx.clone();
+        let w = ui.as_weak();
+        ui.on_profile_rename(move |idx, new_name| {
+            if idx < 0 {
+                return;
+            }
+            if let Some(app) = w.upgrade()
+                && let Some(old_name) = app.get_profile_names().row_data(idx as usize)
+            {
+                let _ = tx.send(GuiAction::ProfileRename(
+                    old_name.to_string(),
+                    new_name.to_string(),
+                ));
+            }
+        });
+    }
+    {
+        let tx = tx.clone();
+        let w = ui.as_weak();
+        ui.on_profile_delete(move |idx| {
+            if idx < 0 {
+                return;
+            }
+            if let Some(app) = w.upgrade()
+                && let Some(name) = app.get_profile_names().row_data(idx as usize)
+            {
+                let _ = tx.send(GuiAction::ProfileDelete(name.to_string()));
+            }
+        });
+    }
     {
         let tx = tx.clone();
         let sh = Arc::clone(&shared);
@@ -1504,6 +1872,7 @@ mod tests {
             fosi_source_volume: None,
             fosi_source_muted: false,
             has_user_peq_conf: false,
+            has_user_comms_conf: false,
             has_user_rates_conf: false,
         };
         let status = DeviceStatus {
@@ -1687,6 +2056,7 @@ mod tests {
             fosi_source_volume: source_volume,
             fosi_source_muted: false,
             has_user_peq_conf: false,
+            has_user_comms_conf: false,
             has_user_rates_conf: false,
         }
     }
@@ -1809,6 +2179,8 @@ mod tests {
             banner: "Connected".into(),
             vol_cap_warning: true,
             stale_busy: false,
+            profile_names: vec![],
+            has_work_snapshot: false,
         };
         apply_snapshot(&ui, connected, &shared);
 
@@ -1895,6 +2267,8 @@ mod tests {
             banner: String::new(),
             vol_cap_warning: false,
             stale_busy: false,
+            profile_names: vec![],
+            has_work_snapshot: false,
         };
         apply_snapshot(&ui, snap, &shared);
 
@@ -1932,6 +2306,8 @@ mod tests {
             banner: String::new(),
             vol_cap_warning: false,
             stale_busy: false,
+            profile_names: vec![],
+            has_work_snapshot: false,
         };
         apply_snapshot(&ui, mic_only_muted, &shared);
         assert!(ui.get_muted());
@@ -1967,15 +2343,22 @@ mod tests {
             banner: String::new(),
             vol_cap_warning: false,
             stale_busy: false,
+            profile_names: vec!["Work MMX".into()],
+            has_work_snapshot: true,
         };
         apply_snapshot(&ui, u1_snap, &shared);
         assert!(ui.get_monitor_available());
         assert!(ui.get_monitor_enabled());
         assert!(ui.get_voice_available());
         assert_eq!(ui.get_voice_label().as_str(), "male");
+        assert_eq!(ui.get_voice_index(), 3);
         assert!(ui.get_drc_available());
         assert!(ui.get_drc_enabled());
         assert_eq!(ui.get_drc_label().as_str(), "80% (3)");
+        assert_eq!(ui.get_drc_index(), 4);
+        assert!(ui.get_has_work_snapshot());
+        assert_eq!(ui.get_profile_names().row_count(), 1);
+        assert_eq!(ui.get_selected_profile_index(), 0);
 
         // UAC 1.0 with None FW 1.6.2 fields (e.g. FW 1.4) keeps controls disabled.
         let u1_none_snap = Snapshot {
@@ -1994,11 +2377,23 @@ mod tests {
             banner: String::new(),
             vol_cap_warning: false,
             stale_busy: false,
+            profile_names: vec![],
+            has_work_snapshot: false,
         };
         apply_snapshot(&ui, u1_none_snap, &shared);
         assert!(!ui.get_monitor_available());
         assert!(!ui.get_voice_available());
         assert!(!ui.get_drc_available());
+        assert!(!ui.get_has_work_snapshot());
+        assert_eq!(ui.get_selected_profile_index(), -1);
+        assert_eq!(voice_mode_from_index(3), Some(VoiceMode::Male));
+        assert_eq!(voice_mode_from_index(99), None);
+        assert_eq!(drc_target_from_index(0, 4), Some(None));
+        assert_eq!(drc_target_from_index(-1, 4), None);
+        assert_eq!(drc_target_from_index(4, 4), Some(Some(3)));
+        assert_eq!(drc_target_from_index(6, 4), None);
+        assert_eq!(drc_index_from_state(false, 3, 4), 0);
+        assert_eq!(drc_index_from_state(true, 3, 4), 4);
     }
 
     #[test]
@@ -2012,5 +2407,36 @@ mod tests {
         assert!(!should_spawn_tray(true, &[], true));
         assert!(!should_spawn_tray(false, &[4242], true));
         assert!(!should_spawn_tray(false, &[], false));
+    }
+
+    #[test]
+    fn resolve_snapshot_with_plugins_preserves_hid_contention_warning() {
+        let pw = gui_test_pw(false, None);
+        let plugins = AudioPluginAvailability::default();
+        let snap = resolve_snapshot_from_probe_with_plugins(
+            None,
+            ProbeOutcome::Ok {
+                status: Some(Box::new(gui_test_status(
+                    "UAC2.0",
+                    false,
+                    VolumeAtten::HalfDb(40),
+                ))),
+                bands: vec![],
+                holders: vec![(999, "chromium".into())],
+            },
+            "stream closed".into(),
+            true,
+            None,
+            &pw,
+            String::new(),
+            Some(&plugins),
+        );
+        assert!(
+            snap.report
+                .items
+                .iter()
+                .any(|i| i.id == "hid_contention" && i.severity == Severity::Warn)
+        );
+        assert!(snap.report.items.iter().any(|i| i.id == "comms_plugins"));
     }
 }

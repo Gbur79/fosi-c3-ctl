@@ -814,14 +814,55 @@ pub fn detect_audio_plugins_at(
     out
 }
 
+/// Collects absolute LADSPA or LV2 plugin search paths (distro defaults + optional env var).
+pub fn collect_plugin_search_dirs(
+    defaults: &[&Path],
+    env_val: Option<&std::ffi::OsStr>,
+) -> Vec<std::path::PathBuf> {
+    let mut dirs: Vec<std::path::PathBuf> = defaults.iter().map(|p| p.to_path_buf()).collect();
+    if let Some(raw) = env_val {
+        for p in std::env::split_paths(raw) {
+            if !p.as_os_str().is_empty() && p.is_absolute() && !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    dirs
+}
+
+/// Probes standard Linux LADSPA/LV2 plugin directories (Arch, Fedora/RHEL, Debian/Ubuntu)
+/// plus `LADSPA_PATH` / `LV2_PATH` env overrides (read-only, absolute paths only).
+pub fn detect_audio_plugins_with_env(
+    ladspa_env: Option<&std::ffi::OsStr>,
+    lv2_env: Option<&std::ffi::OsStr>,
+) -> AudioPluginAvailability {
+    let ladspa_defaults = [
+        Path::new("/usr/lib/ladspa"),
+        Path::new("/usr/lib64/ladspa"),
+        Path::new("/usr/lib/x86_64-linux-gnu/ladspa"),
+        Path::new("/usr/local/lib/ladspa"),
+    ];
+    let lv2_defaults = [
+        Path::new("/usr/lib/lv2"),
+        Path::new("/usr/lib64/lv2"),
+        Path::new("/usr/lib/x86_64-linux-gnu/lv2"),
+        Path::new("/usr/local/lib/lv2"),
+    ];
+    let ladspa_bufs = collect_plugin_search_dirs(&ladspa_defaults, ladspa_env);
+    let lv2_bufs = collect_plugin_search_dirs(&lv2_defaults, lv2_env);
+    let ladspa_refs: Vec<&Path> = ladspa_bufs
+        .iter()
+        .map(std::path::PathBuf::as_path)
+        .collect();
+    let lv2_refs: Vec<&Path> = lv2_bufs.iter().map(std::path::PathBuf::as_path).collect();
+    detect_audio_plugins_at(&ladspa_refs, &lv2_refs)
+}
+
 /// Probes standard Linux LADSPA/LV2 plugin directories (read-only).
 pub fn detect_audio_plugins() -> AudioPluginAvailability {
-    detect_audio_plugins_at(
-        &[
-            Path::new("/usr/lib/ladspa"),
-            Path::new("/usr/local/lib/ladspa"),
-        ],
-        &[Path::new("/usr/lib/lv2"), Path::new("/usr/local/lib/lv2")],
+    detect_audio_plugins_with_env(
+        std::env::var_os("LADSPA_PATH").as_deref(),
+        std::env::var_os("LV2_PATH").as_deref(),
     )
 }
 
@@ -1271,5 +1312,35 @@ Filter 3: ON PK Fc 3300 Hz Gain 3.5 dB Q 1.8\n";
             found.preferred_compressor(),
             Some(CompressorPlugin::LspLv2Stereo)
         );
+    }
+
+    #[test]
+    fn collect_plugin_search_dirs_merges_abs_env_and_skips_relative_or_dups() {
+        let base = [Path::new("/usr/lib/ladspa"), Path::new("/usr/lib64/ladspa")];
+        let env_raw = std::ffi::OsString::from("relative/bad::/usr/lib/ladspa:/opt/custom/ladspa");
+        let dirs = collect_plugin_search_dirs(&base, Some(&env_raw));
+        assert_eq!(
+            dirs,
+            vec![
+                std::path::PathBuf::from("/usr/lib/ladspa"),
+                std::path::PathBuf::from("/usr/lib64/ladspa"),
+                std::path::PathBuf::from("/opt/custom/ladspa"),
+            ]
+        );
+        let no_env = collect_plugin_search_dirs(&base, None);
+        assert_eq!(no_env.len(), 2);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let custom_ladspa = tmp.path().join("ladspa");
+        let custom_lv2 = tmp.path().join("lv2");
+        std::fs::create_dir_all(&custom_ladspa).unwrap();
+        std::fs::create_dir_all(custom_lv2.join("lsp-plugins.lv2")).unwrap();
+        std::fs::write(custom_ladspa.join("sc4_1882.so"), b"").unwrap();
+        let found = detect_audio_plugins_with_env(
+            Some(custom_ladspa.as_os_str()),
+            Some(custom_lv2.as_os_str()),
+        );
+        assert!(found.has_lsp_compressor);
+        assert!(found.has_swh_compressor);
     }
 }

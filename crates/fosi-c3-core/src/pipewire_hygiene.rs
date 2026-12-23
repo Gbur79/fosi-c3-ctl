@@ -1,7 +1,8 @@
 use crate::audio::{
     PipeWireSnapshot, is_fosi_hardware_sink_name, is_safe_pw_object_name,
     non_fosi_unmuted_sink_ids, parse_fosi_pw_card_name, parse_fosi_pw_sink_name,
-    probe_pipewire_checked, resolve_config_home, set_pw_default, set_pw_sink_mute,
+    parse_fosi_pw_source_name, probe_pipewire_checked, resolve_config_home, set_pw_default,
+    set_pw_sink_mute,
 };
 use crate::exec::{PW_CMD_TIMEOUT_SECS, run_capture_timeout};
 use crate::hid::{
@@ -9,14 +10,17 @@ use crate::hid::{
     current_euid, discover_devices_at, format_unmute_hint, select_single_device,
     write_stamp_atomic,
 };
-use crate::mic::{MicHygieneSpec, check_nr_aec_conflicts, validate_mic_hygiene};
+use crate::mic::{
+    MicHygieneSpec, check_nr_aec_conflicts, mmx_330_pro_mic_hygiene, validate_mic_hygiene,
+};
 use crate::peq::{
-    ApoFullProfile, CommsCascadePlan, CompressorPlugin, validate_comms_compressor,
+    ApoFullProfile, CommsCascadePlan, CommsCascadeRequest, CompressorConfig, CompressorPlugin,
+    build_comms_clarity_cascade, detect_audio_plugins, validate_comms_compressor,
     validate_pw_filter,
 };
 use crate::profiles::{
-    WorkCallSnapshot, capture_work_snapshot, clear_work_snapshot_at, load_work_snapshot_at,
-    save_work_snapshot_at,
+    LocalProfile, ProfileEqMode, WorkCallSnapshot, capture_work_snapshot, clear_work_snapshot_at,
+    load_work_snapshot_at, save_work_snapshot_at, validate_profile,
 };
 use crate::proto::{
     EqBand, FilterType, FpsModuleEnable, GainMode, GameMode, STAGE_UNITY_MAX_HIGH_GAIN_ATTEN,
@@ -801,6 +805,61 @@ pub fn discover_fosi_pw_card() -> io::Result<Option<String>> {
 pub fn discover_fosi_pw_sink() -> io::Result<Option<String>> {
     let sinks = run_capture_timeout("pactl", &["list", "sinks", "short"], PW_CMD_TIMEOUT_SECS)?;
     Ok(parse_fosi_pw_sink_name(&sinks))
+}
+
+/// Discovers the physical Fosi Audio C3 PipeWire microphone source name dynamically
+/// (excluding `effect_output.fosi_c3_mic_mono` and `.monitor` pseudo-sources).
+pub fn discover_fosi_pw_source() -> io::Result<Option<String>> {
+    let sources = run_capture_timeout("pactl", &["list", "sources", "short"], PW_CMD_TIMEOUT_SECS)?;
+    Ok(parse_fosi_pw_source_name(&sources))
+}
+
+/// Builds and writes `61-fosi-c3-comms.conf` for a Comms Clarity Work/Call profile.
+/// Uses graceful fallback when LADSPA/LV2 compressor plugins are absent on the host.
+pub fn write_comms_clarity_conf_for_profile_at(
+    config_home: &Path,
+    headphone_query: Option<&str>,
+    with_compressor: bool,
+    mic_mono: bool,
+    mic_hpf_hz: Option<u16>,
+    dry_run: bool,
+) -> io::Result<(PathBuf, Vec<String>)> {
+    let plugins = detect_audio_plugins();
+    let req = CommsCascadeRequest {
+        headphone_query: headphone_query.map(str::to_string),
+        stage1_autoeq: None,
+        enable_stage2_comms_clarity: true,
+        compressor: with_compressor.then(CompressorConfig::default),
+    };
+    let plan = build_comms_clarity_cascade(&req, &plugins)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    let mic_hygiene = mic_mono.then(|| {
+        let mut spec = mmx_330_pro_mic_hygiene();
+        if let Some(hz) = mic_hpf_hz {
+            spec.hpf_hz = f64::from(hz);
+        }
+        spec
+    });
+    let target_sink = discover_fosi_pw_sink().ok().flatten();
+    let target_source = mic_mono
+        .then(|| discover_fosi_pw_source().ok().flatten())
+        .flatten();
+    let path = write_pw_comms_clarity_conf_at_for_target(
+        config_home,
+        &plan,
+        target_sink.as_deref(),
+        target_source.as_deref(),
+        mic_hygiene.as_ref(),
+        dry_run,
+    )?;
+    let mut warnings = plan.warnings;
+    if hybrid_peq_conf_path_at(config_home).exists() {
+        warnings.push(
+            "WARN: NO-DOUBLE-EQ — 60-fosi-c3-peq.conf is also present; disable it while using Comms Clarity"
+                .to_string(),
+        );
+    }
+    Ok((path, warnings))
 }
 
 /// Switches C3 PipeWire card to Analog Stereo Duplex so the UAC 1.0 microphone appears.
@@ -1830,6 +1889,245 @@ pub fn restore_work_snapshot_at(
     Ok(outcome)
 }
 
+/// Restores a saved pre-Work/Call snapshot, **ALWAYS removing `61-fosi-c3-comms.conf`
+/// BEFORE restoring hardware EQ** so `NO-DOUBLE-EQ` is never triggered.
+/// Leaves `61-fosi-c3-comms.conf` untouched if no snapshot exists.
+/// Preserves `Custom 1` and surfaces any `fallbacks_left_muted` warnings.
+fn restore_work_snapshot_with_comms_cleanup_using<T, D, M>(
+    lock_dir: &Path,
+    state_home: &Path,
+    config_home: &Path,
+    hidraw_root: &Path,
+    allow_untested_fw: bool,
+    deps: &mut D,
+    mute_fn: M,
+) -> Result<SwitchUacOutcome, HidError>
+where
+    T: Transport,
+    D: SwitchDeps<T>,
+    M: FnMut(u32, bool) -> io::Result<()>,
+{
+    let snap = load_work_snapshot_at(state_home)
+        .map_err(HidError::Io)?
+        .ok_or_else(|| {
+            HidError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no saved Work/Call snapshot to restore",
+            ))
+        })?;
+    let removed_comms = remove_pw_comms_clarity_conf_at(config_home, false)
+        .map_err(HidError::Io)?
+        .is_some();
+    let mut outcome = restore_work_snapshot_with(
+        lock_dir,
+        hidraw_root,
+        &snap,
+        allow_untested_fw,
+        deps,
+        mute_fn,
+    )?;
+    if removed_comms {
+        outcome.message.push_str(" | removed 61-fosi-c3-comms.conf");
+    }
+    if let Err(e) = clear_work_snapshot_at(state_home) {
+        outcome
+            .message
+            .push_str(&format!(" | WARN: failed to clear snapshot: {e}"));
+    }
+    if snap.eq_enabled && has_active_pw_eq_conf_at(config_home) {
+        outcome.message.push_str(
+            " | WARN: NO-DOUBLE-EQ — PipeWire EQ config still active while HW EQ was restored",
+        );
+    }
+    Ok(outcome)
+}
+
+/// Restores a saved pre-Work/Call snapshot under `RuntimeLock`, **ALWAYS removing
+/// `61-fosi-c3-comms.conf` BEFORE restoring hardware EQ** so `NO-DOUBLE-EQ` is never triggered.
+pub fn restore_work_snapshot_with_comms_cleanup_at(
+    lock_dir: &Path,
+    state_home: &Path,
+    config_home: &Path,
+    hidraw_root: &Path,
+    allow_untested_fw: bool,
+) -> Result<SwitchUacOutcome, HidError> {
+    let _lock = RuntimeLock::acquire(lock_dir, UAC_LOCK_TIMEOUT)?;
+    let mut deps = RealSwitchDeps;
+    restore_work_snapshot_with_comms_cleanup_using(
+        lock_dir,
+        state_home,
+        config_home,
+        hidraw_root,
+        allow_untested_fw,
+        &mut deps,
+        set_pw_sink_mute,
+    )
+}
+
+fn apply_profile_with<T, D, M>(
+    lock_dir: &Path,
+    config_home: &Path,
+    hidraw_root: &Path,
+    profile: &LocalProfile,
+    allow_untested_fw: bool,
+    deps: &mut D,
+    mute_fn: M,
+) -> Result<SwitchUacOutcome, HidError>
+where
+    T: Transport,
+    D: SwitchDeps<T>,
+    M: FnMut(u32, bool) -> io::Result<()>,
+{
+    validate_profile(profile).map_err(HidError::Io)?;
+    let mut notes: Vec<String> = Vec::new();
+
+    let mut outcome = switch_uac_mode_locked_with(
+        hidraw_root,
+        profile.uac_mode.is_uac1(),
+        allow_untested_fw,
+        deps,
+        mute_fn,
+    )?;
+    if outcome.switched {
+        let _ = deps.write_stamp(lock_dir, "uac");
+    }
+    let left = outcome.fallbacks_left_muted.clone();
+    if profile.eq_mode != ProfileEqMode::CommsClarity {
+        let removed = remove_pw_comms_clarity_conf_at(config_home, false)
+            .map_err(|e| wrap_post_switch_err("Apply Profile", &left, HidError::Io(e)))?;
+        if removed.is_some() {
+            notes.push("removed 61-fosi-c3-comms.conf".to_string());
+        }
+    }
+    let res = (|| -> Result<DeviceStatus, HidError> {
+        let mut client = deps.open_client(hidraw_root)?;
+        let fw = client.ensure_write_allowed(allow_untested_fw)?;
+        client.set_gain(profile.gain, allow_untested_fw)?;
+        let target_gm = if profile.uac_mode.is_uac1() {
+            profile.game_mode
+        } else {
+            GameMode::Off
+        };
+        client.set_game_mode(target_gm, allow_untested_fw)?;
+
+        match profile.eq_mode {
+            ProfileEqMode::Off | ProfileEqMode::PwHybrid | ProfileEqMode::CommsClarity => {
+                client.set_eq_enabled(false, allow_untested_fw)?;
+                if profile.eq_mode == ProfileEqMode::PwHybrid
+                    && !hybrid_peq_conf_path_at(config_home).exists()
+                {
+                    notes.push("NOTE: 60-fosi-c3-peq.conf not found on disk".to_string());
+                }
+            }
+            ProfileEqMode::HwPreset => {
+                if let Some(slot) = profile.eq_slot {
+                    let count = client.eq_count()?;
+                    if slot < count.total {
+                        client.set_eq_preset(slot, false, allow_untested_fw)?;
+                        client.set_eq_enabled(true, allow_untested_fw)?;
+                        notes.push(format!("EQ slot {slot} active"));
+                    } else {
+                        client.set_eq_enabled(false, allow_untested_fw)?;
+                        notes.push(format!(
+                            "WARN: EQ slot {slot} out of range ({}), EQ disabled",
+                            count.total
+                        ));
+                    }
+                } else {
+                    client.set_eq_enabled(true, allow_untested_fw)?;
+                }
+                if has_active_pw_eq_conf_at(config_home) {
+                    notes.push("WARN: NO-DOUBLE-EQ — PipeWire EQ conf still active".to_string());
+                }
+            }
+        }
+
+        if fw.supports_fps_bank_v15() && profile.uac_mode.is_uac1() {
+            if let Err(e) = client.set_ns_process(profile.ai_nr, allow_untested_fw) {
+                notes.push(format!("WARN: AI NR set failed: {e}"));
+            }
+            if let Err(e) = client.set_listen_switch(profile.monitor_opt_in, allow_untested_fw) {
+                notes.push(format!("WARN: Monitor set failed: {e}"));
+            }
+            if let Err(e) = client.set_ns_voice_mode(profile.voice_mode, allow_untested_fw) {
+                notes.push(format!("WARN: Voice set failed: {e}"));
+            }
+            if let Some(lvl) = profile.drc_level {
+                let cur = client.fps_module_enable()?;
+                let _ = client.set_fps_drc_mode(lvl, allow_untested_fw)?;
+                let _ = client.set_fps_module_enable(
+                    FpsModuleEnable { drc: true, ..cur },
+                    allow_untested_fw,
+                )?;
+                notes.push(format!("DRC level {lvl} ON"));
+            } else if profile.eq_mode == ProfileEqMode::CommsClarity
+                && let Ok(cur) = client.fps_module_enable()
+                && cur.drc
+            {
+                let _ = client.set_fps_module_enable(
+                    FpsModuleEnable { drc: false, ..cur },
+                    allow_untested_fw,
+                );
+            }
+        }
+        client.status()
+    })();
+    outcome.status = res.map_err(|e| wrap_post_switch_err("Apply Profile", &left, e))?;
+    if profile.eq_mode == ProfileEqMode::CommsClarity {
+        let (_, warns) = write_comms_clarity_conf_for_profile_at(
+            config_home,
+            profile.headphone_model.as_deref(),
+            profile.comms_compressor,
+            profile.mic_mono,
+            profile.mic_hpf_hz,
+            false,
+        )
+        .map_err(|e| wrap_post_switch_err("Apply Profile", &left, HidError::Io(e)))?;
+        notes.push("wrote 61-fosi-c3-comms.conf".to_string());
+        notes.extend(warns);
+    }
+    let _ = deps.write_stamp(lock_dir, "profile");
+    let detail = if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" | {}", notes.join("; "))
+    };
+    outcome.message = format!(
+        "Applied profile '{}' ({}, {} Gain){detail}{}",
+        profile.name,
+        if profile.uac_mode.is_uac1() {
+            "UAC 1.0"
+        } else {
+            "UAC 2.0"
+        },
+        profile.gain.label(),
+        format_muted_suffix(&outcome.fallbacks_left_muted, " | ")
+    );
+    Ok(outcome)
+}
+
+/// Applies a saved `LocalProfile` under a single `RuntimeLock` (manages `61-fosi-c3-comms.conf`
+/// lifecycle to prevent `NO-DOUBLE-EQ`).
+pub fn apply_profile_at(
+    lock_dir: &Path,
+    config_home: &Path,
+    hidraw_root: &Path,
+    profile: &LocalProfile,
+    allow_untested_fw: bool,
+) -> Result<SwitchUacOutcome, HidError> {
+    let _lock = RuntimeLock::acquire(lock_dir, UAC_LOCK_TIMEOUT)?;
+    let mut deps = RealSwitchDeps;
+    apply_profile_with(
+        lock_dir,
+        config_home,
+        hidraw_root,
+        profile,
+        allow_untested_fw,
+        &mut deps,
+        set_pw_sink_mute,
+    )
+}
+
 fn apply_music_hifi_mode_with<T, D, M>(
     lock_dir: &Path,
     hidraw_root: &Path,
@@ -1994,6 +2292,7 @@ mod tests {
             fosi_source_volume: fosi_src.map(|_| 0.8),
             fosi_source_muted: false,
             has_user_peq_conf: false,
+            has_user_comms_conf: false,
             has_user_rates_conf: false,
         }
     }
@@ -3540,5 +3839,453 @@ mod tests {
         )
         .unwrap();
         assert!(out_oob.message.contains("out of range"));
+    }
+
+    #[test]
+    fn restore_work_snapshot_with_comms_cleanup_removes_conf_before_hw_eq() {
+        let lock_dir = tempfile::tempdir().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let hidraw = tempfile::tempdir().unwrap();
+
+        let conf = comms_clarity_conf_path_at(cfg_dir.path());
+        std::fs::create_dir_all(conf.parent().unwrap()).unwrap();
+        std::fs::write(&conf, "# test comms conf\n").unwrap();
+
+        // Missing snapshot must NOT delete 61-fosi-c3-comms.conf.
+        let err = restore_work_snapshot_with_comms_cleanup_at(
+            lock_dir.path(),
+            state_dir.path(),
+            cfg_dir.path(),
+            hidraw.path(),
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, HidError::Io(e) if e.kind() == io::ErrorKind::NotFound));
+        assert!(conf.exists());
+
+        // With snapshot saved, 61-fosi-c3-comms.conf is removed BEFORE HW EQ is restored
+        // so NO-DOUBLE-EQ is never emitted (unless 60-fosi-c3-peq.conf also exists).
+        let snap = capture_work_snapshot(
+            &crate::test_support::sample_device_status(false, GainMode::Low, true, 4),
+            false,
+        );
+        save_work_snapshot_at(state_dir.path(), &snap).unwrap();
+        let mut deps = FakeDeps::new();
+        deps.pw_queue.push_back(Ok(mk_pw_snap(
+            vec![sink(1, "Fosi C3", true, false)],
+            Some(1),
+            true,
+            None,
+        )));
+        let mut r_pre = vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(false)),
+        ];
+        r_pre.extend(mk_status_replies(false, GameMode::Off, 4, 8));
+        let mut r_res = vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk_reply(Cmd::SetGainMode, &[0x00]),
+            mk_reply(Cmd::SetGameMode, &[0x00]),
+            mk_reply(Cmd::GetEqModeCount, &[8, 4]),
+            mk_reply(Cmd::GetEqModeCount, &[8, 4]),
+            mk_reply(Cmd::SetEqMode, &[0x00]),
+            mk_reply(Cmd::GetGameMode, &[0x00]),
+            mk_reply(Cmd::SetEqEnable, &[0x00]),
+        ];
+        r_res.extend(mk_status_replies(false, GameMode::Off, 4, 8));
+        deps.clients
+            .push_back(Ok(C3Client::new(ScriptedTransport::new(r_pre))));
+        deps.clients
+            .push_back(Ok(C3Client::new(ScriptedTransport::new(r_res))));
+        let out = restore_work_snapshot_with_comms_cleanup_using(
+            lock_dir.path(),
+            state_dir.path(),
+            cfg_dir.path(),
+            hidraw.path(),
+            false,
+            &mut deps,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert!(!conf.exists());
+        assert!(out.message.contains("removed 61-fosi-c3-comms.conf"));
+        assert!(!out.message.contains("NO-DOUBLE-EQ"));
+        assert_eq!(load_work_snapshot_at(state_dir.path()).unwrap(), None);
+    }
+
+    #[test]
+    fn apply_profile_with_removes_comms_conf_for_hw_eq_and_warns_on_oob_slot() {
+        let lock_dir = tempfile::tempdir().unwrap();
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let hidraw = tempfile::tempdir().unwrap();
+        let conf = comms_clarity_conf_path_at(cfg_dir.path());
+        std::fs::create_dir_all(conf.parent().unwrap()).unwrap();
+        std::fs::write(&conf, "# stale comms\n").unwrap();
+
+        let profile = LocalProfile {
+            name: "Music HW".into(),
+            uac_mode: crate::profiles::ProfileUacMode::Uac2,
+            gain: GainMode::Low,
+            eq_mode: ProfileEqMode::HwPreset,
+            eq_slot: Some(9),
+            headphone_model: None,
+            ai_nr: false,
+            monitor_opt_in: false,
+            drc_level: None,
+            voice_mode: VoiceMode::Original,
+            game_mode: GameMode::Off,
+            stepsense_preset: None,
+            comms_compressor: false,
+            mic_mono: false,
+            mic_hpf_hz: None,
+        };
+        let mut deps = FakeDeps::new();
+        deps.pw_queue.push_back(Ok(mk_pw_snap(
+            vec![sink(1, "Fosi C3", true, false)],
+            Some(1),
+            true,
+            None,
+        )));
+        let mut r_pre = vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(false)),
+        ];
+        r_pre.extend(mk_status_replies(false, GameMode::Off, 4, 8));
+        deps.clients
+            .push_back(Ok(C3Client::new(ScriptedTransport::new(r_pre))));
+
+        let mut r_apply = vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk_reply(Cmd::SetGainMode, &[0x00]),
+            mk_reply(Cmd::SetGameMode, &[0x00]),
+            mk_reply(Cmd::GetEqModeCount, &[8, 4]),
+            mk_reply(Cmd::SetEqEnable, &[0x00]),
+        ];
+        r_apply.extend(mk_status_replies(false, GameMode::Off, 4, 8));
+        deps.clients
+            .push_back(Ok(C3Client::new(ScriptedTransport::new(r_apply))));
+
+        let outcome = apply_profile_with(
+            lock_dir.path(),
+            cfg_dir.path(),
+            hidraw.path(),
+            &profile,
+            false,
+            &mut deps,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert!(!conf.exists());
+        assert!(outcome.message.contains("removed 61-fosi-c3-comms.conf"));
+        assert!(outcome.message.contains("out of range"));
+        assert!(!outcome.message.contains("NO-DOUBLE-EQ"));
+
+        // Delta 1: CommsClarity writes 61-fosi-c3-comms.conf AFTER UAC switch + HW EQ OFF,
+        // and warns NO-DOUBLE-EQ when 60-fosi-c3-peq.conf is also present on disk.
+        let hybrid_conf = hybrid_peq_conf_path_at(cfg_dir.path());
+        std::fs::write(&hybrid_conf, "# existing hybrid peq\n").unwrap();
+        let comms_profile = LocalProfile {
+            name: "Generic Comms".into(),
+            uac_mode: crate::profiles::ProfileUacMode::Uac1,
+            gain: GainMode::Low,
+            eq_mode: ProfileEqMode::CommsClarity,
+            eq_slot: None,
+            headphone_model: None,
+            ai_nr: false,
+            monitor_opt_in: false,
+            drc_level: None,
+            voice_mode: VoiceMode::Original,
+            game_mode: GameMode::Off,
+            stepsense_preset: None,
+            comms_compressor: false,
+            mic_mono: false,
+            mic_hpf_hz: None,
+        };
+        let mut deps_c = FakeDeps::new();
+        deps_c.pw_queue.push_back(Ok(mk_pw_snap(
+            vec![sink(1, "Fosi C3", true, false)],
+            Some(1),
+            true,
+            Some(2),
+        )));
+        let mut rc_pre = vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(true)),
+        ];
+        rc_pre.extend(mk_status_replies(true, GameMode::Off, 4, 8));
+        let mut rc_apply = vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk_reply(Cmd::SetGainMode, &[0x00]),
+            mk_reply(Cmd::SetGameMode, &[0x00]),
+            mk_reply(Cmd::SetEqEnable, &[0x00]),
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(true)),
+            mk_reply(Cmd::SetNsProcess, &[0x00]),
+            mk_reply(Cmd::GetNsProcess, &[0x00]),
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(true)),
+            mk_reply(Cmd::SetListenSwitch, &[0x00]),
+            mk_reply(Cmd::GetListenSwitch, &[0x00]),
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(true)),
+            mk_reply(Cmd::SetNsVoiceMode, &[0x00]),
+            mk_reply(Cmd::GetNsVoiceMode, &[0x00]),
+            mk_reply(Cmd::GetFpsModuleEnable, &[0x00, 0x00, 0x00]),
+        ];
+        rc_apply.extend(mk_status_replies(true, GameMode::Off, 4, 8));
+        deps_c
+            .clients
+            .push_back(Ok(C3Client::new(ScriptedTransport::new(rc_pre))));
+        deps_c
+            .clients
+            .push_back(Ok(C3Client::new(ScriptedTransport::new(rc_apply))));
+        let out_c = apply_profile_with(
+            lock_dir.path(),
+            cfg_dir.path(),
+            hidraw.path(),
+            &comms_profile,
+            false,
+            &mut deps_c,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert!(conf.exists());
+        assert!(out_c.message.contains("wrote 61-fosi-c3-comms.conf"));
+        assert!(out_c.message.contains("60-fosi-c3-peq.conf"));
+        assert!(out_c.message.contains("NO-DOUBLE-EQ"));
+
+        // PwHybrid emits missing-conf note only when 60-fosi-c3-peq.conf is absent.
+        let run_pw_hybrid = |cfg_path: &Path| {
+            let mut deps_h = FakeDeps::new();
+            deps_h.pw_queue.push_back(Ok(mk_pw_snap(
+                vec![sink(1, "Fosi C3", true, false)],
+                Some(1),
+                true,
+                None,
+            )));
+            let mut rh_pre = vec![
+                mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+                mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(false)),
+            ];
+            rh_pre.extend(mk_status_replies(false, GameMode::Off, 4, 8));
+            let mut rh_apply = vec![
+                mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+                mk_reply(Cmd::SetGainMode, &[0x00]),
+                mk_reply(Cmd::SetGameMode, &[0x00]),
+                mk_reply(Cmd::SetEqEnable, &[0x00]),
+            ];
+            rh_apply.extend(mk_status_replies(false, GameMode::Off, 4, 8));
+            deps_h
+                .clients
+                .push_back(Ok(C3Client::new(ScriptedTransport::new(rh_pre))));
+            deps_h
+                .clients
+                .push_back(Ok(C3Client::new(ScriptedTransport::new(rh_apply))));
+            apply_profile_with(
+                lock_dir.path(),
+                cfg_path,
+                hidraw.path(),
+                &LocalProfile {
+                    eq_mode: ProfileEqMode::PwHybrid,
+                    eq_slot: None,
+                    ..profile.clone()
+                },
+                false,
+                &mut deps_h,
+                |_, _| Ok(()),
+            )
+            .unwrap()
+        };
+        let out_h_present = run_pw_hybrid(cfg_dir.path());
+        assert!(!out_h_present.message.contains("not found on disk"));
+        let empty_cfg = tempfile::tempdir().unwrap();
+        let out_h_missing = run_pw_hybrid(empty_cfg.path());
+        assert!(
+            out_h_missing
+                .message
+                .contains("60-fosi-c3-peq.conf not found on disk")
+        );
+
+        // Exact slot boundary: 7 (< 8) enables slot 7, 8 (== 8) warns out of range.
+        let mut deps_ok = FakeDeps::new();
+        deps_ok.pw_queue.push_back(Ok(mk_pw_snap(
+            vec![sink(1, "Fosi C3", true, false)],
+            Some(1),
+            true,
+            None,
+        )));
+        let mut r7_pre = vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(false)),
+        ];
+        r7_pre.extend(mk_status_replies(false, GameMode::Off, 4, 8));
+        let mut r7_apply = vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk_reply(Cmd::SetGainMode, &[0x00]),
+            mk_reply(Cmd::SetGameMode, &[0x00]),
+            mk_reply(Cmd::GetEqModeCount, &[8, 4]),
+            mk_reply(Cmd::GetEqModeCount, &[8, 4]),
+            mk_reply(Cmd::SetEqMode, &[0x00]),
+            mk_reply(Cmd::GetGameMode, &[0x00]),
+            mk_reply(Cmd::SetEqEnable, &[0x01]),
+        ];
+        r7_apply.extend(mk_status_replies(false, GameMode::Off, 4, 8));
+        deps_ok
+            .clients
+            .push_back(Ok(C3Client::new(ScriptedTransport::new(r7_pre))));
+        deps_ok
+            .clients
+            .push_back(Ok(C3Client::new(ScriptedTransport::new(r7_apply))));
+        let out_7 = apply_profile_with(
+            lock_dir.path(),
+            empty_cfg.path(),
+            hidraw.path(),
+            &LocalProfile {
+                eq_slot: Some(7),
+                ..profile.clone()
+            },
+            false,
+            &mut deps_ok,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert!(out_7.message.contains("EQ slot 7 active"));
+
+        let mut deps_eq8 = FakeDeps::new();
+        deps_eq8.pw_queue.push_back(Ok(mk_pw_snap(
+            vec![sink(1, "Fosi C3", true, false)],
+            Some(1),
+            true,
+            None,
+        )));
+        let mut r8_pre = vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(false)),
+        ];
+        r8_pre.extend(mk_status_replies(false, GameMode::Off, 4, 8));
+        let mut r8_apply = vec![
+            mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+            mk_reply(Cmd::SetGainMode, &[0x00]),
+            mk_reply(Cmd::SetGameMode, &[0x00]),
+            mk_reply(Cmd::GetEqModeCount, &[8, 4]),
+            mk_reply(Cmd::SetEqEnable, &[0x00]),
+        ];
+        r8_apply.extend(mk_status_replies(false, GameMode::Off, 4, 8));
+        deps_eq8
+            .clients
+            .push_back(Ok(C3Client::new(ScriptedTransport::new(r8_pre))));
+        deps_eq8
+            .clients
+            .push_back(Ok(C3Client::new(ScriptedTransport::new(r8_apply))));
+        let out_8 = apply_profile_with(
+            lock_dir.path(),
+            empty_cfg.path(),
+            hidraw.path(),
+            &LocalProfile {
+                eq_slot: Some(8),
+                ..profile
+            },
+            false,
+            &mut deps_eq8,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert!(out_8.message.contains("out of range"));
+
+        // Verify DRC TX bytes: Some(2) sets drc=1, CommsClarity with None clears active drc=0.
+        let run_drc_case = |eq_mode: ProfileEqMode, drc_level: Option<u8>, initial_drc: u8| {
+            let tx_log = Rc::new(RefCell::new(Vec::new()));
+            let mut deps_d = FakeDeps::new();
+            deps_d.pw_queue.push_back(Ok(mk_pw_snap(
+                vec![sink(1, "Fosi C3", true, false)],
+                Some(1),
+                true,
+                Some(2),
+            )));
+            let mut rd_pre = vec![
+                mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+                mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(true)),
+            ];
+            rd_pre.extend(mk_status_replies(true, GameMode::Off, 4, 8));
+            let mut rd_apply = vec![
+                mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+                mk_reply(Cmd::SetGainMode, &[0x00]),
+                mk_reply(Cmd::SetGameMode, &[0x00]),
+                mk_reply(Cmd::SetEqEnable, &[0x00]),
+                mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+                mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(true)),
+                mk_reply(Cmd::SetNsProcess, &[0x00]),
+                mk_reply(Cmd::GetNsProcess, &[0x00]),
+                mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+                mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(true)),
+                mk_reply(Cmd::SetListenSwitch, &[0x00]),
+                mk_reply(Cmd::GetListenSwitch, &[0x00]),
+                mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+                mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(true)),
+                mk_reply(Cmd::SetNsVoiceMode, &[0x00]),
+                mk_reply(Cmd::GetNsVoiceMode, &[0x00]),
+                mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(true)),
+                mk_reply(Cmd::GetFpsModuleEnable, &[initial_drc, 0x00, 0x00]),
+            ];
+            if let Some(lvl) = drc_level {
+                rd_apply.extend([
+                    mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+                    mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(true)),
+                    mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+                    mk_reply(Cmd::SetFpsDrcMode, &[lvl]),
+                    mk_reply(Cmd::GetFpsDrcMode, &[lvl]),
+                    mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+                    mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(true)),
+                    mk_reply(Cmd::SetFpsModuleEnable, &[0x01, 0x00, 0x00]),
+                    mk_reply(Cmd::GetFpsModuleEnable, &[0x01, 0x00, 0x00]),
+                ]);
+            } else if eq_mode == ProfileEqMode::CommsClarity && initial_drc == 1 {
+                rd_apply.extend([
+                    mk_reply(Cmd::GetFirmwareVersion, &[0x01, 0x06, 0x02]),
+                    mk_reply(Cmd::GetCurrentUacMode, &mk_uac_payload(true)),
+                    mk_reply(Cmd::SetFpsModuleEnable, &[0x00, 0x00, 0x00]),
+                    mk_reply(Cmd::GetFpsModuleEnable, &[0x00, 0x00, 0x00]),
+                ]);
+            }
+            rd_apply.extend(mk_status_replies(true, GameMode::Off, 4, 8));
+            deps_d
+                .clients
+                .push_back(Ok(C3Client::new(ScriptedTransport::new(rd_pre))));
+            deps_d
+                .clients
+                .push_back(Ok(C3Client::new(ScriptedTransport::new_logged(
+                    rd_apply,
+                    Rc::clone(&tx_log),
+                ))));
+            let out = apply_profile_with(
+                lock_dir.path(),
+                empty_cfg.path(),
+                hidraw.path(),
+                &LocalProfile {
+                    eq_mode,
+                    drc_level,
+                    ..comms_profile.clone()
+                },
+                false,
+                &mut deps_d,
+                |_, _| Ok(()),
+            )
+            .unwrap();
+            (out, tx_log.borrow().clone())
+        };
+        let (out_drc_on, tx_on) = run_drc_case(ProfileEqMode::Off, Some(2), 0);
+        assert!(out_drc_on.message.contains("DRC level 2 ON"));
+        assert!(
+            tx_on
+                .iter()
+                .any(|w| w[2] == Cmd::SetFpsModuleEnable as u8 && w[3] == 1)
+        );
+        let (_, tx_off) = run_drc_case(ProfileEqMode::CommsClarity, None, 1);
+        assert!(
+            tx_off
+                .iter()
+                .any(|w| w[2] == Cmd::SetFpsModuleEnable as u8 && w[3] == 0)
+        );
     }
 }

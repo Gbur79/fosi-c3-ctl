@@ -1,4 +1,4 @@
-import { ScrollView } from "std-widgets.slint";
+import { ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
 
 export struct DiagnosticRow {
     id: string,
@@ -243,7 +243,7 @@ export component MainWindow inherits Window {
     in property <bool> write-certified: false;
     in property <string> uac-label: "OFFLINE";
     in property <string> fw-label: "FW —";
-    in property <string> app-version-label: "v0.2.0 · LOCAL";
+    in property <string> app-version-label: "v0.3.0 · LOCAL";
     in property <bool> app-update-clickable: false;
     in property <bool> app-update-busy: false;
     in property <string> app-update-tooltip: "";
@@ -276,9 +276,17 @@ export component MainWindow inherits Window {
     in property <bool> monitor-enabled: false;
     in property <bool> voice-available: false;
     in property <string> voice-label: "original";
+    in property <[string]> voice-options: ["original", "cartoon", "female", "male", "monster"];
+    in-out property <int> voice-index: 0;
     in property <bool> drc-available: false;
     in property <bool> drc-enabled: false;
     in property <string> drc-label: "OFF";
+    in property <[string]> drc-options: ["OFF", "20% (0)", "40% (1)", "60% (2)", "80% (3)", "100% (4)"];
+    in-out property <int> drc-index: 0;
+    in property <[string]> profile-names: [];
+    in-out property <int> selected-profile-index: -1;
+    in-out property <string> profile-name-input: "";
+    in property <bool> has-work-snapshot: false;
     in property <bool> muted: false;
     in property <bool> output-muted: false;
     in property <bool> high-gain: false;
@@ -319,8 +327,14 @@ export component MainWindow inherits Window {
     callback music-hifi-mode();
     callback toggle-nr();
     callback toggle-monitor();
-    callback cycle-voice();
-    callback cycle-drc();
+    callback set-voice(int);
+    callback set-drc(int);
+    callback profile-new(string);
+    callback profile-save-current(string);
+    callback profile-apply(int);
+    callback profile-rename(int, string);
+    callback profile-delete(int);
+    callback restore-previous();
     callback copy-safe-eq();
     callback disable-pw-peq();
     callback mic-check-hear();
@@ -1045,8 +1059,44 @@ export component MainWindow inherits Window {
                             ActionBtn { text: root.switch-uac1-label; enabled: !root.switch-busy && root.connected && !root.is-uac1; clicked => { root.switch-uac(true); } }
                             ActionBtn { text: root.nr-enabled ? "AI NR (FW 193 · exp.): ON" : "AI NR (FW 193 · exp.): OFF"; enabled: !root.switch-busy && root.is-uac1 && root.nr-available; active: root.nr-enabled; accent: #22C55E; clicked => { root.toggle-nr(); } }
                             ActionBtn { text: root.monitor-enabled ? "Mic Monitor / Sidetone: ON" : "Mic Monitor / Sidetone: OFF"; enabled: !root.switch-busy && root.is-uac1 && root.monitor-available; active: root.monitor-enabled; accent: #F59E0B; clicked => { root.toggle-monitor(); } }
-                            ActionBtn { text: "Voice Change: " + root.voice-label; enabled: !root.switch-busy && root.is-uac1 && root.voice-available; active: root.voice-label != "original"; accent: #A855F7; clicked => { root.cycle-voice(); } }
-                            ActionBtn { text: "Blast DRC: " + root.drc-label; enabled: !root.switch-busy && root.is-uac1 && root.drc-available; active: root.drc-enabled; accent: #38BDF8; clicked => { root.cycle-drc(); } }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                height: 28px;
+                                vertical-stretch: 0;
+                                Text {
+                                    text: "Voice Change:";
+                                    font-size: 11px;
+                                    color: #CBD5E1;
+                                    vertical-alignment: center;
+                                    min-width: 88px;
+                                }
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    model: root.voice-options;
+                                    current-index <=> root.voice-index;
+                                    enabled: !root.switch-busy && root.is-uac1 && root.voice-available;
+                                    selected(_) => { root.set-voice(root.voice-index); }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                height: 28px;
+                                vertical-stretch: 0;
+                                Text {
+                                    text: "Blast DRC:";
+                                    font-size: 11px;
+                                    color: #CBD5E1;
+                                    vertical-alignment: center;
+                                    min-width: 88px;
+                                }
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    model: root.drc-options;
+                                    current-index <=> root.drc-index;
+                                    enabled: !root.switch-busy && root.is-uac1 && root.drc-available;
+                                    selected(_) => { root.set-drc(root.drc-index); }
+                                }
+                            }
                             ActionBtn {
                                 text: root.mic-test-full-label;
                                 tooltip-text: root.mic-test-hint;
@@ -1080,6 +1130,58 @@ export component MainWindow inherits Window {
                             ActionBtn { text: root.mode-music-label; enabled: !root.switch-busy && root.connected; active: root.connected && !root.is-uac1; accent: #38BDF8; clicked => { root.music-hifi-mode(); } }
                             ActionBtn { text: root.switch-uac2-label; enabled: !root.switch-busy && root.connected && root.is-uac1; clicked => { root.switch-uac(false); } }
                             ActionBtn { text: "Safe Drop (-50 dB)"; danger: true; clicked => { root.panic-drop(); } }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    vertical-stretch: 0;
+                    background: #11161E;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: #1F2937;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            height: 20px;
+                            vertical-stretch: 0;
+                            alignment: space-between;
+                            Text { text: "PROFILE MANAGER (~/.config/fosi-c3/profiles.toml)"; font-size: 11px; font-weight: 700; color: #38BDF8; vertical-alignment: center; }
+                            if root.has-work-snapshot: ActionBtn {
+                                text: "Restore Previous";
+                                enabled: !root.switch-busy && root.connected;
+                                active: true;
+                                accent: #22C55E;
+                                clicked => { root.restore-previous(); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            height: 28px;
+                            vertical-stretch: 0;
+                            ComboBox {
+                                horizontal-stretch: 1;
+                                model: root.profile-names;
+                                current-index <=> root.selected-profile-index;
+                                enabled: !root.switch-busy && root.profile-names.length > 0;
+                            }
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                text <=> root.profile-name-input;
+                                placeholder-text: "Profile name (New / Save / Rename)";
+                                enabled: !root.switch-busy;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            height: 28px;
+                            vertical-stretch: 0;
+                            ActionBtn { text: "New"; enabled: !root.switch-busy && root.profile-name-input != ""; clicked => { root.profile-new(root.profile-name-input); } }
+                            ActionBtn { text: "Save Current"; enabled: !root.switch-busy && root.connected && root.profile-name-input != ""; clicked => { root.profile-save-current(root.profile-name-input); } }
+                            ActionBtn { text: "Apply"; enabled: !root.switch-busy && root.connected && root.selected-profile-index >= 0; accent: #38BDF8; clicked => { root.profile-apply(root.selected-profile-index); } }
+                            ActionBtn { text: "Rename"; enabled: !root.switch-busy && root.selected-profile-index >= 0 && root.profile-name-input != ""; clicked => { root.profile-rename(root.selected-profile-index, root.profile-name-input); } }
+                            ActionBtn { text: "Delete"; danger: true; enabled: !root.switch-busy && root.selected-profile-index >= 0; clicked => { root.profile-delete(root.selected-profile-index); } }
                         }
                     }
                 }

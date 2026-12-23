@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.3.0] - 2026-12-23
+### Added
+- **Local Profiles (`fosi-c3-core`, CLI, GUI, Tray):** Added `~/.config/fosi-c3/profiles.toml` (`schema_version = 1`, atomic `O_NOFOLLOW` `0o600`, case-insensitive duplicate rejection, `MAX_PROFILES = 64`) and `~/.local/state/fosi-c3/work_snapshot.json` (`WorkCallSnapshot` capture/load/clear). Added CLI `profile list|add|save|apply|rename|delete` (`--json` & `--dry-run`), GUI Tab 2 Profile Manager (`New`, `Save Current`, `Apply`, `Rename`, `Delete`, conditional `Restore Previous`), and Tray `Profiles` submenu (with DBusMenu `_` escaping) + `Restore Previous`.
+- **Upgraded Work / Call Mode & 4-Stage Comms Clarity (`fosi-c3-core`, CLI):** Added `PwFilterKind::{HighPass, LowPass}` (12 dB/oct RBJ biquad), `biquad_response_db`, `BUILTIN_HEADPHONES` (`beyerdynamic MMX 330 PRO` -> `DT 900 PRO X`, 48 Ω, Low Gain), `build_comms_clarity_cascade` (Stage 1..4 with graceful EQ-only fallback when `lsp-plugins`/`swh-plugins` are absent), multi-distro `detect_audio_plugins_with_env` (`/usr/lib`, `/usr/lib64`, `/usr/lib/x86_64-linux-gnu`, `/usr/local/lib` + `LADSPA_PATH`/`LV2_PATH`), `MicHygieneSpec` (`channels = 1` MONO, HPF 80..100 Hz), `61-fosi-c3-comms.conf` generator, `mode work [--snapshot] [--comms-clarity] [--monitor|--no-monitor] [--drc 0..4]`, and `mode restore` (always removes `61-fosi-c3-comms.conf` **before** restoring HW EQ; preserves `Custom 1`).
+- **Expanded `doctor` & PipeWire Source Hygiene:** Added `is_fosi_filter_chain_source_name` / `is_fosi_hardware_source_name` / `parse_fosi_pw_source_name` (excluding `effect_output.fosi_c3_mic_mono` and `.monitor`), `has_user_comms_conf`, `CommsHygieneAndPluginsRule` (`NO-DOUBLE-EQ` across `60`/`61` + 8/10-band EQ, `DOUBLE-NR`, `DOUBLE-AEC`, `WORK-CALL-DSP`, `pw_comms_conf`, `comms_plugins`), and non-destructive `mic_readiness` warnings.
+- **GUI Tab 2 Pickers:** Replaced blind Voice Change and Blast DRC cycling buttons with `ComboBox` pickers (matching Tray `a91d63a`), guarded against poll-tick dropdown dismissal.
+- **Shared Test Support:** Extracted `#[cfg(test)] pub(crate) mod test_support` with `FOSI_TEST_TRACE=1` mock diagnostics.
+
+### Fixed & Hardened
+- **`SET_FPS_EQ_BAND (185)` 15-Byte Wire Format (`hid.rs`):** Live-verified on `FW 1.6.2 (152b:21c1)` that `185` expects **15 bytes** (`[band, slot, filter_type, fc, q, gain]`, **no** `enabled` byte; `GET 186` returns 16 bytes with `enabled` at offset 2) and only commits on the active FPS slot (`fps-eq select <slot>` first). Fixed payload serialization and TX-byte assertions.
+- **`SET_GAME_CONFIG (200)` Live Verification:** Confirmed full 57-byte roundtrip (incl. `d[2]`/`d[3]`, `tag`, `desc`) on scratch slot `19` (`exact_match=True` on restore; `167/168` remain excluded per `NO-OTA-COLLISION-001`).
+- **Safe Post-Switch Comms Lifecycle & `hid_contention` Preservation:** `apply_profile_with` and CLI `mode work --comms-clarity` now write `61-fosi-c3-comms.conf` **after** UAC switching and disabling HW EQ (avoiding stale UAC 2.0 `target.object` and orphaned confs, and warning if `60-fosi-c3-peq.conf` coexists); GUI and Tray now thread `audio_plugins` through `resolve_*_from_probe_with_plugins` so `hid_contention` warnings are never overwritten.
+- **Tray Active-Mode Feedback:** Converted `Work / Call` and `Music / Hi-Fi` menu items into `Checkmark` items driven by `is_work_call_mode_active` / `is_music_hifi_mode_active`, and added `[Work/Call]` / `[Music/Hi-Fi]` badges to the tray tooltip header.
+
+### Audit Status
+- Audited & hardened: Phase 3A (`BP-NEON-20261223-FOSI-C3-P3A`), Phase 3B (`BP-NEON-20261223-FOSI-C3-P3B`), and `hid.rs::set_fps_eq_band` live-verified fix.
+- Pending audit: `update.rs`, remaining full `fosi-c3-gui` / `main.slint`, and tooling scripts.
+
 ## [0.2.0] - 2026-12-23
 ### Added
 - **FW 1.6.2 Extended Opcodes (`fosi-c3-core`):** Added `SetInputSource (176)`, `Set/GetListenSwitch (179/180)` (Mic Monitor / Sidetone), `Set/GetFpsModuleEnable (181/182)`, `Set/GetFpsEqMode (183/184)`, `Set/GetFpsEqBand (185/186)`, `Set/GetFpsEqModeName (187/188)`, `Set/GetFpsDrcMode (189/190)`, `Set/GetNsVoiceMode (195/196)`, `Set/GetFpsPreGain (198/199)`, and `Set/GetGameConfig (200/201)` (`57 B` live-verified layout on `FW 1.6.2`; `167/168` permanently excluded per `NO-OTA-COLLISION-001`).

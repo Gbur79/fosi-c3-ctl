@@ -1,6 +1,8 @@
 mod icon;
 
-use fosi_c3_core::audio::{probe_alsa_c3, probe_alsa_hw_params, probe_pipewire};
+use fosi_c3_core::audio::{
+    probe_alsa_c3, probe_alsa_hw_params, probe_pipewire, resolve_config_home, resolve_state_home,
+};
 use fosi_c3_core::doctor::{
     DoctorInput, DoctorReport, Severity, evaluate_doctor, udev_rule_exists,
 };
@@ -12,11 +14,14 @@ use fosi_c3_core::hid::{
     write_stamp_atomic,
 };
 use fosi_c3_core::mic::{MIC_TEST_LABEL_FULL, playback_s16le_stereo_ram, record_s16le_stereo_ram};
+use fosi_c3_core::peq::{AudioPluginAvailability, detect_audio_plugins};
 use fosi_c3_core::pipewire_hygiene::{
     MODE_MUSIC_HIFI_LABEL, MODE_WORK_CALL_LABEL, SWITCH_UAC1_ONLY_LABEL, SWITCH_UAC2_ONLY_LABEL,
-    apply_music_hifi_mode_at, apply_work_call_mode_at, enable_fosi_duplex_profile,
-    stage_pipewire_unity, switch_uac_mode_safe_at, toggle_game_mode_safe_at, tune_pw_allowed_rates,
+    apply_music_hifi_mode_at, apply_profile_at, apply_work_call_mode_with_snapshot_at,
+    enable_fosi_duplex_profile, restore_work_snapshot_with_comms_cleanup_at, stage_pipewire_unity,
+    switch_uac_mode_safe_at, toggle_game_mode_safe_at, tune_pw_allowed_rates,
 };
+use fosi_c3_core::profiles::{find_profile, load_profiles_at, load_work_snapshot_at};
 use fosi_c3_core::proto::{
     FpsModuleEnable, GainMode, GameMode, VoiceMode, VolumeAtten, format_drc_label, max_drc_level,
 };
@@ -46,6 +51,8 @@ struct TrayState {
     stale_busy: bool,
     app_latest_tag: Option<String>,
     app_release_url: Option<String>,
+    profile_names: Vec<String>,
+    has_work_snapshot: bool,
 }
 
 struct FosiTray {
@@ -91,6 +98,8 @@ enum TrayAction {
     SetGameMode(GameMode),
     SwitchUac(bool),
     WorkCallMode,
+    RestoreWorkSnapshot,
+    ApplyProfile(String),
     MusicHiFiMode,
     EnableDuplex,
     TuneRates,
@@ -159,6 +168,13 @@ enum WorkCmd {
     WorkCallMode {
         _guard: BusyGuard,
     },
+    RestoreWorkSnapshot {
+        _guard: BusyGuard,
+    },
+    ApplyProfile {
+        name: String,
+        _guard: BusyGuard,
+    },
     MusicHiFiMode {
         _guard: BusyGuard,
     },
@@ -198,13 +214,14 @@ fn check_release_url_allowed(url: &str) -> Result<(), String> {
     }
 }
 
-fn resolve_tray_state_from_probe(
+fn resolve_tray_state_from_probe_with_plugins(
     prev: Option<&TrayState>,
     outcome: ProbeOutcome,
     hw_params_label: String,
     udev_ok: bool,
     alsa: Option<&fosi_c3_core::audio::AlsaStreamInfo>,
     pw: &fosi_c3_core::audio::PipeWireSnapshot,
+    audio_plugins: Option<&AudioPluginAvailability>,
 ) -> TrayState {
     match outcome {
         ProbeOutcome::LockBusy => {
@@ -221,6 +238,7 @@ fn resolve_tray_state_from_probe(
                 holders: &[],
                 alsa,
                 pipewire: pw,
+                audio_plugins,
             });
             TrayState {
                 status: None,
@@ -229,6 +247,8 @@ fn resolve_tray_state_from_probe(
                 stale_busy: true,
                 app_latest_tag: prev.and_then(|p| p.app_latest_tag.clone()),
                 app_release_url: prev.and_then(|p| p.app_release_url.clone()),
+                profile_names: prev.map(|p| p.profile_names.clone()).unwrap_or_default(),
+                has_work_snapshot: prev.is_some_and(|p| p.has_work_snapshot),
             }
         }
         ProbeOutcome::Error(msg) => {
@@ -240,6 +260,7 @@ fn resolve_tray_state_from_probe(
                 holders: &[],
                 alsa,
                 pipewire: pw,
+                audio_plugins,
             });
             TrayState {
                 status: None,
@@ -248,6 +269,8 @@ fn resolve_tray_state_from_probe(
                 stale_busy: false,
                 app_latest_tag: prev.and_then(|p| p.app_latest_tag.clone()),
                 app_release_url: prev.and_then(|p| p.app_release_url.clone()),
+                profile_names: prev.map(|p| p.profile_names.clone()).unwrap_or_default(),
+                has_work_snapshot: prev.is_some_and(|p| p.has_work_snapshot),
             }
         }
         ProbeOutcome::Ok {
@@ -263,6 +286,7 @@ fn resolve_tray_state_from_probe(
                 holders: &holders,
                 alsa,
                 pipewire: pw,
+                audio_plugins,
             });
             TrayState {
                 status,
@@ -271,9 +295,31 @@ fn resolve_tray_state_from_probe(
                 stale_busy: false,
                 app_latest_tag: prev.and_then(|p| p.app_latest_tag.clone()),
                 app_release_url: prev.and_then(|p| p.app_release_url.clone()),
+                profile_names: prev.map(|p| p.profile_names.clone()).unwrap_or_default(),
+                has_work_snapshot: prev.is_some_and(|p| p.has_work_snapshot),
             }
         }
     }
+}
+
+#[cfg(test)]
+fn resolve_tray_state_from_probe(
+    prev: Option<&TrayState>,
+    outcome: ProbeOutcome,
+    hw_params_label: String,
+    udev_ok: bool,
+    alsa: Option<&fosi_c3_core::audio::AlsaStreamInfo>,
+    pw: &fosi_c3_core::audio::PipeWireSnapshot,
+) -> TrayState {
+    resolve_tray_state_from_probe_with_plugins(
+        prev,
+        outcome,
+        hw_params_label,
+        udev_ok,
+        alsa,
+        pw,
+        None,
+    )
 }
 
 fn collect_state(prev: Option<&TrayState>) -> TrayState {
@@ -294,7 +340,25 @@ fn collect_state(prev: Option<&TrayState>) -> TrayState {
         None,
     );
 
-    resolve_tray_state_from_probe(prev, outcome, hw_params_label, udev_ok, alsa.as_ref(), &pw)
+    let plugins = detect_audio_plugins();
+    let mut st = resolve_tray_state_from_probe_with_plugins(
+        prev,
+        outcome,
+        hw_params_label,
+        udev_ok,
+        alsa.as_ref(),
+        &pw,
+        Some(&plugins),
+    );
+    if let Some(cfg_home) = resolve_config_home()
+        && let Ok(file) = load_profiles_at(&cfg_home)
+    {
+        st.profile_names = file.profiles.into_iter().map(|p| p.name).collect();
+    }
+    st.has_work_snapshot = resolve_state_home()
+        .and_then(|s| load_work_snapshot_at(&s).ok().flatten())
+        .is_some();
+    st
 }
 
 fn open_client() -> Result<(RuntimeLock, C3Client<LinuxHidTransport>), fosi_c3_core::hid::HidError>
@@ -312,6 +376,21 @@ fn write_stamp_logged(op: &str) {
     }
 }
 
+fn is_work_call_mode_active(st: &DeviceStatus, has_work_snapshot: bool) -> bool {
+    st.uac_mode.is_uac1()
+        && st.game_mode == GameMode::Off
+        && (has_work_snapshot
+            || (st.eq_enabled
+                && st
+                    .active_preset
+                    .display_name()
+                    .eq_ignore_ascii_case("Voice Calls")))
+}
+
+fn is_music_hifi_mode_active(st: &DeviceStatus, has_work_snapshot: bool) -> bool {
+    !st.uac_mode.is_uac1() && !has_work_snapshot && !st.eq_enabled && st.gain == GainMode::Low
+}
+
 fn format_tooltip(state: &TrayState) -> (String, String) {
     let stale_tag = if state.stale_busy {
         " [Busy/Stale]"
@@ -326,8 +405,15 @@ fn format_tooltip(state: &TrayState) -> (String, String) {
                 .map(|d| format!("{d:.1} dB"))
                 .unwrap_or_else(|| "OUT MUTE".into());
             let mic_tag = if st.muted { " [Mic Muted]" } else { "" };
+            let mode_tag = if is_work_call_mode_active(st, state.has_work_snapshot) {
+                " [Work/Call]"
+            } else if is_music_hifi_mode_active(st, state.has_work_snapshot) {
+                " [Music/Hi-Fi]"
+            } else {
+                ""
+            };
             format!(
-                "Fosi Audio C3 ({}) | {vol}{mic_tag}{stale_tag}",
+                "Fosi Audio C3 ({}) | {vol}{mic_tag}{mode_tag}{stale_tag}",
                 st.uac_mode.display_name()
             )
         }
@@ -595,18 +681,72 @@ impl Tray for FosiTray {
         }
 
         let busy = self.switch_busy.load(Ordering::Acquire);
+        let work_active = self
+            .state
+            .status
+            .as_ref()
+            .is_some_and(|st| is_work_call_mode_active(st, self.state.has_work_snapshot));
+        let music_active = self
+            .state
+            .status
+            .as_ref()
+            .is_some_and(|st| is_music_hifi_mode_active(st, self.state.has_work_snapshot));
         let tx_work = self.event_tx.clone();
-        items.push(MenuItem::Standard(StandardItem {
+        items.push(MenuItem::Checkmark(CheckmarkItem {
             label: MODE_WORK_CALL_LABEL.into(),
+            checked: work_active,
             enabled: !busy,
             activate: Box::new(move |_| {
                 let _ = tx_work.send(TrayEvent::Action(TrayAction::WorkCallMode));
             }),
             ..Default::default()
         }));
+        if self.state.has_work_snapshot {
+            let tx_res = self.event_tx.clone();
+            items.push(MenuItem::Standard(StandardItem {
+                label: "Restore Previous".into(),
+                enabled: !busy,
+                activate: Box::new(move |_| {
+                    let _ = tx_res.send(TrayEvent::Action(TrayAction::RestoreWorkSnapshot));
+                }),
+                ..Default::default()
+            }));
+        }
+        let profile_submenu: Vec<MenuItem<Self>> = if self.state.profile_names.is_empty() {
+            vec![MenuItem::Standard(StandardItem {
+                label: "(No profiles saved)".into(),
+                enabled: false,
+                ..Default::default()
+            })]
+        } else {
+            self.state
+                .profile_names
+                .iter()
+                .map(|name| {
+                    let tx_p = self.event_tx.clone();
+                    let target_name = name.clone();
+                    MenuItem::Standard(StandardItem {
+                        label: escape_dbus_mnemonic(name),
+                        enabled: !busy,
+                        activate: Box::new(move |_| {
+                            let _ = tx_p.send(TrayEvent::Action(TrayAction::ApplyProfile(
+                                target_name.clone(),
+                            )));
+                        }),
+                        ..Default::default()
+                    })
+                })
+                .collect()
+        };
+        items.push(MenuItem::SubMenu(SubMenu {
+            label: "Profiles".into(),
+            submenu: profile_submenu,
+            ..Default::default()
+        }));
         let tx_music = self.event_tx.clone();
-        items.push(MenuItem::Standard(StandardItem {
+        items.push(MenuItem::Checkmark(CheckmarkItem {
             label: MODE_MUSIC_HIFI_LABEL.into(),
+            checked: music_active,
             enabled: !busy,
             activate: Box::new(move |_| {
                 let _ = tx_music.send(TrayEvent::Action(TrayAction::MusicHiFiMode));
@@ -927,12 +1067,71 @@ fn run_work_cmd(cmd: WorkCmd) {
             }
         }
         WorkCmd::WorkCallMode { _guard } => {
-            let res =
-                apply_work_call_mode_at(&runtime_dir(), Path::new("/sys/class/hidraw"), false);
+            let res = match resolve_state_home() {
+                Some(state_home) => apply_work_call_mode_with_snapshot_at(
+                    &runtime_dir(),
+                    &state_home,
+                    Path::new("/sys/class/hidraw"),
+                    false,
+                    Default::default(),
+                ),
+                None => Err(fosi_c3_core::hid::HidError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "missing XDG_STATE_HOME/HOME",
+                ))),
+            };
             drop(_guard);
             match res {
                 Ok(out) => eprintln!("fosi-c3-tray: {}", out.message),
                 Err(e) => eprintln!("{}", format_action_error("Work/Call mode", e)),
+            }
+        }
+        WorkCmd::RestoreWorkSnapshot { _guard } => {
+            let res = match (resolve_state_home(), resolve_config_home()) {
+                (Some(state_home), Some(cfg_home)) => restore_work_snapshot_with_comms_cleanup_at(
+                    &runtime_dir(),
+                    &state_home,
+                    &cfg_home,
+                    Path::new("/sys/class/hidraw"),
+                    false,
+                ),
+                _ => Err(fosi_c3_core::hid::HidError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "missing XDG_STATE_HOME/CONFIG_HOME",
+                ))),
+            };
+            drop(_guard);
+            match res {
+                Ok(out) => eprintln!("fosi-c3-tray: {}", out.message),
+                Err(e) => eprintln!("{}", format_action_error("Restore previous", e)),
+            }
+        }
+        WorkCmd::ApplyProfile { name, _guard } => {
+            let res = match resolve_config_home() {
+                Some(cfg_home) => load_profiles_at(&cfg_home)
+                    .map_err(fosi_c3_core::hid::HidError::Io)
+                    .and_then(|file| match find_profile(&file, &name) {
+                        Some(p) => apply_profile_at(
+                            &runtime_dir(),
+                            &cfg_home,
+                            Path::new("/sys/class/hidraw"),
+                            p,
+                            false,
+                        ),
+                        None => Err(fosi_c3_core::hid::HidError::Io(std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            format!("profile '{name}' not found"),
+                        ))),
+                    }),
+                None => Err(fosi_c3_core::hid::HidError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "missing XDG_CONFIG_HOME/HOME",
+                ))),
+            };
+            drop(_guard);
+            match res {
+                Ok(out) => eprintln!("fosi-c3-tray: {}", out.message),
+                Err(e) => eprintln!("{}", format_action_error("Apply profile", e)),
             }
         }
         WorkCmd::MusicHiFiMode { _guard } => {
@@ -1152,6 +1351,24 @@ fn main() {
                             eprintln!("{}", format_action_error("enqueue Work/Call mode", e));
                         }
                     }
+                    TrayAction::RestoreWorkSnapshot => {
+                        if let Some(guard) = try_reserve_busy(&switch_busy, Some(event_tx.clone()))
+                            && let Err(e) =
+                                work_tx.send(WorkCmd::RestoreWorkSnapshot { _guard: guard })
+                        {
+                            eprintln!("{}", format_action_error("enqueue Restore previous", e));
+                        }
+                    }
+                    TrayAction::ApplyProfile(name) => {
+                        if let Some(guard) = try_reserve_busy(&switch_busy, Some(event_tx.clone()))
+                            && let Err(e) = work_tx.send(WorkCmd::ApplyProfile {
+                                name,
+                                _guard: guard,
+                            })
+                        {
+                            eprintln!("{}", format_action_error("enqueue Apply profile", e));
+                        }
+                    }
                     TrayAction::MusicHiFiMode => {
                         if let Some(guard) = try_reserve_busy(&switch_busy, Some(event_tx.clone()))
                             && let Err(e) = work_tx.send(WorkCmd::MusicHiFiMode { _guard: guard })
@@ -1331,6 +1548,7 @@ mod tests {
             fosi_source_volume: None,
             fosi_source_muted: false,
             has_user_peq_conf: false,
+            has_user_comms_conf: false,
             has_user_rates_conf: false,
         }
     }
@@ -1357,6 +1575,8 @@ mod tests {
             stale_busy: false,
             app_latest_tag: None,
             app_release_url: None,
+            profile_names: vec![],
+            has_work_snapshot: false,
         };
         let (title, desc) = format_tooltip(&st);
         assert!(title.contains("Disconnected"));
@@ -1378,6 +1598,8 @@ mod tests {
             stale_busy: true,
             app_latest_tag: None,
             app_release_url: None,
+            profile_names: vec![],
+            has_work_snapshot: false,
         };
         let (title, _) = format_tooltip(&st);
         assert!(title.contains("(UAC 2.0)"));
@@ -1459,6 +1681,8 @@ mod tests {
                 stale_busy: false,
                 app_latest_tag: Some("v0.9.9".into()),
                 app_release_url: Some(RELEASE_PAGE_URL.into()),
+                profile_names: vec![],
+                has_work_snapshot: false,
             },
             event_tx: tx,
             switch_busy: Arc::new(AtomicBool::new(false)),
@@ -1469,6 +1693,7 @@ mod tests {
             .iter()
             .filter_map(|item| match item {
                 MenuItem::Standard(s) => Some(s.label.clone()),
+                MenuItem::Checkmark(c) => Some(c.label.clone()),
                 _ => None,
             })
             .collect();
@@ -1624,6 +1849,8 @@ mod tests {
                 stale_busy: false,
                 app_latest_tag: None,
                 app_release_url: None,
+                profile_names: vec![],
+                has_work_snapshot: false,
             },
             event_tx: tx_busy,
             switch_busy: Arc::new(AtomicBool::new(true)),
@@ -1635,15 +1862,16 @@ mod tests {
             SWITCH_UAC2_ONLY_LABEL,
             MIC_TEST_LABEL_FULL,
         ] {
-            let item = tray_busy
+            let enabled = tray_busy
                 .menu()
                 .into_iter()
                 .find_map(|m| match m {
-                    MenuItem::Standard(s) if s.label == target_label => Some(s),
+                    MenuItem::Standard(s) if s.label == target_label => Some(s.enabled),
+                    MenuItem::Checkmark(c) if c.label == target_label => Some(c.enabled),
                     _ => None,
                 })
                 .unwrap_or_else(|| panic!("missing menu item {target_label}"));
-            assert!(!item.enabled, "{target_label} must be disabled when busy");
+            assert!(!enabled, "{target_label} must be disabled when busy");
         }
 
         let (tx, rx) = mpsc::channel();
@@ -1736,9 +1964,9 @@ mod tests {
         ));
         click_chk(&mut items, &mut tray, "Main LED");
         assert!(matches!(recv_action(&rx), TrayAction::ToggleLed));
-        click_std(&mut items, &mut tray, MODE_WORK_CALL_LABEL);
+        click_chk(&mut items, &mut tray, MODE_WORK_CALL_LABEL);
         assert!(matches!(recv_action(&rx), TrayAction::WorkCallMode));
-        click_std(&mut items, &mut tray, MODE_MUSIC_HIFI_LABEL);
+        click_chk(&mut items, &mut tray, MODE_MUSIC_HIFI_LABEL);
         assert!(matches!(recv_action(&rx), TrayAction::MusicHiFiMode));
         click_std(&mut items, &mut tray, SWITCH_UAC2_ONLY_LABEL);
         assert!(matches!(recv_action(&rx), TrayAction::SwitchUac(false)));
@@ -1812,6 +2040,8 @@ mod tests {
                 stale_busy: false,
                 app_latest_tag: None,
                 app_release_url: None,
+                profile_names: vec![],
+                has_work_snapshot: false,
             },
             event_tx: tx,
             switch_busy: Arc::new(AtomicBool::new(false)),
@@ -1886,6 +2116,8 @@ mod tests {
                 stale_busy: false,
                 app_latest_tag: None,
                 app_release_url: None,
+                profile_names: vec![],
+                has_work_snapshot: false,
             },
             event_tx: tx.clone(),
             switch_busy: Arc::new(AtomicBool::new(false)),
@@ -1955,6 +2187,8 @@ mod tests {
             stale_busy: false,
             app_latest_tag: Some("v0.9.9".into()),
             app_release_url: Some(RELEASE_PAGE_URL.into()),
+            profile_names: vec!["Work_MMX".into()],
+            has_work_snapshot: true,
         };
         let worker_next = TrayState {
             hw_params_label: "S32_LE 48000 Hz".into(),
@@ -1993,5 +2227,148 @@ mod tests {
         let err = check_not_root(0).expect_err("euid=0 must be rejected");
         assert!(err.contains("euid=0"));
         assert!(check_not_root(1000).is_ok());
+    }
+
+    #[test]
+    fn menu_profiles_submenu_escapes_underscores_and_wires_restore_previous() {
+        let (tx, rx) = mpsc::channel();
+        let mut tray = FosiTray {
+            state: TrayState {
+                status: None,
+                hw_params_label: "idle".into(),
+                report: DoctorReport {
+                    schema_version: 1,
+                    grade: "A".into(),
+                    calls_grade: "A".into(),
+                    music_grade: "A".into(),
+                    items: vec![],
+                },
+                stale_busy: false,
+                app_latest_tag: None,
+                app_release_url: None,
+                profile_names: vec!["Work_MMX_330".into(), "Music_HiFi".into()],
+                has_work_snapshot: true,
+            },
+            event_tx: tx,
+            switch_busy: Arc::new(AtomicBool::new(false)),
+            mic_busy: Arc::new(AtomicBool::new(false)),
+        };
+        let mut items = tray.menu();
+        let restore = items
+            .iter_mut()
+            .find_map(|m| match m {
+                MenuItem::Standard(s) if s.label == "Restore Previous" => Some(s),
+                _ => None,
+            })
+            .expect("Restore Previous missing");
+        assert!(restore.enabled);
+        (restore.activate)(&mut tray);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(TrayEvent::Action(TrayAction::RestoreWorkSnapshot))
+        ));
+
+        let sub = items
+            .iter_mut()
+            .find_map(|m| match m {
+                MenuItem::SubMenu(s) if s.label == "Profiles" => Some(s),
+                _ => None,
+            })
+            .expect("Profiles submenu missing");
+        let prof_item = sub
+            .submenu
+            .iter_mut()
+            .find_map(|m| match m {
+                MenuItem::Standard(s) if s.label == "Work__MMX__330" => Some(s),
+                _ => None,
+            })
+            .expect("escaped profile item missing");
+        (prof_item.activate)(&mut tray);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(TrayEvent::Action(TrayAction::ApplyProfile(ref name))) if name == "Work_MMX_330"
+        ));
+    }
+
+    #[test]
+    fn resolve_tray_state_with_plugins_preserves_hid_contention_warning() {
+        let pw = empty_pw();
+        let plugins = AudioPluginAvailability::default();
+        let st = resolve_tray_state_from_probe_with_plugins(
+            None,
+            ProbeOutcome::Ok {
+                status: None,
+                bands: vec![],
+                holders: vec![(888, "chromium".into())],
+            },
+            "idle".into(),
+            true,
+            None,
+            &pw,
+            Some(&plugins),
+        );
+        assert!(
+            st.report
+                .items
+                .iter()
+                .any(|i| i.id == "hid_contention" && i.severity == Severity::Warn)
+        );
+        assert!(st.report.items.iter().any(|i| i.id == "comms_plugins"));
+    }
+
+    #[test]
+    fn mode_active_predicates_drive_tray_checkmarks_and_tooltip() {
+        let mut st_work = sample_status("UAC1.0", false);
+        st_work.game_mode = GameMode::Off;
+        st_work.eq_enabled = true;
+        st_work.active_preset.name = "Voice Calls".into();
+        assert!(is_work_call_mode_active(&st_work, false));
+        assert!(!is_music_hifi_mode_active(&st_work, false));
+
+        // Active via saved snapshot even if EQ preset name was changed.
+        st_work.eq_enabled = true;
+        st_work.active_preset.name = "Flat".into();
+        assert!(!is_work_call_mode_active(&st_work, false));
+        st_work.eq_enabled = false;
+        assert!(is_work_call_mode_active(&st_work, true));
+        assert!(!is_work_call_mode_active(&st_work, false));
+        st_work.game_mode = GameMode::FpsStepSense;
+        assert!(!is_work_call_mode_active(&st_work, true));
+
+        let mut st_music = sample_status("UAC2.0", false);
+        st_music.gain = GainMode::Low;
+        st_music.eq_enabled = false;
+        assert!(!is_work_call_mode_active(&st_music, false));
+        assert!(is_music_hifi_mode_active(&st_music, false));
+        assert!(!is_music_hifi_mode_active(&st_music, true));
+        st_music.gain = GainMode::High;
+        assert!(!is_music_hifi_mode_active(&st_music, false));
+        st_music.gain = GainMode::Low;
+        st_music.eq_enabled = true;
+        assert!(!is_music_hifi_mode_active(&st_music, false));
+
+        let tray_work = TrayState {
+            status: Some(sample_status("UAC1.0", false)),
+            hw_params_label: "idle".into(),
+            report: DoctorReport {
+                schema_version: 1,
+                grade: "A".into(),
+                calls_grade: "A".into(),
+                music_grade: "A".into(),
+                items: vec![],
+            },
+            stale_busy: false,
+            app_latest_tag: None,
+            app_release_url: None,
+            profile_names: vec![],
+            has_work_snapshot: true,
+        };
+        assert!(format_tooltip(&tray_work).0.contains("[Work/Call]"));
+        let tray_music = TrayState {
+            status: Some(sample_status("UAC2.0", false)),
+            has_work_snapshot: false,
+            ..tray_work
+        };
+        assert!(format_tooltip(&tray_music).0.contains("[Music/Hi-Fi]"));
     }
 }
