@@ -359,9 +359,16 @@ mod tests {
         assert_eq!(out.trim(), "C:ok");
         let err = retry_etxtbsy(|| run_capture_with_path("wpctl", &["fail"], Some(&raw_path)))
             .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
         assert!(err.to_string().contains("boom"));
-        assert!(new_std_command("/bin/true").is_err());
-        assert!(run_capture("sh", &[]).is_err());
+        assert_eq!(
+            new_std_command("/bin/true").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            run_capture("sh", &[]).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 
     #[test]
@@ -454,7 +461,10 @@ mod tests {
             "#!/bin/sh\nIFS= read -r in || true\nprintf '%s|%s|%s\\n' \"$FOO\" \"${BAR:-UNSET}\" \"$in\"\n",
         );
         let fake_timeout = tmp.path().join("timeout");
-        make_exec(&fake_timeout, "#!/bin/sh\nshift 3\nexec \"$@\"\n");
+        make_exec(
+            &fake_timeout,
+            "#!/bin/sh\nif [ \"$1\" != \"-k\" ] || [ \"$2\" != \"5\" ] || [ \"$3\" != \"10\" ]; then printf 'bad:%s|%s|%s\\n' \"$1\" \"$2\" \"$3\" >&2; exit 9; fi\nshift 3\nexec \"$@\"\n",
+        );
         let stdin_path = tmp.path().join("input.txt");
         fs::write(&stdin_path, "payload").unwrap();
         let raw_path = OsString::from(tmp.path().display().to_string());
@@ -551,6 +561,9 @@ mod tests {
             cmd.get_envs()
                 .any(|(k, v)| k == "LC_ALL" && v == Some(OsStr::new("C")))
         );
-        assert!(new_self_command(&outside).is_err());
+        assert_eq!(
+            new_self_command(&outside).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 }

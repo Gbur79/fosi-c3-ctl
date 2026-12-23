@@ -148,7 +148,7 @@ impl VolumeAtten {
         }
     }
 
-    /// Returns `true` if switching from `self` to `target` violates the ear-safety jump guard.
+    /// Returns `Err(SafetyError)` if switching from `self` to `target` violates the ear-safety jump guard.
     pub fn check_jump_guard(
         self,
         target: Self,
@@ -167,12 +167,14 @@ impl VolumeAtten {
                 ceiling_db: -(f64::from(HIGH_GAIN_LOUD_CEILING_ATTEN) * 0.5),
             });
         }
-        if let Self::HalfDb(cur_raw) = self
-            && target_raw < cur_raw
-            && cur_raw.saturating_sub(target_raw) > MAX_SAFE_STEP_UP_HALF_DB
-        {
+        let cur_raw = match self {
+            Self::HalfDb(r) => r,
+            Self::Mute => MAX_ATTEN_RAW,
+        };
+        let delta = cur_raw.saturating_sub(target_raw);
+        if delta > MAX_SAFE_STEP_UP_HALF_DB {
             return Err(SafetyError::StepTooLarge {
-                delta_db: f64::from(cur_raw - target_raw) * 0.5,
+                delta_db: f64::from(delta) * 0.5,
                 max_db: f64::from(MAX_SAFE_STEP_UP_HALF_DB) * 0.5,
             });
         }
@@ -189,7 +191,7 @@ impl VolumeAtten {
             }
             Self::Mute => Self::Mute,
             Self::HalfDb(raw) => {
-                let next = i16::from(raw) - delta_half_db;
+                let next = i16::from(raw).saturating_sub(delta_half_db);
                 if next > i16::from(MAX_ATTEN_RAW) {
                     Self::Mute
                 } else {
@@ -1041,6 +1043,11 @@ pub fn decode_eq_band(band_idx: u8, data: &[u8]) -> Result<EqBand, ProtoError> {
     let q = f64::from(f32::from_le_bytes([data[7], data[8], data[9], data[10]]));
     let bw = f64::from(f32::from_le_bytes([data[11], data[12], data[13], data[14]]));
     let gain = f64::from(f32::from_le_bytes([data[15], data[16], data[17], data[18]]));
+    if !freq.is_finite() || !q.is_finite() || !bw.is_finite() || !gain.is_finite() {
+        return Err(ProtoError::InvalidEqBand(format!(
+            "non-finite band {band_idx} params: fc={freq}, q={q}, bw={bw}, gain={gain}"
+        )));
+    }
     Ok(EqBand {
         index: band_idx,
         filter_type: ftype,
@@ -1052,6 +1059,13 @@ pub fn decode_eq_band(band_idx: u8, data: &[u8]) -> Result<EqBand, ProtoError> {
 }
 
 pub fn validate_eq_band_finite(band: &EqBand) -> Result<(), ProtoError> {
+    if usize::from(band.index) >= EQ_BANDS {
+        return Err(ProtoError::InvalidEqBand(format!(
+            "band index {} out of range (max {})",
+            band.index,
+            EQ_BANDS - 1
+        )));
+    }
     if !band.freq_hz.is_finite() || !(0.0..=48_000.0).contains(&band.freq_hz) {
         return Err(ProtoError::InvalidEqBand(format!(
             "band {} freq {} Hz out of range",
@@ -1165,12 +1179,35 @@ mod tests {
             VolumeAtten::from_half_db_raw(0xFF).unwrap(),
             VolumeAtten::Mute
         );
-        assert!(VolumeAtten::from_half_db_raw(0xAB).is_err());
-        assert!(VolumeAtten::from_half_db_raw(0xFE).is_err());
+        assert_eq!(
+            VolumeAtten::from_half_db_raw(0xAB),
+            Err(ProtoError::InvalidVolumeRaw(0xAB))
+        );
+        assert_eq!(
+            VolumeAtten::from_half_db_raw(0xFE),
+            Err(ProtoError::InvalidVolumeRaw(0xFE))
+        );
         assert_eq!(VolumeAtten::from_db(-25.0).unwrap().to_wire_byte(), 50);
-        assert!(VolumeAtten::from_db(0.5).is_err());
-        assert!(VolumeAtten::from_db(-85.5).is_err());
-        assert!(VolumeAtten::from_db(f64::NAN).is_err());
+        assert!(matches!(
+            VolumeAtten::from_db(0.5),
+            Err(ProtoError::InvalidVolumeDb(v)) if v.to_bits() == 0.5_f64.to_bits()
+        ));
+        assert!(matches!(
+            VolumeAtten::from_db(-85.5),
+            Err(ProtoError::InvalidVolumeDb(v)) if v.to_bits() == (-85.5_f64).to_bits()
+        ));
+        assert!(matches!(
+            VolumeAtten::from_db(f64::NAN),
+            Err(ProtoError::InvalidVolumeDb(v)) if v.is_nan()
+        ));
+        assert!(matches!(
+            VolumeAtten::from_db(f64::INFINITY),
+            Err(ProtoError::InvalidVolumeDb(v)) if v.is_infinite()
+        ));
+        assert!(matches!(
+            VolumeAtten::from_db(f64::NEG_INFINITY),
+            Err(ProtoError::InvalidVolumeDb(v)) if v.is_infinite()
+        ));
     }
 
     #[test]
@@ -1181,10 +1218,13 @@ mod tests {
                 .check_jump_guard(VolumeAtten::HalfDb(30), GainMode::Low, false)
                 .is_ok()
         );
-        assert!(matches!(
+        assert_eq!(
             low_start.check_jump_guard(VolumeAtten::HalfDb(29), GainMode::Low, false),
-            Err(SafetyError::StepTooLarge { .. })
-        ));
+            Err(SafetyError::StepTooLarge {
+                delta_db: 5.5,
+                max_db: 5.0,
+            })
+        );
         assert!(
             low_start
                 .check_jump_guard(VolumeAtten::HalfDb(29), GainMode::Low, true)
@@ -1203,13 +1243,61 @@ mod tests {
                 .check_jump_guard(VolumeAtten::Mute, GainMode::High, false)
                 .is_ok()
         );
+        assert!(
+            VolumeAtten::Mute
+                .check_jump_guard(VolumeAtten::Mute, GainMode::Low, false)
+                .is_ok()
+        );
+        assert!(
+            VolumeAtten::Mute
+                .check_jump_guard(VolumeAtten::HalfDb(0xAA), GainMode::Low, false)
+                .is_ok()
+        );
+        assert!(
+            VolumeAtten::Mute
+                .check_jump_guard(VolumeAtten::HalfDb(0xA0), GainMode::Low, false)
+                .is_ok()
+        );
+        assert_eq!(
+            VolumeAtten::Mute.check_jump_guard(VolumeAtten::HalfDb(0x9F), GainMode::Low, false),
+            Err(SafetyError::StepTooLarge {
+                delta_db: 5.5,
+                max_db: 5.0,
+            })
+        );
+        assert_eq!(
+            VolumeAtten::Mute.check_jump_guard(VolumeAtten::HalfDb(0x00), GainMode::Low, false),
+            Err(SafetyError::StepTooLarge {
+                delta_db: 85.0,
+                max_db: 5.0,
+            })
+        );
+        assert!(
+            VolumeAtten::Mute
+                .check_jump_guard(VolumeAtten::HalfDb(0x00), GainMode::Low, true)
+                .is_ok()
+        );
     }
 
     #[test]
     fn volume_step_louder_and_quieter_transitions() {
         assert_eq!(VolumeAtten::Mute.step_louder(1), VolumeAtten::HalfDb(0xAA));
+        assert_eq!(VolumeAtten::Mute.step_louder(0), VolumeAtten::Mute);
         assert_eq!(VolumeAtten::Mute.step_louder(-2), VolumeAtten::Mute);
+        assert_eq!(VolumeAtten::Mute.step_louder(i16::MIN), VolumeAtten::Mute);
+        assert_eq!(
+            VolumeAtten::Mute.step_louder(i16::MAX),
+            VolumeAtten::HalfDb(0)
+        );
         assert_eq!(VolumeAtten::HalfDb(0xAA).step_louder(-1), VolumeAtten::Mute);
+        assert_eq!(
+            VolumeAtten::HalfDb(50).step_louder(i16::MIN),
+            VolumeAtten::Mute
+        );
+        assert_eq!(
+            VolumeAtten::HalfDb(50).step_louder(i16::MAX),
+            VolumeAtten::HalfDb(0)
+        );
         assert_eq!(
             VolumeAtten::HalfDb(2).step_louder(5),
             VolumeAtten::HalfDb(0)
@@ -1254,12 +1342,43 @@ mod tests {
         let fw2 = FirmwareVersion::from_wire(&[0x02, 0x00, 0x00]).unwrap();
         assert!(!fw2.is_write_certified());
         assert!(fw2.supports_uac1_24bit());
-        assert!(FirmwareVersion::from_wire(&[0x01, 0x03]).is_err());
+        assert_eq!(
+            FirmwareVersion::from_wire(&[0x01, 0x03]),
+            Err(ProtoError::ShortReply {
+                cmd: Cmd::GetFirmwareVersion as u8,
+                got: 2,
+                need: 3,
+            })
+        );
         assert_eq!(preset_display_name("暗区突围"), "Arena Breakout");
         assert_eq!(preset_display_name("战地6"), "Battlefield 6");
         assert_eq!(preset_display_name("user 1"), "Custom 1");
-        assert!(validate_fps_game_select_guard(0x152A, 0x8977, fw16, 2, 5).is_ok());
-        assert!(validate_fps_game_select_guard(0x152A, 0x8977, fw16, 6, 1).is_err());
+        assert_eq!(
+            validate_fps_game_select_guard(0x152A, 0x8977, fw16, 2, 5),
+            Ok([2, 5])
+        );
+        assert_eq!(
+            validate_fps_game_select_guard(0x152A, 0x8977, fw16, 6, 1),
+            Err(SafetyError::OtaCollisionGuard {
+                game_id: 6,
+                level: 1,
+            })
+        );
+        assert_eq!(
+            validate_fps_game_select_guard(0x152A, 0x8977, fw16, 1, 6),
+            Err(SafetyError::OtaCollisionGuard {
+                game_id: 1,
+                level: 6,
+            })
+        );
+        assert_eq!(
+            validate_fps_game_select_guard(0x1532, 0x0292, fw16, 1, 1),
+            Err(SafetyError::UntestedFirmware(fw16))
+        );
+        assert_eq!(
+            validate_fps_game_select_guard(0x152A, 0x8977, fw, 1, 1),
+            Err(SafetyError::UntestedFirmware(fw))
+        );
     }
 
     #[test]
@@ -1268,8 +1387,18 @@ mod tests {
         assert_eq!(pkt.len(), WIRE_LEN);
         assert_eq!(&pkt[0..4], &[0x01, 0x77, 147, 0x32]);
         assert!(parse_reply(Cmd::SetVolume, &pkt).is_ok());
-        assert!(parse_reply(Cmd::GetVolume, &pkt).is_err());
-        assert!(build_packet(Cmd::GetVolume, &[0u8; PAYLOAD_LEN - 1]).is_err());
+        assert_eq!(
+            parse_reply(Cmd::GetVolume, &pkt),
+            Err(ProtoError::InvalidHeader {
+                cmd: Cmd::GetVolume as u8,
+                got: [0x01, 0x77, 147],
+            })
+        );
+        assert!(build_packet(Cmd::GetVolume, &[0u8; PAYLOAD_LEN - 2]).is_ok());
+        assert_eq!(
+            build_packet(Cmd::GetVolume, &[0u8; PAYLOAD_LEN - 1]),
+            Err(ProtoError::PayloadTooLong(PAYLOAD_LEN - 1))
+        );
         let nr = build_packet(Cmd::SetNsProcess, &[1]).unwrap();
         assert_eq!(&nr[0..4], &[0x01, 0x77, 193, 1]);
         assert!(parse_reply(Cmd::SetNsProcess, &nr).is_ok());
@@ -1293,6 +1422,34 @@ mod tests {
         assert!((dec.freq_hz - 1000.0).abs() < 1e-3);
         assert!((dec.gain_db - (-3.5)).abs() < 1e-3);
 
+        assert_eq!(
+            decode_eq_band(3, &enc[..18]),
+            Err(ProtoError::ShortReply {
+                cmd: Cmd::GetEqParams as u8,
+                got: 18,
+                need: 19,
+            })
+        );
+        let mut bad_ft = enc;
+        bad_ft[2] = 1;
+        assert_eq!(
+            decode_eq_band(3, &bad_ft),
+            Err(ProtoError::InvalidFilterType(1))
+        );
+        for (offset, bad_val) in [
+            (3usize, f32::NAN),
+            (7, f32::INFINITY),
+            (11, f32::NEG_INFINITY),
+            (15, f32::NAN),
+        ] {
+            let mut raw = enc;
+            raw[offset..offset + 4].copy_from_slice(&bad_val.to_le_bytes());
+            assert!(
+                matches!(decode_eq_band(3, &raw), Err(ProtoError::InvalidEqBand(_))),
+                "offset={offset} bad_val={bad_val}"
+            );
+        }
+
         let uac_raw = b"\x02UAC2.0\x00\x00UAC1.0\x00\x00";
         let modes = parse_uac_mode_list(uac_raw).unwrap();
         assert_eq!(modes.len(), 2);
@@ -1300,6 +1457,29 @@ mod tests {
         assert_eq!(modes[0].display_name(), "UAC 2.0");
         assert!(modes[1].is_uac1());
         assert_eq!(modes[1].display_name(), "UAC 1.0");
+        assert_eq!(
+            parse_uac_mode_list(&[]),
+            Err(ProtoError::ShortReply {
+                cmd: Cmd::GetUacModeInfo as u8,
+                got: 0,
+                need: 1,
+            })
+        );
+        let mut capped_raw = vec![6u8];
+        for i in 0..6 {
+            let mut entry = [0u8; 8];
+            let label = format!("M{i}");
+            entry[..label.len()].copy_from_slice(label.as_bytes());
+            capped_raw.extend_from_slice(&entry);
+        }
+        let capped = parse_uac_mode_list(&capped_raw).unwrap();
+        assert_eq!(capped.len(), 4);
+        assert_eq!(capped[3].index, 3);
+        let trunc_and_empty = b"\x03\x00\x00\x00\x00\x00\x00\x00\x00UAC1.0\x00\x00short";
+        let parsed = parse_uac_mode_list(trunc_and_empty).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].index, 1);
+        assert_eq!(parsed[0].name, "UAC1.0");
         assert_eq!(format_uac_label("UAC 2.0"), "UAC 2.0");
         assert_eq!(format_uac_label("UAC 1.0"), "UAC 1.0");
         assert_eq!(format_uac_label("UAC3.0"), "UAC3.0");
@@ -1313,6 +1493,16 @@ mod tests {
             name: "   ".into(),
         };
         assert_eq!(empty_uac2.display_name(), "UAC 2.0");
+    }
+
+    #[test]
+    fn decode_cstr_handles_nul_whitespace_and_invalid_utf8() {
+        assert_eq!(decode_cstr(&[]), "");
+        assert_eq!(decode_cstr(b"\x00\x00\x00"), "");
+        assert_eq!(decode_cstr(b"abc\x00def"), "abc");
+        assert_eq!(decode_cstr(b"abcdef"), "abcdef");
+        assert_eq!(decode_cstr(b"  hi  \x00ignored"), "hi");
+        assert_eq!(decode_cstr(b"ab\xffcd\x00"), "ab\u{FFFD}cd");
     }
 
     #[test]
@@ -1330,9 +1520,22 @@ mod tests {
         let hdr = encode_preset_header(7, -3, "abcdefghijklmnoé").unwrap();
         assert_eq!(&hdr[5..20], b"abcdefghijklmno");
         assert_eq!(hdr[20], 0);
+        assert!(encode_preset_header(7, -50, "min").is_ok());
+        assert!(encode_preset_header(7, 0, "max").is_ok());
+        assert_eq!(
+            encode_preset_header(7, -51, "low"),
+            Err(ProtoError::InvalidPreamp(-51))
+        );
+        assert_eq!(
+            encode_preset_header(7, 1, "high"),
+            Err(ProtoError::InvalidPreamp(1))
+        );
         assert_eq!(truncate_utf8_bytes("abcd", 16), b"abcd");
         assert_eq!(truncate_utf8_bytes("abcd", 4), b"abcd");
         assert_eq!(truncate_utf8_bytes("ąęćżźńółś", 5), "ąę".as_bytes());
+        assert_eq!(truncate_utf8_bytes("😀a", 3), b"");
+        assert_eq!(truncate_utf8_bytes("😀a", 4), "😀".as_bytes());
+        assert_eq!(truncate_utf8_bytes("abcd", 0), b"");
         assert_eq!(truncate_utf8_bytes("", 4), b"");
 
         let good = EqBand {
@@ -1344,6 +1547,27 @@ mod tests {
             gain_db: -2.0,
         };
         assert!(validate_eq_band_finite(&good).is_ok());
+        assert!(
+            validate_eq_band_finite(&EqBand {
+                index: (EQ_BANDS - 1) as u8,
+                ..good.clone()
+            })
+            .is_ok()
+        );
+        assert!(matches!(
+            validate_eq_band_finite(&EqBand {
+                index: EQ_BANDS as u8,
+                ..good.clone()
+            }),
+            Err(ProtoError::InvalidEqBand(_))
+        ));
+        assert!(matches!(
+            validate_eq_band_finite(&EqBand {
+                index: 99,
+                ..good.clone()
+            }),
+            Err(ProtoError::InvalidEqBand(_))
+        ));
         assert!(
             validate_eq_band_finite(&EqBand {
                 freq_hz: 0.0,
