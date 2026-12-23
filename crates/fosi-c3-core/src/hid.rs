@@ -1231,7 +1231,13 @@ impl<T: Transport> C3Client<T> {
         self.fps_eq_pre_gain(slot)
     }
 
-    /// Writes one band on a writable custom 10-band FPS PEQ slot (`SET_FPS_EQ_BAND` = 185; mirrors 186).
+    /// Writes one band on a writable custom 10-band FPS PEQ slot (`SET_FPS_EQ_BAND` = 185).
+    ///
+    /// Live-verified on `FW 1.6.2 (152b:21c1)`:
+    /// - Wire payload is **15 bytes** (`[band, slot, filter_type, fc, q, gain]`, **no** `enabled`
+    ///   byte; `GET_FPS_EQ_BAND` = 186 returns 16 bytes with `enabled` at offset 2).
+    /// - Firmware only commits `185` when `band.mode` is the currently active FPS slot
+    ///   (`set_fps_eq_mode(slot)` first); on inactive slots it ACKs without changing storage.
     pub fn set_fps_eq_band(
         &mut self,
         band: &FpsEqBand,
@@ -1243,14 +1249,13 @@ impl<T: Transport> C3Client<T> {
             allow_untested_fw,
             "FPS EQ Band Write (FW 185)",
         )?;
-        let mut payload = [0u8; 16];
+        let mut payload = [0u8; 15];
         payload[0] = band.band;
         payload[1] = band.mode;
-        payload[2] = u8::from(band.enabled);
-        payload[3] = band.filter_type.to_wire();
-        payload[4..8].copy_from_slice(&band.freq_hz.to_le_bytes());
-        payload[8..12].copy_from_slice(&band.q.to_le_bytes());
-        payload[12..16].copy_from_slice(&band.gain_db.to_le_bytes());
+        payload[2] = band.filter_type.to_wire();
+        payload[3..7].copy_from_slice(&band.freq_hz.to_le_bytes());
+        payload[7..11].copy_from_slice(&band.q.to_le_bytes());
+        payload[11..15].copy_from_slice(&band.gain_db.to_le_bytes());
         let _ = self.query_write(Cmd::SetFpsEqBand, &payload)?;
         self.fps_eq_band(band.band, band.mode)
     }
@@ -3210,10 +3215,11 @@ mod tests {
         assert_eq!(pg_tx[3], 0);
         assert_eq!(&pg_tx[4..8], &(-3.5_f32).to_le_bytes());
         let bd_tx = find_tx(Cmd::SetFpsEqBand);
-        assert_eq!(&bd_tx[3..7], &[0, 0, 1, 1]);
-        assert_eq!(&bd_tx[7..11], &120.0_f32.to_le_bytes());
-        assert_eq!(&bd_tx[11..15], &1.5_f32.to_le_bytes());
-        assert_eq!(&bd_tx[15..19], &2.0_f32.to_le_bytes());
+        assert_eq!(&bd_tx[3..6], &[0, 0, 1]);
+        assert_eq!(&bd_tx[6..10], &120.0_f32.to_le_bytes());
+        assert_eq!(&bd_tx[10..14], &1.5_f32.to_le_bytes());
+        assert_eq!(&bd_tx[14..18], &2.0_f32.to_le_bytes());
+        assert_eq!(bd_tx[18], 0);
         let cfg_tx = find_tx(Cmd::SetGameConfig);
         assert_eq!(&cfg_tx[3..3 + cfg_wire.len()], &cfg_wire[..]);
         assert!(matches!(
