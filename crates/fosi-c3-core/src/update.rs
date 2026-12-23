@@ -1099,7 +1099,7 @@ where
         ));
     }
     let tray_bin = repo_root.join("target/release/fosi-c3-tray");
-    if tray_bin.is_file()
+    if tray_bin.symlink_metadata().is_ok()
         && let Err(err) = check_zero_gl(&tray_bin)
     {
         return Err(format_rollback_outcome(
@@ -1816,10 +1816,40 @@ mod tests {
         assert!(err.contains("ZERO-GL violation") && err.contains("rolled back HEAD to"));
 
         calls.borrow_mut().clear();
-        let ok =
-            execute_git_update_inner(dir.path(), "v0.3.2", make_runner(None, false), |_| Ok(()))
-                .unwrap();
+        let mut checked = Vec::new();
+        let ok = execute_git_update_inner(dir.path(), "v0.3.2", make_runner(None, false), |p| {
+            checked.push(p.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(ok, "Updated to v0.3.2 and verified ZERO-GL");
+        assert_eq!(checked, vec![dir.path().join("target/release/fosi-c3-gui")]);
+
+        // Dangling symlink at target/release/fosi-c3-tray must fail closed and trigger rollback.
+        let release_dir = dir.path().join("target/release");
+        fs::create_dir_all(&release_dir).unwrap();
+        let tray_link = release_dir.join("fosi-c3-tray");
+        std::os::unix::fs::symlink(dir.path().join("nonexistent-tray-target"), &tray_link).unwrap();
+        assert!(tray_link.symlink_metadata().is_ok());
+        assert!(!tray_link.is_file());
+        calls.borrow_mut().clear();
+        let err = execute_git_update_inner(dir.path(), "v0.3.2", make_runner(None, false), |p| {
+            if p == tray_link {
+                check_zero_gl_binary(p)
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert!(
+            err.contains("refusing non-regular binary path"),
+            "unexpected err: {err}"
+        );
+        assert!(
+            err.contains("rolled back HEAD to"),
+            "missing rollback notice: {err}"
+        );
+        assert!(calls.borrow().contains(&"rollback"));
     }
 
     #[test]
