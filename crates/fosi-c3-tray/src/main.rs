@@ -17,14 +17,16 @@ use fosi_c3_core::pipewire_hygiene::{
     apply_music_hifi_mode_at, apply_work_call_mode_at, enable_fosi_duplex_profile,
     stage_pipewire_unity, switch_uac_mode_safe_at, toggle_game_mode_safe_at, tune_pw_allowed_rates,
 };
-use fosi_c3_core::proto::{GainMode, GameMode, VolumeAtten, format_drc_label};
+use fosi_c3_core::proto::{
+    FpsModuleEnable, GainMode, GameMode, VoiceMode, VolumeAtten, format_drc_label, max_drc_level,
+};
 use fosi_c3_core::update::{
     RELEASE_PAGE_URL, check_upstream_release, is_allowed_release_url,
     resolve_tray_app_versions_with,
 };
 use icon::{TrayIconState, build_icon_pixmaps};
 use ksni::blocking::TrayMethods;
-use ksni::menu::{CheckmarkItem, StandardItem};
+use ksni::menu::{CheckmarkItem, RadioGroup, RadioItem, StandardItem, SubMenu};
 use ksni::{Category, MenuItem, Status, ToolTip, Tray};
 use std::path::Path;
 use std::process::Child;
@@ -83,8 +85,8 @@ enum TrayAction {
     ToggleEq,
     ToggleNr,
     ToggleMonitor,
-    CycleVoice,
-    CycleDrc,
+    SetVoice(VoiceMode),
+    SetDrc(Option<u8>),
     DisableEq,
     SetGameMode(GameMode),
     SwitchUac(bool),
@@ -146,8 +148,8 @@ enum WorkCmd {
     ToggleEq,
     ToggleNr,
     ToggleMonitor,
-    CycleVoice,
-    CycleDrc,
+    SetVoice(VoiceMode),
+    SetDrc(Option<u8>),
     DisableEq,
     SetGameMode(GameMode),
     SwitchUac {
@@ -482,23 +484,70 @@ impl Tray for FosiTray {
                     }));
                 }
                 if let Some(vm) = st.ns_voice_mode {
+                    const VOICES: [VoiceMode; 5] = [
+                        VoiceMode::Original,
+                        VoiceMode::Cartoon,
+                        VoiceMode::Female,
+                        VoiceMode::Male,
+                        VoiceMode::Monster,
+                    ];
+                    let selected = VOICES.iter().position(|&v| v == vm).unwrap_or(0);
                     let tx_v = self.event_tx.clone();
-                    items.push(MenuItem::Standard(StandardItem {
+                    items.push(MenuItem::SubMenu(SubMenu {
                         label: format!("Voice: {}", vm.label()),
-                        activate: Box::new(move |_| {
-                            let _ = tx_v.send(TrayEvent::Action(TrayAction::CycleVoice));
-                        }),
+                        submenu: vec![MenuItem::RadioGroup(RadioGroup {
+                            selected,
+                            select: Box::new(move |_, idx| {
+                                if let Some(&mode) = VOICES.get(idx) {
+                                    let _ =
+                                        tx_v.send(TrayEvent::Action(TrayAction::SetVoice(mode)));
+                                }
+                            }),
+                            options: VOICES
+                                .iter()
+                                .map(|v| RadioItem {
+                                    label: v.label().into(),
+                                    ..Default::default()
+                                })
+                                .collect(),
+                        })],
                         ..Default::default()
                     }));
                 }
                 if let Some(mod_en) = st.fps_module_enable {
+                    let cur_lvl = st.fps_drc_mode.unwrap_or(0);
+                    let max_lvl = max_drc_level(st.firmware).unwrap_or(1);
+                    let lbl = format_drc_label(mod_en.drc, cur_lvl);
+                    let selected = if mod_en.drc {
+                        usize::from(cur_lvl.min(max_lvl)) + 1
+                    } else {
+                        0
+                    };
+                    let mut options = vec![RadioItem {
+                        label: "OFF".into(),
+                        ..Default::default()
+                    }];
+                    for lvl in 0..=max_lvl {
+                        options.push(RadioItem {
+                            label: format_drc_label(true, lvl).into(),
+                            ..Default::default()
+                        });
+                    }
                     let tx_d = self.event_tx.clone();
-                    let lbl = format_drc_label(mod_en.drc, st.fps_drc_mode.unwrap_or(0));
-                    items.push(MenuItem::Standard(StandardItem {
+                    items.push(MenuItem::SubMenu(SubMenu {
                         label: format!("Blast DRC: {lbl}"),
-                        activate: Box::new(move |_| {
-                            let _ = tx_d.send(TrayEvent::Action(TrayAction::CycleDrc));
-                        }),
+                        submenu: vec![MenuItem::RadioGroup(RadioGroup {
+                            selected,
+                            select: Box::new(move |_, idx| {
+                                let target = if idx == 0 {
+                                    None
+                                } else {
+                                    u8::try_from(idx - 1).ok().filter(|&l| l <= max_lvl)
+                                };
+                                let _ = tx_d.send(TrayEvent::Action(TrayAction::SetDrc(target)));
+                            }),
+                            options,
+                        })],
                         ..Default::default()
                     }));
                 }
@@ -780,24 +829,39 @@ fn run_work_cmd(cmd: WorkCmd) {
             }
             Err(e) => eprintln!("{}", format_action_error("toggle monitor", e)),
         },
-        WorkCmd::CycleVoice => match open_client() {
+        WorkCmd::SetVoice(mode) => match open_client() {
+            Ok((_l, mut c)) => match c.set_ns_voice_mode(mode, false) {
+                Ok(_) => write_stamp_logged("voice"),
+                Err(e) => eprintln!("{}", format_action_error("set voice mode", e)),
+            },
+            Err(e) => eprintln!("{}", format_action_error("set voice mode", e)),
+        },
+        WorkCmd::SetDrc(level) => match open_client() {
             Ok((_l, mut c)) => {
-                match c
-                    .ns_voice_mode()
-                    .and_then(|vm| c.set_ns_voice_mode(vm.next(), false))
-                {
-                    Ok(_) => write_stamp_logged("voice"),
-                    Err(e) => eprintln!("{}", format_action_error("cycle voice", e)),
+                let res = (|| -> Result<(), fosi_c3_core::hid::HidError> {
+                    let cur_en = c.fps_module_enable()?;
+                    let enable = match level {
+                        Some(lvl) => {
+                            let _ = c.set_fps_drc_mode(lvl, false)?;
+                            true
+                        }
+                        None => false,
+                    };
+                    let _ = c.set_fps_module_enable(
+                        FpsModuleEnable {
+                            drc: enable,
+                            ..cur_en
+                        },
+                        false,
+                    )?;
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => write_stamp_logged("drc"),
+                    Err(e) => eprintln!("{}", format_action_error("set DRC", e)),
                 }
             }
-            Err(e) => eprintln!("{}", format_action_error("cycle voice", e)),
-        },
-        WorkCmd::CycleDrc => match open_client() {
-            Ok((_l, mut c)) => match c.cycle_drc(false) {
-                Ok(_) => write_stamp_logged("drc"),
-                Err(e) => eprintln!("{}", format_action_error("cycle DRC", e)),
-            },
-            Err(e) => eprintln!("{}", format_action_error("cycle DRC", e)),
+            Err(e) => eprintln!("{}", format_action_error("set DRC", e)),
         },
         WorkCmd::ToggleGain => match open_client() {
             Ok((_l, mut c)) => match c.gain().and_then(|cur| {
@@ -1104,11 +1168,11 @@ fn main() {
                     TrayAction::ToggleMonitor => {
                         let _ = work_tx.send(WorkCmd::ToggleMonitor);
                     }
-                    TrayAction::CycleVoice => {
-                        let _ = work_tx.send(WorkCmd::CycleVoice);
+                    TrayAction::SetVoice(mode) => {
+                        let _ = work_tx.send(WorkCmd::SetVoice(mode));
                     }
-                    TrayAction::CycleDrc => {
-                        let _ = work_tx.send(WorkCmd::CycleDrc);
+                    TrayAction::SetDrc(level) => {
+                        let _ = work_tx.send(WorkCmd::SetDrc(level));
                     }
                     TrayAction::ToggleGain => {
                         let _ = work_tx.send(WorkCmd::ToggleGain);
@@ -1633,10 +1697,34 @@ mod tests {
         assert!(matches!(recv_action(&rx), TrayAction::ToggleNr));
         click_chk(&mut items, &mut tray, "Mic Monitor (Sidetone)");
         assert!(matches!(recv_action(&rx), TrayAction::ToggleMonitor));
-        click_std(&mut items, &mut tray, "Voice: original");
-        assert!(matches!(recv_action(&rx), TrayAction::CycleVoice));
-        click_std(&mut items, &mut tray, "Blast DRC: OFF");
-        assert!(matches!(recv_action(&rx), TrayAction::CycleDrc));
+        let select_sub_radio = |items: &mut [MenuItem<FosiTray>],
+                                target: &mut FosiTray,
+                                label: &str,
+                                want_selected: usize,
+                                click_idx: usize| {
+            let sub = items
+                .iter_mut()
+                .find_map(|m| match m {
+                    MenuItem::SubMenu(s) if s.label == label => Some(s),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing submenu {label}"));
+            let group = match sub.submenu.first_mut() {
+                Some(MenuItem::RadioGroup(g)) => g,
+                _ => panic!("submenu {label} missing RadioGroup"),
+            };
+            assert_eq!(group.selected, want_selected, "{label} selected mismatch");
+            (group.select)(target, click_idx);
+        };
+        select_sub_radio(&mut items, &mut tray, "Voice: original", 0, 3);
+        assert!(matches!(
+            recv_action(&rx),
+            TrayAction::SetVoice(VoiceMode::Male)
+        ));
+        select_sub_radio(&mut items, &mut tray, "Blast DRC: OFF", 0, 4);
+        assert!(matches!(recv_action(&rx), TrayAction::SetDrc(Some(3))));
+        select_sub_radio(&mut items, &mut tray, "Blast DRC: OFF", 0, 0);
+        assert!(matches!(recv_action(&rx), TrayAction::SetDrc(None)));
         click_chk(&mut items, &mut tray, "High Gain");
         assert!(matches!(recv_action(&rx), TrayAction::ToggleGain));
         click_chk(&mut items, &mut tray, "EQ (CLASIC)");
