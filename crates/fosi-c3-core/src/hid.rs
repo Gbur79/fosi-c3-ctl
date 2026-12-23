@@ -1922,7 +1922,7 @@ pub fn probe_holders_and_status(
     }
 }
 
-fn open_regular_nofollow(path: &Path) -> io::Result<File> {
+pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)

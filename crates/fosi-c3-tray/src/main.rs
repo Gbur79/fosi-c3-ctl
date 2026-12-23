@@ -26,7 +26,7 @@ use fosi_c3_core::proto::{
     FpsModuleEnable, GainMode, GameMode, VoiceMode, VolumeAtten, format_drc_label, max_drc_level,
 };
 use fosi_c3_core::update::{
-    RELEASE_PAGE_URL, check_upstream_release, is_allowed_release_url,
+    RELEASE_PAGE_URL, check_upstream_release_detailed, is_allowed_release_url,
     resolve_tray_app_versions_with,
 };
 use icon::{TrayIconState, build_icon_pixmaps};
@@ -51,6 +51,7 @@ struct TrayState {
     stale_busy: bool,
     app_latest_tag: Option<String>,
     app_release_url: Option<String>,
+    app_update_note: Option<String>,
     profile_names: Vec<String>,
     has_work_snapshot: bool,
 }
@@ -110,7 +111,11 @@ enum TrayAction {
 
 enum TrayEvent {
     Action(TrayAction),
-    AppUpdate { tag: String, url: String },
+    AppUpdate {
+        tag: Option<String>,
+        url: Option<String>,
+        note: Option<String>,
+    },
     StateReady(Box<TrayState>),
     BusyChanged,
 }
@@ -192,6 +197,7 @@ fn escape_dbus_mnemonic(text: &str) -> String {
 fn merge_worker_state(current: &TrayState, mut next: TrayState) -> TrayState {
     next.app_latest_tag = current.app_latest_tag.clone();
     next.app_release_url = current.app_release_url.clone();
+    next.app_update_note = current.app_update_note.clone();
     next
 }
 
@@ -247,6 +253,7 @@ fn resolve_tray_state_from_probe_with_plugins(
                 stale_busy: true,
                 app_latest_tag: prev.and_then(|p| p.app_latest_tag.clone()),
                 app_release_url: prev.and_then(|p| p.app_release_url.clone()),
+                app_update_note: prev.and_then(|p| p.app_update_note.clone()),
                 profile_names: prev.map(|p| p.profile_names.clone()).unwrap_or_default(),
                 has_work_snapshot: prev.is_some_and(|p| p.has_work_snapshot),
             }
@@ -269,6 +276,7 @@ fn resolve_tray_state_from_probe_with_plugins(
                 stale_busy: false,
                 app_latest_tag: prev.and_then(|p| p.app_latest_tag.clone()),
                 app_release_url: prev.and_then(|p| p.app_release_url.clone()),
+                app_update_note: prev.and_then(|p| p.app_update_note.clone()),
                 profile_names: prev.map(|p| p.profile_names.clone()).unwrap_or_default(),
                 has_work_snapshot: prev.is_some_and(|p| p.has_work_snapshot),
             }
@@ -295,6 +303,7 @@ fn resolve_tray_state_from_probe_with_plugins(
                 stale_busy: false,
                 app_latest_tag: prev.and_then(|p| p.app_latest_tag.clone()),
                 app_release_url: prev.and_then(|p| p.app_release_url.clone()),
+                app_update_note: prev.and_then(|p| p.app_update_note.clone()),
                 profile_names: prev.map(|p| p.profile_names.clone()).unwrap_or_default(),
                 has_work_snapshot: prev.is_some_and(|p| p.has_work_snapshot),
             }
@@ -799,8 +808,12 @@ impl Tray for FosiTray {
                 }));
             }
             None => {
+                let label = match self.state.app_update_note.as_deref() {
+                    Some(note) => format!("App v{run_ver} (update check: {note})"),
+                    None => format!("App v{run_ver} (DAC FW separate)"),
+                };
                 items.push(MenuItem::Standard(StandardItem {
-                    label: escape_dbus_mnemonic(&format!("App v{run_ver} (DAC FW separate)")),
+                    label: escape_dbus_mnemonic(&label),
                     enabled: false,
                     ..Default::default()
                 }));
@@ -1275,12 +1288,19 @@ fn main() {
     if let Err(e) = std::thread::Builder::new()
         .name("tray-update-check".into())
         .spawn(move || {
-            if let Some(rel) = check_upstream_release(false) {
-                let _ = upd_tx.send(TrayEvent::AppUpdate {
-                    tag: rel.tag_name,
-                    url: rel.html_url,
-                });
+            let outcome = check_upstream_release_detailed(false);
+            if let Some(ref w) = outcome.cache_warning {
+                eprintln!("{}", format_action_error("release cache", w));
             }
+            if let Some(ref err) = outcome.error {
+                eprintln!("{}", format_action_error("release check", err));
+            }
+            let note = outcome.status_note();
+            let (tag, url) = match outcome.release {
+                Some(rel) => (Some(rel.tag_name), Some(rel.html_url)),
+                None => (None, None),
+            };
+            let _ = upd_tx.send(TrayEvent::AppUpdate { tag, url, note });
         })
     {
         eprintln!("{}", format_action_error("spawn tray-update-check", e));
@@ -1428,12 +1448,14 @@ fn main() {
                     TrayAction::Refresh => {}
                 }
             }
-            Ok(TrayEvent::AppUpdate { tag, url }) => {
-                last_state.app_latest_tag = Some(tag.clone());
-                last_state.app_release_url = Some(url.clone());
+            Ok(TrayEvent::AppUpdate { tag, url, note }) => {
+                last_state.app_latest_tag = tag.clone();
+                last_state.app_release_url = url.clone();
+                last_state.app_update_note = note.clone();
                 handle.update(|t| {
-                    t.state.app_latest_tag = Some(tag);
-                    t.state.app_release_url = Some(url);
+                    t.state.app_latest_tag = tag;
+                    t.state.app_release_url = url;
+                    t.state.app_update_note = note;
                 });
             }
             Ok(TrayEvent::StateReady(next)) => {
@@ -1585,6 +1607,7 @@ mod tests {
             stale_busy: false,
             app_latest_tag: None,
             app_release_url: None,
+            app_update_note: None,
             profile_names: vec![],
             has_work_snapshot: false,
         };
@@ -1608,6 +1631,7 @@ mod tests {
             stale_busy: true,
             app_latest_tag: None,
             app_release_url: None,
+            app_update_note: None,
             profile_names: vec![],
             has_work_snapshot: false,
         };
@@ -1691,6 +1715,7 @@ mod tests {
                 stale_busy: false,
                 app_latest_tag: Some("v0.9.9".into()),
                 app_release_url: Some(RELEASE_PAGE_URL.into()),
+                app_update_note: None,
                 profile_names: vec![],
                 has_work_snapshot: false,
             },
@@ -1734,6 +1759,7 @@ mod tests {
             state: TrayState {
                 app_latest_tag: None,
                 app_release_url: None,
+                app_update_note: None,
                 ..tray.state.clone()
             },
             event_tx: tx2,
@@ -1749,6 +1775,28 @@ mod tests {
             })
             .expect("missing app version info menu item");
         assert!(!info_item.enabled);
+
+        let (tx3, _rx3) = mpsc::channel();
+        let tray_err = FosiTray {
+            state: TrayState {
+                app_latest_tag: None,
+                app_release_url: None,
+                app_update_note: Some("GitHub API rate limit (HTTP 429)".into()),
+                ..tray.state.clone()
+            },
+            event_tx: tx3,
+            switch_busy: Arc::new(AtomicBool::new(false)),
+            mic_busy: Arc::new(AtomicBool::new(false)),
+        };
+        let err_item = tray_err
+            .menu()
+            .into_iter()
+            .find_map(|item| match item {
+                MenuItem::Standard(s) if s.label.contains("HTTP 429") => Some(s),
+                _ => None,
+            })
+            .expect("missing app update error menu item");
+        assert!(!err_item.enabled);
         assert!(labels.contains(&MODE_WORK_CALL_LABEL.to_string()));
         assert!(labels.contains(&MODE_MUSIC_HIFI_LABEL.to_string()));
         assert!(labels.contains(&SWITCH_UAC1_ONLY_LABEL.to_string()));
@@ -1859,6 +1907,7 @@ mod tests {
                 stale_busy: false,
                 app_latest_tag: None,
                 app_release_url: None,
+                app_update_note: None,
                 profile_names: vec![],
                 has_work_snapshot: false,
             },
@@ -2050,6 +2099,7 @@ mod tests {
                 stale_busy: false,
                 app_latest_tag: None,
                 app_release_url: None,
+                app_update_note: None,
                 profile_names: vec![],
                 has_work_snapshot: false,
             },
@@ -2126,6 +2176,7 @@ mod tests {
                 stale_busy: false,
                 app_latest_tag: None,
                 app_release_url: None,
+                app_update_note: None,
                 profile_names: vec![],
                 has_work_snapshot: false,
             },
@@ -2197,6 +2248,7 @@ mod tests {
             stale_busy: false,
             app_latest_tag: Some("v0.9.9".into()),
             app_release_url: Some(RELEASE_PAGE_URL.into()),
+            app_update_note: Some("HTTP 429".into()),
             profile_names: vec!["Work_MMX".into()],
             has_work_snapshot: true,
         };
@@ -2204,12 +2256,14 @@ mod tests {
             hw_params_label: "S32_LE 48000 Hz".into(),
             app_latest_tag: None,
             app_release_url: None,
+            app_update_note: None,
             ..cur.clone()
         };
         let merged = merge_worker_state(&cur, worker_next);
         assert_eq!(merged.hw_params_label, "S32_LE 48000 Hz");
         assert_eq!(merged.app_latest_tag.as_deref(), Some("v0.9.9"));
         assert_eq!(merged.app_release_url.as_deref(), Some(RELEASE_PAGE_URL));
+        assert_eq!(merged.app_update_note.as_deref(), Some("HTTP 429"));
 
         assert!(!action_needs_state_refresh(&TrayAction::OpenGui));
         assert!(!action_needs_state_refresh(&TrayAction::OpenReleasePage(
@@ -2256,6 +2310,7 @@ mod tests {
                 stale_busy: false,
                 app_latest_tag: None,
                 app_release_url: None,
+                app_update_note: None,
                 profile_names: vec!["Work_MMX_330".into(), "Music_HiFi".into()],
                 has_work_snapshot: true,
             },
@@ -2370,6 +2425,7 @@ mod tests {
             stale_busy: false,
             app_latest_tag: None,
             app_release_url: None,
+            app_update_note: None,
             profile_names: vec![],
             has_work_snapshot: true,
         };

@@ -1,12 +1,14 @@
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Exact bare basenames allowed for subprocess execution via [`new_std_command`].
 pub const ALLOWED_BINS: &[&str] = &[
     "amixer",
+    "cargo",
     "curl",
     "fosi-c3-gui",
     "git",
@@ -28,6 +30,17 @@ const FALLBACK_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 /// Default wall-clock timeout (seconds) for PipeWire/ALSA helper subprocesses.
 pub const PW_CMD_TIMEOUT_SECS: u64 = 4;
+
+/// Default `timeout -k` grace period (seconds) before escalating from SIGTERM to SIGKILL.
+pub const DEFAULT_KILL_AFTER_SECS: u64 = 2;
+
+/// Optional environment and stdin overrides for [`run_capture_timeout_ext`].
+#[derive(Default)]
+pub struct TimeoutExecOpts<'a> {
+    pub env_set: &'a [(&'a str, &'a str)],
+    pub env_remove: &'a [&'a str],
+    pub stdin_file: Option<File>,
+}
 
 fn sanitize_path_dirs(raw_path: Option<&OsStr>) -> Vec<PathBuf> {
     let filtered: Vec<PathBuf> = raw_path
@@ -170,21 +183,33 @@ pub fn run_capture(program: &str, args: &[&str]) -> io::Result<String> {
     run_capture_with_path(program, args, std::env::var_os("PATH").as_deref())
 }
 
-fn run_capture_timeout_with_path(
+fn run_capture_timeout_opts_with_path(
     program: &str,
     args: &[&str],
     timeout_secs: u64,
+    kill_after_secs: u64,
+    opts: TimeoutExecOpts<'_>,
     raw_path: Option<&OsStr>,
 ) -> io::Result<String> {
     let (resolved, _) = resolve_program_in(program, raw_path)?;
     let secs = timeout_secs.max(1).to_string();
-    let out = new_std_command_with_path("timeout", raw_path)?
-        .arg("-k")
-        .arg("2")
+    let kill_secs = kill_after_secs.max(1).to_string();
+    let mut cmd = new_std_command_with_path("timeout", raw_path)?;
+    cmd.arg("-k")
+        .arg(&kill_secs)
         .arg(&secs)
         .arg(&resolved)
-        .args(args)
-        .output()?;
+        .args(args);
+    for (k, v) in opts.env_set {
+        cmd.env(k, v);
+    }
+    for k in opts.env_remove {
+        cmd.env_remove(k);
+    }
+    if let Some(file) = opts.stdin_file {
+        cmd.stdin(Stdio::from(file));
+    }
+    let out = cmd.output()?;
     if !out.status.success() {
         if matches!(out.status.code(), Some(124 | 137)) {
             return Err(io::Error::new(
@@ -201,13 +226,34 @@ fn run_capture_timeout_with_path(
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-/// Runs an allowlisted bare binary bounded by GNU `timeout -k 2 <secs>` and returns UTF-8 stdout
-/// on exit 0. Maps timeout exit codes (`124`, `137`) to [`io::ErrorKind::TimedOut`].
-pub fn run_capture_timeout(program: &str, args: &[&str], timeout_secs: u64) -> io::Result<String> {
-    run_capture_timeout_with_path(
+/// Runs an allowlisted bare binary bounded by GNU `timeout -k <kill_after_secs> <timeout_secs>`
+/// with optional environment overrides and an already-opened `stdin` file descriptor.
+pub fn run_capture_timeout_ext(
+    program: &str,
+    args: &[&str],
+    timeout_secs: u64,
+    kill_after_secs: u64,
+    opts: TimeoutExecOpts<'_>,
+) -> io::Result<String> {
+    run_capture_timeout_opts_with_path(
         program,
         args,
         timeout_secs,
+        kill_after_secs,
+        opts,
+        std::env::var_os("PATH").as_deref(),
+    )
+}
+
+/// Runs an allowlisted bare binary bounded by GNU `timeout -k 2 <secs>` and returns UTF-8 stdout
+/// on exit 0. Maps timeout exit codes (`124`, `137`) to [`io::ErrorKind::TimedOut`].
+pub fn run_capture_timeout(program: &str, args: &[&str], timeout_secs: u64) -> io::Result<String> {
+    run_capture_timeout_opts_with_path(
+        program,
+        args,
+        timeout_secs,
+        DEFAULT_KILL_AFTER_SECS,
+        TimeoutExecOpts::default(),
         std::env::var_os("PATH").as_deref(),
     )
 }
@@ -318,27 +364,92 @@ mod tests {
         );
         let raw_path = OsString::from(format!(":.:{}", tmp.path().display()));
 
-        let out = run_capture_timeout_with_path("wpctl", &["status"], 0, Some(&raw_path)).unwrap();
-        assert_eq!(out.trim(), format!("C|-k|2|1|{}|status", target.display()));
+        let out = run_capture_timeout_opts_with_path(
+            "wpctl",
+            &["status"],
+            0,
+            0,
+            TimeoutExecOpts::default(),
+            Some(&raw_path),
+        )
+        .unwrap();
+        assert_eq!(out.trim(), format!("C|-k|1|1|{}|status", target.display()));
 
         for code in ["t124", "t137"] {
-            let err =
-                run_capture_timeout_with_path("wpctl", &[code], 3, Some(&raw_path)).unwrap_err();
+            let err = run_capture_timeout_opts_with_path(
+                "wpctl",
+                &[code],
+                3,
+                DEFAULT_KILL_AFTER_SECS,
+                TimeoutExecOpts::default(),
+                Some(&raw_path),
+            )
+            .unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::TimedOut, "code={code}");
         }
 
-        let err =
-            run_capture_timeout_with_path("wpctl", &["fail"], 3, Some(&raw_path)).unwrap_err();
+        let err = run_capture_timeout_opts_with_path(
+            "wpctl",
+            &["fail"],
+            3,
+            DEFAULT_KILL_AFTER_SECS,
+            TimeoutExecOpts::default(),
+            Some(&raw_path),
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Other);
         assert!(err.to_string().contains("err"));
 
-        let err = run_capture_timeout_with_path("sh", &["-c", "echo hi"], 3, Some(&raw_path))
-            .unwrap_err();
+        let err = run_capture_timeout_opts_with_path(
+            "sh",
+            &["-c", "echo hi"],
+            3,
+            DEFAULT_KILL_AFTER_SECS,
+            TimeoutExecOpts::default(),
+            Some(&raw_path),
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 
-        let err =
-            run_capture_timeout_with_path("/usr/bin/wpctl", &[], 3, Some(&raw_path)).unwrap_err();
+        let err = run_capture_timeout_opts_with_path(
+            "/usr/bin/wpctl",
+            &[],
+            3,
+            DEFAULT_KILL_AFTER_SECS,
+            TimeoutExecOpts::default(),
+            Some(&raw_path),
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn run_capture_timeout_ext_applies_env_and_stdin_and_allowlists_cargo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cargo_bin = tmp.path().join("cargo");
+        make_exec(
+            &cargo_bin,
+            "#!/bin/sh\nIFS= read -r in || true\nprintf '%s|%s|%s\\n' \"$FOO\" \"${BAR:-UNSET}\" \"$in\"\n",
+        );
+        let fake_timeout = tmp.path().join("timeout");
+        make_exec(&fake_timeout, "#!/bin/sh\nshift 3\nexec \"$@\"\n");
+        let stdin_path = tmp.path().join("input.txt");
+        fs::write(&stdin_path, "payload").unwrap();
+        let stdin_file = File::open(&stdin_path).unwrap();
+        let raw_path = OsString::from(tmp.path().display().to_string());
+        let opts = TimeoutExecOpts {
+            env_set: &[("FOO", "set_val"), ("BAR", "temp_val")],
+            env_remove: &["BAR"],
+            stdin_file: Some(stdin_file),
+        };
+        let out =
+            run_capture_timeout_opts_with_path("cargo", &[], 10, 5, opts, Some(&raw_path)).unwrap();
+        assert_eq!(out.trim(), "set_val|UNSET|payload");
+        assert!(
+            run_capture_timeout("git", &["--version"], 5)
+                .unwrap()
+                .contains("git")
+        );
     }
 
     #[test]

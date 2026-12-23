@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.2] - 2026-12-23
+### Fixed & Hardened
+- **Updater & Release Verification Hardening (`fosi-c3-core::update`, `exec.rs`, `hid.rs` — `BP-NEON-20261223-FOSI-C3-RFC-C`):**
+  - Tightened `is_allowed_release_url` to reject empty `/releases/`, `.`/`..`/empty segments, percent-encoding, and non-ASCII characters; added `validate_release_entry` across API fetch, cache read, and cache write.
+  - Hardened release cache (`get_release_cache_path_from` rejects relative env vars, `read_cached_release_checked` uses `read_bounded` `O_NOFOLLOW | O_NONBLOCK` + literal `65_537` cap distinguishing `NotFound` from symlink/FIFO/corrupt/oversized, `write_cached_release` reuses atomic `0o600` `write_file_atomic_nofollow_mode`).
+  - Added structured `ReleaseError`, `ReleaseCheckOutcome`, `parse_curl_release_response` (strict 3-digit HTTP trailer, `body.len() > 65_536`, explicit `429`/rate-limit `403`/non-2xx/timeout/offline classification), `sanitize_inline`, and `ReleaseError::short_label()` so untrusted stderr/tags/URLs never inject control chars or bloat GUI tooltips / DBusMenu items.
+  - Hardened `SHA256SUMS` (`<= 65_536 B`, safe filename check, `verify_file_against_sha256sums`), `compute_file_sha256` (`open_regular_nofollow` fd piped to allowlisted timeout-bounded `sha256sum -` — zero symlink TOCTOU), and `check_zero_gl_binary` (`symlink_metadata().is_file()` + timeout-bounded `ldd --`).
+  - Closed `exec.rs` allowlist bypass by adding `"cargo"` to `ALLOWED_BINS` and adding `TimeoutExecOpts` + `run_capture_timeout_ext`; routed all `git`/build steps in `execute_git_update_at` through timeouts with `GIT_TERMINAL_PROMPT=0`, pre-merge `manifest_path` & `is_valid_git_oid` checks, and honest rollback status reporting (`format_rollback_outcome`).
+- **GUI & Tray Update Error Parity (`fosi-c3-gui`, `fosi-c3-tray`):** Wired both callers to `check_upstream_release_detailed(false)`, logging full errors/cache warnings to `stderr` and displaying concise single-line `status_note()` reasons (offline, HTTP 429/403/5xx, timeout, corrupt cache) instead of silently claiming `offline`.
+
+### Audit Status
+- Priority 1 modules complete: `hid.rs`, `pipewire_hygiene.rs`, and `update.rs` (`BP-NEON-20261223-FOSI-C3-RFC-C`).
+- Pending audit: Priority 2 (`fosi-c3-gui`, `main.slint`, `fosi-c3` CLI, `proto.rs`, `exec.rs` full review).
+
 ## [0.3.1] - 2026-12-23
 ### Added
 - **Offline AutoEQ for Comms Clarity (`fosi-c3-core`, CLI):** Added optional `--autoeq <file.txt>` to `fosi-c3 mode work --comms-clarity`, wired directly into `CommsCascadeRequest.stage1_autoeq` via `write_comms_clarity_conf_for_profile_with_autoeq_at` (100% offline, `read_bounded` `O_NOFOLLOW | O_NONBLOCK` + `65_536 B` cap, rejects missing/empty/comment-only/invalid APO files and `--autoeq` without `--comms-clarity` before any device/PipeWire mutation, full `--dry-run` & `--json` output).

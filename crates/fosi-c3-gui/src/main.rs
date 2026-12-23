@@ -39,8 +39,9 @@ use fosi_c3_core::proto::{
     max_drc_level,
 };
 use fosi_c3_core::update::{
-    AppUpdateView, InstallOrigin, check_upstream_release, detect_install_origin,
-    execute_git_update_at, format_app_update_view, is_allowed_release_url,
+    AppUpdateView, InstallOrigin, check_upstream_release_detailed, detect_install_origin,
+    execute_git_update_at, format_app_update_view, format_app_update_view_with_status,
+    is_allowed_release_url,
 };
 use peq_plot::{PLOT_HEIGHT, PLOT_WIDTH, render_peq_rgba};
 use slint::{Color, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
@@ -1270,12 +1271,21 @@ fn main() {
             .name("update-check".into())
             .spawn(move || {
                 let (origin, repo_root) = detect_install_origin();
-                let rel = check_upstream_release(false);
-                let view = format_app_update_view(
+                let outcome = check_upstream_release_detailed(false);
+                if let Some(ref w) = outcome.cache_warning {
+                    eprintln!("fosi-c3-gui: release cache warning: {w}");
+                }
+                if let Some(ref err) = outcome.error {
+                    eprintln!("fosi-c3-gui: release check failed: {err}");
+                }
+                let status_note = outcome.status_note();
+                let rel = outcome.release.as_ref();
+                let view = format_app_update_view_with_status(
                     fosi_c3_core::VERSION,
-                    rel.as_ref().map(|r| r.tag_name.as_str()),
-                    rel.as_ref().map(|r| r.html_url.as_str()),
+                    rel.map(|r| r.tag_name.as_str()),
+                    rel.map(|r| r.html_url.as_str()),
                     origin,
+                    status_note.as_deref(),
                 );
                 if let Ok(mut guard) = ctx_bg.lock() {
                     *guard = AppUpdateContext {
