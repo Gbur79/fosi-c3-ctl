@@ -13,8 +13,8 @@ use fosi_c3_core::peq::{
     safe_hardware_preamp_db, safe_import_preamp_db, worst_case_peak_boost_db,
 };
 use fosi_c3_core::pipewire_hygiene::{
-    CommsClarityApplyOpts, WorkModeOptions, apply_music_hifi_mode_at, apply_profile_at,
-    apply_work_call_comms_clarity_opts_at, apply_work_call_mode_opts_at,
+    CommsClarityApplyOpts, UacSwitchPreview, WorkModeOptions, apply_music_hifi_mode_at,
+    apply_profile_at, apply_work_call_comms_clarity_opts_at, apply_work_call_mode_opts_at,
     apply_work_call_mode_with_snapshot_at, enable_fosi_duplex_profile, preview_uac_switch_at,
     remove_pw_hybrid_peq_conf, restore_work_snapshot_with_comms_cleanup_at,
     set_game_mode_locked_at, stage_pipewire_unity, switch_uac_mode_safe_at, tune_pw_allowed_rates,
@@ -27,7 +27,7 @@ use fosi_c3_core::profiles::{
 };
 use fosi_c3_core::proto::{
     FPS_EQ_BANDS, FpsEqBand, FpsEqFilterType, FpsModuleEnable, GAME_CONFIG_COUNT, GainMode,
-    GameMode, InputSource, VoiceMode, VolumeAtten, fps_eq_layout, preset_display_name,
+    GameMode, InputSource, UacMode, VoiceMode, VolumeAtten, fps_eq_layout, preset_display_name,
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -57,8 +57,14 @@ fn parse_globals(args: &[String]) -> Result<GlobalFlags, String> {
     let mut target = None;
     let mut rest = Vec::new();
     let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
+    while let Some(arg) = args.get(i) {
+        match arg.as_str() {
+            "--" => {
+                if let Some(tail) = args.get(i + 1..) {
+                    rest.extend(tail.iter().cloned());
+                }
+                break;
+            }
             "--json" => json = true,
             "--force" => force = true,
             "--dry-run" => dry_run = true,
@@ -118,13 +124,13 @@ fn format_help_text() -> String {
          \x20 pipewire tune-rates            Generate 50-fosi-c3-rates.conf (44.1..384 kHz)\n\
          \x20 pipewire enable-duplex         Unhide UAC 1.0 mic via Analog Stereo Duplex profile\n\
          \x20 pipewire stage-unity           Safe unity staging (lowers HW first + readback)\n\
-         \x20 vol [raw|XdB|mute|+N|-N]       Get or set CS43131 0.5 dB attenuation (0x00..0xAA, mute)\n\
+         \x20 vol [raw|XdB|mute|+N|-N]       Get or set CS43131 0.5 dB attenuation (0x00..0xAA, mute; `--` ok before -N)\n\
          \x20 panic                          Instant safe drop: Low Gain + -50.0 dB\n\
          \x20 gain [low|high|toggle]         Get or set amplifier gain stage\n\
          \x20 mute [on|off|toggle]           Get or set hardware MIC mute switch (177/178; output mute is `vol mute`)\n\
          \x20 led [on|off|toggle]            Get or set main LED\n\
-         \x20 game [off|fps|spatial]         Get or set gaming DSP mode (mutually exclusive with EQ)\n\
-         \x20 uac                            Show current UAC mode & mic availability\n\
+         \x20 game [off|fps|spatial] [--dry-run]  Get or set gaming DSP mode (mutually exclusive with EQ)\n\
+         \x20 uac [get]                      Show current UAC mode & mic availability\n\
          \x20 uac set <1|2> [--dry-run]      Safe UAC 1.0/2.0 switch (NO-HDMI-BLAST-001 guard)\n\
          \x20 mode <work [--snapshot] [--comms-clarity [--autoeq <file.txt>]] [--monitor|--no-monitor] [--drc 0..4]|restore|music>\n\
          \x20                                1-click Work/Call, Restore Previous, or Music/Hi-Fi mode\n\
@@ -187,13 +193,561 @@ fn parse_vol_arg(arg: &str, cur: VolumeAtten) -> Result<VolumeAtten, String> {
     VolumeAtten::from_half_db_raw(raw).map_err(|e| e.to_string())
 }
 
-fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let flags = parse_globals(args)?;
+#[derive(Debug)]
+enum RunError {
+    Plain(Box<dyn std::error::Error>),
+    JsonReported(String),
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Plain(err) => write!(f, "{err}"),
+            Self::JsonReported(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for RunError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Plain(err) => Some(err.as_ref()),
+            Self::JsonReported(_) => None,
+        }
+    }
+}
+
+fn format_json_error(command: &str, message: &str) -> Result<String, serde_json::Error> {
+    serde_json::to_string_pretty(&serde_json::json!({
+        "ok": false,
+        "command": command,
+        "error": message,
+    }))
+}
+
+fn emit_command_result(
+    command: &str,
+    json: bool,
+    res: Result<String, String>,
+) -> Result<(), RunError> {
+    match res {
+        Ok(out) => {
+            println!("{out}");
+            Ok(())
+        }
+        Err(err) if json => match format_json_error(command, &err) {
+            Ok(payload) => {
+                println!("{payload}");
+                Err(RunError::JsonReported(err))
+            }
+            Err(ser_err) => Err(RunError::Plain(ser_err.into())),
+        },
+        Err(err) => Err(RunError::Plain(err.into())),
+    }
+}
+
+fn supports_dry_run(rest: &[String]) -> bool {
+    let cmd = rest.first().map(String::as_str).unwrap_or("");
+    let arg1 = rest.get(1).map(String::as_str);
+    match cmd {
+        "vol" | "gain" | "mute" | "led" | "nr" | "monitor" | "voice" | "drc" => arg1.is_none(),
+        "eq" => match arg1.unwrap_or("list") {
+            "enable" => rest.get(2).is_none(),
+            "use" => false,
+            _ => true,
+        },
+        "fps-eq" => !matches!(
+            arg1.unwrap_or("list"),
+            "select" | "name" | "preamp" | "set-band"
+        ),
+        "panic" | "input" | "mic-check" => false,
+        _ => true,
+    }
+}
+
+fn parse_game_action(rest: &[String]) -> Result<Option<GameMode>, String> {
+    if let Some(extra) = rest.get(2) {
+        return Err(format!(
+            "unexpected extra argument '{extra}' (usage: fosi-c3 game [off|fps|spatial])"
+        ));
+    }
+    match rest.get(1).map(String::as_str) {
+        None => Ok(None),
+        Some("off") => Ok(Some(GameMode::Off)),
+        Some("fps") => Ok(Some(GameMode::FpsStepSense)),
+        Some("spatial" | "7.1") => Ok(Some(GameMode::Spatial71)),
+        Some(other) => Err(format!("invalid game mode '{other}' (off|fps|spatial)")),
+    }
+}
+
+fn format_game_get_out(cur: GameMode, json: bool) -> Result<String, String> {
+    if json {
+        serde_json::to_string_pretty(&serde_json::json!({
+            "ok": true,
+            "action": "game_get",
+            "mode": cur.label(),
+            "reenumerates_usb": cur.reenumerates_usb(),
+        }))
+        .map_err(|e| e.to_string())
+    } else {
+        Ok(cur.label().to_string())
+    }
+}
+
+fn format_game_dry_run_out(
+    cur: GameMode,
+    next: GameMode,
+    force: bool,
+    json: bool,
+) -> Result<String, String> {
+    let reenum = cur.reenumerates_usb() || next.reenumerates_usb();
+    let requires_force = reenum && !force;
+    let note = if requires_force {
+        " (re-enumerates USB; pass --force)"
+    } else if reenum {
+        " (re-enumerates USB)"
+    } else {
+        ""
+    };
+    let msg = format!(
+        "DRY-RUN: would set game mode {} -> {}{note}",
+        cur.label(),
+        next.label()
+    );
+    if json {
+        serde_json::to_string_pretty(&serde_json::json!({
+            "ok": true,
+            "dry_run": true,
+            "action": "game_set",
+            "current_mode": cur.label(),
+            "target_mode": next.label(),
+            "reenumerates_usb": reenum,
+            "requires_force": requires_force,
+            "message": msg,
+        }))
+        .map_err(|e| e.to_string())
+    } else {
+        Ok(msg)
+    }
+}
+
+fn format_game_set_out(
+    next: GameMode,
+    reenum: bool,
+    switched: bool,
+    fallbacks_left_muted: &[u32],
+    message: &str,
+    json: bool,
+) -> Result<String, String> {
+    if json {
+        serde_json::to_string_pretty(&serde_json::json!({
+            "ok": true,
+            "action": "game_set",
+            "mode": next.label(),
+            "reenumerates_usb": reenum,
+            "switched": switched,
+            "fallbacks_left_muted": fallbacks_left_muted,
+            "message": message,
+        }))
+        .map_err(|e| e.to_string())
+    } else {
+        Ok(message.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UacAction {
+    Get,
+    Set { target_uac1: bool },
+}
+
+fn parse_uac_action(rest: &[String]) -> Result<UacAction, String> {
+    match rest.get(1).map(String::as_str) {
+        None | Some("get" | "status") => {
+            if let Some(extra) = rest.get(2) {
+                return Err(format!(
+                    "unexpected extra argument '{extra}' (usage: fosi-c3 uac [get|set <1|2>])"
+                ));
+            }
+            Ok(UacAction::Get)
+        }
+        Some("set") => {
+            if let Some(extra) = rest.get(3) {
+                return Err(format!(
+                    "unexpected extra argument '{extra}' (usage: fosi-c3 uac set <1|2> [--dry-run])"
+                ));
+            }
+            let target_uac1 = match rest.get(2).map(String::as_str) {
+                Some("1" | "uac1" | "1.0") => true,
+                Some("2" | "uac2" | "2.0") => false,
+                _ => return Err("usage: fosi-c3 uac set <1|2> [--dry-run]".into()),
+            };
+            Ok(UacAction::Set { target_uac1 })
+        }
+        Some(other) => Err(format!("unknown uac subcommand '{other}' (get|set <1|2>)")),
+    }
+}
+
+fn format_uac_get_out(
+    cur: &UacMode,
+    uac1_24bit: bool,
+    modes: &[UacMode],
+    json: bool,
+) -> Result<String, String> {
+    let is_uac1 = cur.is_uac1();
+    let playback_cap = if is_uac1 {
+        if uac1_24bit {
+            "24-bit/48 kHz"
+        } else {
+            "16-bit/48 kHz"
+        }
+    } else {
+        "32-bit/384 kHz + DSD"
+    };
+    if json {
+        let available: Vec<serde_json::Value> = modes
+            .iter()
+            .map(|m| {
+                serde_json::json!({
+                    "index": m.index,
+                    "name": m.name,
+                    "display_name": m.display_name(),
+                    "is_uac1": m.is_uac1(),
+                })
+            })
+            .collect();
+        return serde_json::to_string_pretty(&serde_json::json!({
+            "ok": true,
+            "action": "uac_get",
+            "active": {
+                "index": cur.index,
+                "name": cur.name,
+                "display_name": cur.display_name(),
+                "is_uac1": is_uac1,
+            },
+            "mic_enabled": is_uac1,
+            "playback_cap": playback_cap,
+            "ota_enabled": !is_uac1,
+            "available_modes": available,
+        }))
+        .map_err(|e| e.to_string());
+    }
+    let mut lines = vec![format!(
+        "Active: {} (idx {})",
+        cur.display_name(),
+        cur.index
+    )];
+    if is_uac1 {
+        lines.push(format!(
+            "Mic/Effects: ENABLED | Playback: capped {playback_cap} | OTA: OFF"
+        ));
+    } else {
+        lines.push(format!(
+            "Mic/Effects: DISABLED in UAC 2.0 | Playback: up to {playback_cap} | OTA: ON"
+        ));
+    }
+    if !modes.is_empty() {
+        lines.push(format!(
+            "Available: {}",
+            modes
+                .iter()
+                .map(|m| format!("{}={}", m.index, m.display_name()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    Ok(lines.join("\n"))
+}
+
+fn format_uac_preview_out(p: &UacSwitchPreview, json: bool) -> Result<String, String> {
+    let current_uac = if p.current_uac1 { "1.0" } else { "2.0" };
+    let target_uac = if p.target_uac1 { "1.0" } else { "2.0" };
+    let header = format!("DRY-RUN: UAC {current_uac} -> UAC {target_uac}");
+    if json {
+        let sinks: Vec<serde_json::Value> = p
+            .sinks_to_mute
+            .iter()
+            .map(|(id, name, vol)| {
+                serde_json::json!({
+                    "id": id,
+                    "name": name,
+                    "volume": vol,
+                })
+            })
+            .collect();
+        return serde_json::to_string_pretty(&serde_json::json!({
+            "ok": true,
+            "dry_run": true,
+            "action": "uac_set",
+            "current_uac": current_uac,
+            "target_uac": target_uac,
+            "pw_card_name": p.pw_card_name,
+            "sinks_to_mute": sinks,
+            "message": header,
+        }))
+        .map_err(|e| e.to_string());
+    }
+    let mut lines = vec![
+        header,
+        format!(
+            "PipeWire card: {}",
+            p.pw_card_name.as_deref().unwrap_or("(not detected)")
+        ),
+    ];
+    if p.sinks_to_mute.is_empty() {
+        lines.push("Sinks to mute temporarily: (none unmuted)".to_string());
+    } else {
+        for (id, name, vol) in &p.sinks_to_mute {
+            let v = vol
+                .map(|x| format!("{:.0}%", x * 100.0))
+                .unwrap_or_else(|| "?".into());
+            lines.push(format!("Would mute sink {id}: {name} (vol {v})"));
+        }
+    }
+    Ok(lines.join("\n"))
+}
+
+fn format_uac_set_out(
+    target_uac1: bool,
+    switched: bool,
+    fallbacks_left_muted: &[u32],
+    message: &str,
+    json: bool,
+) -> Result<String, String> {
+    if json {
+        serde_json::to_string_pretty(&serde_json::json!({
+            "ok": true,
+            "action": "uac_set",
+            "target_uac": if target_uac1 { "1.0" } else { "2.0" },
+            "switched": switched,
+            "fallbacks_left_muted": fallbacks_left_muted,
+            "message": message,
+        }))
+        .map_err(|e| e.to_string())
+    } else {
+        Ok(message.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PipewireAction {
+    TuneRates,
+    EnableDuplex,
+    StageUnity,
+}
+
+fn parse_pipewire_action(rest: &[String]) -> Result<PipewireAction, String> {
+    let action = match rest.get(1).map(String::as_str).unwrap_or("") {
+        "tune-rates" => PipewireAction::TuneRates,
+        "enable-duplex" => PipewireAction::EnableDuplex,
+        "stage-unity" => PipewireAction::StageUnity,
+        other => {
+            return Err(format!(
+                "unknown pipewire subcommand '{other}' (tune-rates|enable-duplex|stage-unity)"
+            ));
+        }
+    };
+    if let Some(extra) = rest.get(2) {
+        return Err(format!(
+            "unexpected extra argument '{extra}' (usage: fosi-c3 pipewire <tune-rates|enable-duplex|stage-unity>)"
+        ));
+    }
+    Ok(action)
+}
+
+fn format_pw_tune_rates_out(
+    path: &Path,
+    applied_live: bool,
+    dry_run: bool,
+    json: bool,
+) -> Result<String, String> {
+    let msg = if dry_run {
+        format!(
+            "DRY-RUN: would write {} and apply clock.allowed-rates live via pw-metadata",
+            path.display()
+        )
+    } else if applied_live {
+        format!(
+            "Wrote {} and applied clock.allowed-rates live via pw-metadata (no restart needed).",
+            path.display()
+        )
+    } else {
+        format!(
+            "Wrote {} (live pw-metadata update failed — restart PipeWire with `systemctl --user restart pipewire wireplumber`).",
+            path.display()
+        )
+    };
+    if json {
+        serde_json::to_string_pretty(&serde_json::json!({
+            "ok": true,
+            "dry_run": dry_run,
+            "action": "pipewire_tune_rates",
+            "path": path.display().to_string(),
+            "applied_live": if dry_run { false } else { applied_live },
+            "message": msg,
+        }))
+        .map_err(|e| e.to_string())
+    } else {
+        Ok(msg)
+    }
+}
+
+fn format_pw_enable_duplex_out(dry_run: bool, json: bool) -> Result<String, String> {
+    let msg = if dry_run {
+        "DRY-RUN: would switch C3 to output:analog-stereo+input:analog-stereo"
+    } else {
+        "Switched C3 PipeWire profile to Analog Stereo Duplex (UAC 1.0 mic enabled)."
+    };
+    if json {
+        serde_json::to_string_pretty(&serde_json::json!({
+            "ok": true,
+            "dry_run": dry_run,
+            "action": "pipewire_enable_duplex",
+            "message": msg,
+        }))
+        .map_err(|e| e.to_string())
+    } else {
+        Ok(msg.to_string())
+    }
+}
+
+fn format_pw_stage_unity_out(
+    safe_vol: VolumeAtten,
+    sink_id: Option<u32>,
+    dry_run: bool,
+    json: bool,
+) -> Result<String, String> {
+    let msg = if dry_run {
+        format!("DRY-RUN: would lower C3 to {safe_vol} and set PipeWire sink {sink_id:?} to 100%")
+    } else {
+        format!(
+            "Safe unity staged: C3 lowered & verified at {safe_vol}, PipeWire sink {sink_id:?} set to 100%."
+        )
+    };
+    if json {
+        serde_json::to_string_pretty(&serde_json::json!({
+            "ok": true,
+            "dry_run": dry_run,
+            "action": "pipewire_stage_unity",
+            "volume": safe_vol.to_string(),
+            "volume_raw": safe_vol.to_wire_byte(),
+            "sink_id": sink_id,
+            "message": msg,
+        }))
+        .map_err(|e| e.to_string())
+    } else {
+        Ok(msg)
+    }
+}
+
+fn handle_game(flags: &GlobalFlags) -> Result<String, String> {
+    let target = parse_game_action(&flags.rest)?;
+    let (lock, mut client) = open_client(flags.device.as_deref()).map_err(|e| e.to_string())?;
+    let cur = client.game_mode().map_err(|e| e.to_string())?;
+    let Some(next) = target else {
+        return format_game_get_out(cur, flags.json);
+    };
+    if flags.dry_run {
+        return format_game_dry_run_out(cur, next, flags.force, flags.json);
+    }
+    let crosses_spatial71 = cur.reenumerates_usb() || next.reenumerates_usb();
+    if crosses_spatial71 && !flags.force {
+        return Err("switching to/from 7.1 Spatial re-enumerates USB (pass --force)".into());
+    }
+    if crosses_spatial71 {
+        drop(client);
+        let out = set_game_mode_locked_at(
+            &lock,
+            &runtime_dir(),
+            Path::new("/sys/class/hidraw"),
+            next,
+            flags.allow_untested_fw,
+        )
+        .map_err(|e| e.to_string())?;
+        format_game_set_out(
+            next,
+            true,
+            out.switched,
+            &out.fallbacks_left_muted,
+            &out.message,
+            flags.json,
+        )
+    } else {
+        client
+            .set_game_mode(next, flags.allow_untested_fw)
+            .map_err(|e| e.to_string())?;
+        let _ = write_stamp_atomic(&runtime_dir(), "game");
+        format_game_set_out(next, false, cur != next, &[], next.label(), flags.json)
+    }
+}
+
+fn handle_uac(flags: &GlobalFlags) -> Result<String, String> {
+    match parse_uac_action(&flags.rest)? {
+        UacAction::Set { target_uac1 } => {
+            if flags.dry_run {
+                let p = preview_uac_switch_at(
+                    &runtime_dir(),
+                    Path::new("/sys/class/hidraw"),
+                    target_uac1,
+                )
+                .map_err(|e| e.to_string())?;
+                return format_uac_preview_out(&p, flags.json);
+            }
+            let out = switch_uac_mode_safe_at(
+                &runtime_dir(),
+                Path::new("/sys/class/hidraw"),
+                target_uac1,
+                flags.allow_untested_fw,
+            )
+            .map_err(|e| e.to_string())?;
+            format_uac_set_out(
+                target_uac1,
+                out.switched,
+                &out.fallbacks_left_muted,
+                &out.message,
+                flags.json,
+            )
+        }
+        UacAction::Get => {
+            let (_lock, mut client) =
+                open_client(flags.device.as_deref()).map_err(|e| e.to_string())?;
+            let fw = client.firmware_version().map_err(|e| e.to_string())?;
+            let cur = client.current_uac_mode().map_err(|e| e.to_string())?;
+            let modes = client.uac_mode_info().unwrap_or_default();
+            format_uac_get_out(&cur, fw.supports_uac1_24bit(), &modes, flags.json)
+        }
+    }
+}
+
+fn run_cli(args: &[String]) -> Result<(), RunError> {
+    let flags = parse_globals(args).map_err(|e| RunError::Plain(e.into()))?;
     let Some(cmd) = flags.rest.first().map(String::as_str) else {
         println!("{}", format_help_text());
         return Ok(());
     };
+    if flags.dry_run && !supports_dry_run(&flags.rest) {
+        return emit_command_result(
+            cmd,
+            flags.json,
+            Err(format!(
+                "--dry-run is not supported for '{cmd}'; no changes were made"
+            )),
+        );
+    }
+    match cmd {
+        "game" => emit_command_result("game", flags.json, handle_game(&flags)),
+        "uac" => emit_command_result("uac", flags.json, handle_uac(&flags)),
+        "pipewire" => emit_command_result("pipewire", flags.json, handle_pipewire(&flags)),
+        _ => run_with_flags(&flags, cmd).map_err(RunError::Plain),
+    }
+}
 
+#[cfg(test)]
+fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    run_cli(args).map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
+}
+
+fn run_with_flags(flags: &GlobalFlags, cmd: &str) -> Result<(), Box<dyn std::error::Error>> {
     match cmd {
         "-h" | "--help" | "help" => {
             println!("{}", format_help_text());
@@ -349,6 +903,12 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         "vol" => {
+            if let Some(extra) = flags.rest.get(2) {
+                return Err(format!(
+                    "unexpected extra argument '{extra}' (usage: fosi-c3 vol [raw|XdB|mute|+N|-N])"
+                )
+                .into());
+            }
             let (_lock, mut client) = open_client(flags.device.as_deref())?;
             let cur = client.volume()?;
             if let Some(arg) = flags.rest.get(1) {
@@ -419,116 +979,6 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 println!("{}", if next { "on" } else { "off" });
             } else {
                 println!("{}", if cur { "on" } else { "off" });
-            }
-            Ok(())
-        }
-        "game" => {
-            let (lock, mut client) = open_client(flags.device.as_deref())?;
-            let cur = client.game_mode()?;
-            if let Some(arg) = flags.rest.get(1) {
-                let next = match arg.as_str() {
-                    "off" => GameMode::Off,
-                    "fps" => GameMode::FpsStepSense,
-                    "spatial" | "7.1" => GameMode::Spatial71,
-                    other => {
-                        return Err(format!("invalid game mode '{other}' (off|fps|spatial)").into());
-                    }
-                };
-                let crosses_spatial71 = cur.reenumerates_usb() || next.reenumerates_usb();
-                if crosses_spatial71 && !flags.force {
-                    return Err(
-                        "switching to/from 7.1 Spatial re-enumerates USB (pass --force)".into(),
-                    );
-                }
-                if crosses_spatial71 {
-                    drop(client);
-                    let out = set_game_mode_locked_at(
-                        &lock,
-                        &runtime_dir(),
-                        Path::new("/sys/class/hidraw"),
-                        next,
-                        flags.allow_untested_fw,
-                    )?;
-                    println!("{}", out.message);
-                } else {
-                    client.set_game_mode(next, flags.allow_untested_fw)?;
-                    let _ = write_stamp_atomic(&runtime_dir(), "game");
-                    println!("{}", next.label());
-                }
-            } else {
-                println!("{}", cur.label());
-            }
-            Ok(())
-        }
-        "uac" => {
-            if flags.rest.get(1).map(String::as_str) == Some("set") {
-                let target_uac1 = match flags.rest.get(2).map(String::as_str) {
-                    Some("1" | "uac1" | "1.0") => true,
-                    Some("2" | "uac2" | "2.0") => false,
-                    _ => return Err("usage: fosi-c3 uac set <1|2> [--dry-run]".into()),
-                };
-                if flags.dry_run {
-                    let p = preview_uac_switch_at(
-                        &runtime_dir(),
-                        Path::new("/sys/class/hidraw"),
-                        target_uac1,
-                    )?;
-                    println!(
-                        "DRY-RUN: UAC {} -> UAC {}",
-                        if p.current_uac1 { "1.0" } else { "2.0" },
-                        if p.target_uac1 { "1.0" } else { "2.0" }
-                    );
-                    println!(
-                        "PipeWire card: {}",
-                        p.pw_card_name.as_deref().unwrap_or("(not detected)")
-                    );
-                    if p.sinks_to_mute.is_empty() {
-                        println!("Sinks to mute temporarily: (none unmuted)");
-                    } else {
-                        for (id, name, vol) in &p.sinks_to_mute {
-                            let v = vol
-                                .map(|x| format!("{:.0}%", x * 100.0))
-                                .unwrap_or_else(|| "?".into());
-                            println!("Would mute sink {id}: {name} (vol {v})");
-                        }
-                    }
-                    return Ok(());
-                }
-                let out = switch_uac_mode_safe_at(
-                    &runtime_dir(),
-                    Path::new("/sys/class/hidraw"),
-                    target_uac1,
-                    flags.allow_untested_fw,
-                )?;
-                println!("{}", out.message);
-                return Ok(());
-            }
-            let (_lock, mut client) = open_client(flags.device.as_deref())?;
-            let fw = client.firmware_version()?;
-            let cur = client.current_uac_mode()?;
-            let modes = client.uac_mode_info().unwrap_or_default();
-            println!("Active: {} (idx {})", cur.display_name(), cur.index);
-            if cur.is_uac1() {
-                let cap = if fw.supports_uac1_24bit() {
-                    "24-bit/48 kHz"
-                } else {
-                    "16-bit/48 kHz"
-                };
-                println!("Mic/Effects: ENABLED | Playback: capped {cap} | OTA: OFF");
-            } else {
-                println!(
-                    "Mic/Effects: DISABLED in UAC 2.0 | Playback: up to 32-bit/384 kHz + DSD | OTA: ON"
-                );
-            }
-            if !modes.is_empty() {
-                println!(
-                    "Available: {}",
-                    modes
-                        .iter()
-                        .map(|m| format!("{}={}", m.index, m.display_name()))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
             }
             Ok(())
         }
@@ -723,7 +1173,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "profile" => {
             let cfg_home = resolve_config_home()
                 .ok_or("no absolute XDG_CONFIG_HOME/HOME for profiles.toml")?;
-            let output = handle_profile_cmd(&flags, &cfg_home)?;
+            let output = handle_profile_cmd(flags, &cfg_home)?;
             println!("{output}");
             Ok(())
         }
@@ -833,9 +1283,8 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             print!("{out}");
             Ok(())
         }
-        "eq" => handle_eq(&flags),
-        "mic-check" => handle_mic_check(&flags),
-        "pipewire" => handle_pipewire(&flags),
+        "eq" => handle_eq(flags),
+        "mic-check" => handle_mic_check(flags),
         "dump-trace" => {
             use std::io::Write as _;
             let path = flags.rest.get(1).ok_or("missing <file.jsonl> path")?;
@@ -923,59 +1372,31 @@ fn handle_mic_check(flags: &GlobalFlags) -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
-fn handle_pipewire(flags: &GlobalFlags) -> Result<(), Box<dyn std::error::Error>> {
-    let sub = flags.rest.get(1).map(String::as_str).unwrap_or("");
-    match sub {
-        "tune-rates" => {
-            let (path, applied_live) = tune_pw_allowed_rates(flags.dry_run)?;
-            if flags.dry_run {
-                println!(
-                    "DRY-RUN: would write {} and apply clock.allowed-rates live via pw-metadata",
-                    path.display()
-                );
-            } else if applied_live {
-                println!(
-                    "Wrote {} and applied clock.allowed-rates live via pw-metadata (no restart needed).",
-                    path.display()
-                );
-            } else {
-                println!(
-                    "Wrote {} (live pw-metadata update failed — restart PipeWire with `systemctl --user restart pipewire wireplumber`).",
-                    path.display()
-                );
-            }
-            Ok(())
+fn handle_pipewire(flags: &GlobalFlags) -> Result<String, String> {
+    match parse_pipewire_action(&flags.rest)? {
+        PipewireAction::TuneRates => {
+            let (path, applied_live) =
+                tune_pw_allowed_rates(flags.dry_run).map_err(|e| e.to_string())?;
+            format_pw_tune_rates_out(&path, applied_live, flags.dry_run, flags.json)
         }
-        "enable-duplex" => {
-            if flags.dry_run {
-                println!("DRY-RUN: would switch C3 to output:analog-stereo+input:analog-stereo");
-                return Ok(());
+        PipewireAction::EnableDuplex => {
+            if !flags.dry_run {
+                enable_fosi_duplex_profile().map_err(|e| e.to_string())?;
+                let _ = write_stamp_atomic(&runtime_dir(), "pw_duplex");
             }
-            enable_fosi_duplex_profile()?;
-            let _ = write_stamp_atomic(&runtime_dir(), "pw_duplex");
-            println!("Switched C3 PipeWire profile to Analog Stereo Duplex (UAC 1.0 mic enabled).");
-            Ok(())
+            format_pw_enable_duplex_out(flags.dry_run, flags.json)
         }
-        "stage-unity" => {
-            let (_lock, mut client) = open_client(flags.device.as_deref())?;
+        PipewireAction::StageUnity => {
+            let (_lock, mut client) =
+                open_client(flags.device.as_deref()).map_err(|e| e.to_string())?;
             let (safe_vol, sink_id) =
-                stage_pipewire_unity(&mut client, flags.dry_run, flags.allow_untested_fw)?;
-            if flags.dry_run {
-                println!(
-                    "DRY-RUN: would lower C3 to {safe_vol} and set PipeWire sink {sink_id:?} to 100%"
-                );
-            } else {
+                stage_pipewire_unity(&mut client, flags.dry_run, flags.allow_untested_fw)
+                    .map_err(|e| e.to_string())?;
+            if !flags.dry_run {
                 let _ = write_stamp_atomic(&runtime_dir(), "stage_unity");
-                println!(
-                    "Safe unity staged: C3 lowered & verified at {safe_vol}, PipeWire sink {sink_id:?} set to 100%."
-                );
             }
-            Ok(())
+            format_pw_stage_unity_out(safe_vol, sink_id, flags.dry_run, flags.json)
         }
-        other => Err(format!(
-            "unknown pipewire subcommand '{other}' (tune-rates|enable-duplex|stage-unity)"
-        )
-        .into()),
     }
 }
 
@@ -1009,15 +1430,20 @@ struct WorkCliArgs {
     autoeq: Option<PathBuf>,
 }
 
-fn load_autoeq_profile(path: &Path) -> Result<ApoFullProfile, String> {
+fn read_apo_file_bounded(path: &Path, label: &str) -> Result<String, String> {
     let raw = read_bounded(path, MAX_AUTOEQ_BYTES + 1)
-        .map_err(|e| format!("failed to read --autoeq '{}': {e}", path.display()))?;
+        .map_err(|e| format!("failed to read {label} '{}': {e}", path.display()))?;
     if raw.len() as u64 > MAX_AUTOEQ_BYTES {
         return Err(format!(
-            "--autoeq '{}' exceeds max size ({MAX_AUTOEQ_BYTES} bytes)",
+            "{label} '{}' exceeds max size ({MAX_AUTOEQ_BYTES} bytes)",
             path.display()
         ));
     }
+    Ok(raw)
+}
+
+fn load_autoeq_profile(path: &Path) -> Result<ApoFullProfile, String> {
+    let raw = read_apo_file_bounded(path, "--autoeq")?;
     let prof =
         parse_apo_full(&raw).map_err(|e| format!("invalid --autoeq '{}': {e}", path.display()))?;
     if prof.filters.is_empty() {
@@ -1708,6 +2134,53 @@ fn handle_fps_eq_with<T: Transport>(
 
 fn handle_eq(flags: &GlobalFlags) -> Result<(), Box<dyn std::error::Error>> {
     let sub = flags.rest.get(1).map(String::as_str).unwrap_or("list");
+    if sub == "pw-disable" {
+        match remove_pw_hybrid_peq_conf(flags.dry_run)? {
+            Some(p) if flags.dry_run => println!("DRY-RUN: would remove {}", p.display()),
+            Some(p) => {
+                let _ = write_stamp_atomic(&runtime_dir(), "pw_disable");
+                println!("Removed {}. Restart PipeWire to apply.", p.display());
+            }
+            None => println!("No 60-fosi-c3-peq.conf present."),
+        }
+        return Ok(());
+    }
+    if sub == "import" && flags.target.as_deref() == Some("pw-hybrid") {
+        let path = flags.rest.get(2).ok_or("missing AutoEQ file path")?;
+        let text = read_apo_file_bounded(Path::new(path), "eq import")?;
+        let prof = parse_apo_full(&text)?;
+        let stem = Path::new(path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("AutoEQ");
+        if flags.dry_run {
+            let out_path = write_pw_hybrid_peq_conf(&prof, stem, true)?;
+            println!(
+                "DRY-RUN: would write {} ({} parameterized bq_* filters) and disable C3 HW EQ",
+                out_path.display(),
+                prof.filters.len()
+            );
+            return Ok(());
+        }
+        let (_lock, mut client) = open_client(flags.device.as_deref())?;
+        // NO-DOUBLE-EQ-001: disable hardware EQ before writing PipeWire filter-chain
+        // so open_client()/HID/untested-FW failures never leave double EQ on disk.
+        client
+            .set_eq_enabled(false, flags.allow_untested_fw)
+            .map_err(|e| {
+                format!(
+                    "failed to disable C3 HW EQ before writing PipeWire PEQ (NO-DOUBLE-EQ-001): {e}"
+                )
+            })?;
+        let out_path = write_pw_hybrid_peq_conf(&prof, stem, false)?;
+        let _ = write_stamp_atomic(&runtime_dir(), "pw_hybrid");
+        println!(
+            "Wrote {} ({} bq_* filters) and disabled C3 HW EQ (NO-DOUBLE-EQ-001). Restart PipeWire to apply.",
+            out_path.display(),
+            prof.filters.len()
+        );
+        return Ok(());
+    }
     let (_lock, mut client) = open_client(flags.device.as_deref())?;
     let count = client.eq_count()?;
 
@@ -1820,44 +2293,6 @@ fn handle_eq(flags: &GlobalFlags) -> Result<(), Box<dyn std::error::Error>> {
             println!("Copied slot {src} -> slot {dst} with safe preamp {safe_pre} dB");
             Ok(())
         }
-        "import" if flags.target.as_deref() == Some("pw-hybrid") => {
-            let path = flags.rest.get(2).ok_or("missing AutoEQ file path")?;
-            let text = std::fs::read_to_string(path)?;
-            let prof = parse_apo_full(&text)?;
-            let stem = Path::new(path)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("AutoEQ");
-            let out_path = write_pw_hybrid_peq_conf(&prof, stem, flags.dry_run)?;
-            if flags.dry_run {
-                println!(
-                    "DRY-RUN: would write {} ({} parameterized bq_* filters) and disable C3 HW EQ",
-                    out_path.display(),
-                    prof.filters.len()
-                );
-                return Ok(());
-            }
-            // NO-DOUBLE-EQ-001: disable hardware EQ when enabling PipeWire filter-chain.
-            let _ = client.set_eq_enabled(false, flags.allow_untested_fw);
-            let _ = write_stamp_atomic(&runtime_dir(), "pw_hybrid");
-            println!(
-                "Wrote {} ({} bq_* filters) and disabled C3 HW EQ (NO-DOUBLE-EQ-001). Restart PipeWire to apply.",
-                out_path.display(),
-                prof.filters.len()
-            );
-            Ok(())
-        }
-        "pw-disable" => {
-            match remove_pw_hybrid_peq_conf(flags.dry_run)? {
-                Some(p) if flags.dry_run => println!("DRY-RUN: would remove {}", p.display()),
-                Some(p) => {
-                    let _ = write_stamp_atomic(&runtime_dir(), "pw_disable");
-                    println!("Removed {}. Restart PipeWire to apply.", p.display());
-                }
-                None => println!("No 60-fosi-c3-peq.conf present."),
-            }
-            Ok(())
-        }
         "import" => {
             let dst = flags
                 .rest
@@ -1865,7 +2300,7 @@ fn handle_eq(flags: &GlobalFlags) -> Result<(), Box<dyn std::error::Error>> {
                 .ok_or("missing <dst> slot")?
                 .parse::<u8>()?;
             let path = flags.rest.get(3).ok_or("missing AutoEQ file path")?;
-            let text = std::fs::read_to_string(path)?;
+            let text = read_apo_file_bounded(Path::new(path), "eq import")?;
             let prof = parse_apo_hw(&text)?;
             let safe_pre = safe_import_preamp_db(prof.preamp_db, &prof.bands);
             let stem = Path::new(path)
@@ -1916,8 +2351,10 @@ fn main() {
         eprintln!("{warn}");
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Err(err) = run(&args) {
-        eprintln!("error: {err}");
+    if let Err(err) = run_cli(&args) {
+        if let RunError::Plain(inner) = err {
+            eprintln!("error: {inner}");
+        }
         std::process::exit(1);
     }
 }
@@ -2667,6 +3104,476 @@ mod tests {
             handle_fps_eq_with(&mut c_bd_short, &args(&["set-band", "0", "0", "on"]), false)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn parse_globals_handles_end_of_options_separator() {
+        let vol_neg = parse_globals(&args(&["vol", "--", "-10"])).unwrap();
+        assert_eq!(vol_neg.rest, vec!["vol", "-10"]);
+        assert_eq!(
+            parse_vol_arg(&vol_neg.rest[1], VolumeAtten::HalfDb(40)),
+            Ok(VolumeAtten::HalfDb(50))
+        );
+
+        let vol_json = parse_globals(&args(&["--json", "vol", "--", "-10db"])).unwrap();
+        assert!(vol_json.json);
+        assert_eq!(vol_json.rest, vec!["vol", "-10db"]);
+
+        let stop_flags = parse_globals(&args(&["--", "--json", "--force"])).unwrap();
+        assert!(!stop_flags.json);
+        assert!(!stop_flags.force);
+        assert_eq!(stop_flags.rest, vec!["--json", "--force"]);
+
+        let trailing_after_sep = parse_globals(&args(&["vol", "--", "-10", "--force"])).unwrap();
+        assert!(!trailing_after_sep.force);
+        assert_eq!(trailing_after_sep.rest, vec!["vol", "-10", "--force"]);
+
+        let bare_sep = parse_globals(&args(&["vol", "--"])).unwrap();
+        assert_eq!(bare_sep.rest, vec!["vol"]);
+
+        let err = run(&args(&["vol", "--", "-10", "extra"])).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unexpected extra argument 'extra'")
+        );
+    }
+
+    #[test]
+    fn supports_dry_run_fails_closed_for_unsupported_mutations() {
+        for ok_case in [
+            args(&[]),
+            args(&["--help"]),
+            args(&["--version"]),
+            args(&["status"]),
+            args(&["doctor"]),
+            args(&["dump-trace", "x.jsonl"]),
+            args(&["game-cfg", "list"]),
+            args(&["mode", "work"]),
+            args(&["profile", "add", "p"]),
+            args(&["pipewire", "enable-duplex"]),
+            args(&["uac", "set", "1"]),
+            args(&["game", "spatial"]),
+            args(&["vol"]),
+            args(&["gain"]),
+            args(&["mute"]),
+            args(&["led"]),
+            args(&["nr"]),
+            args(&["monitor"]),
+            args(&["voice"]),
+            args(&["drc"]),
+            args(&["eq"]),
+            args(&["eq", "list"]),
+            args(&["eq", "show", "0"]),
+            args(&["eq", "export", "0"]),
+            args(&["eq", "copy-safe", "0", "8"]),
+            args(&["eq", "import", "8", "f.txt"]),
+            args(&["eq", "pw-disable"]),
+            args(&["eq", "enable"]),
+            args(&["eq", "unknown-sub"]),
+            args(&["fps-eq"]),
+            args(&["fps-eq", "list"]),
+            args(&["fps-eq", "show", "0"]),
+            args(&["unknown-cmd"]),
+        ] {
+            assert!(supports_dry_run(&ok_case), "expected true for {ok_case:?}");
+        }
+
+        for bad_case in [
+            args(&["panic"]),
+            args(&["input", "opt", "--yes"]),
+            args(&["mic-check"]),
+            args(&["vol", "-10"]),
+            args(&["gain", "high"]),
+            args(&["mute", "on"]),
+            args(&["led", "off"]),
+            args(&["nr", "on"]),
+            args(&["monitor", "on"]),
+            args(&["voice", "male"]),
+            args(&["drc", "2"]),
+            args(&["eq", "use", "1"]),
+            args(&["eq", "enable", "on"]),
+            args(&["fps-eq", "select", "0"]),
+            args(&["fps-eq", "name", "0", "x"]),
+            args(&["fps-eq", "preamp", "0", "-1"]),
+            args(&["fps-eq", "set-band", "0", "0", "on"]),
+        ] {
+            assert!(
+                !supports_dry_run(&bad_case),
+                "expected false for {bad_case:?}"
+            );
+        }
+
+        let err = run(&args(&["--dry-run", "panic"])).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--dry-run is not supported for 'panic'")
+        );
+        let err = run(&args(&["--dry-run", "input", "opt", "--yes"])).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--dry-run is not supported for 'input'")
+        );
+        let err = run(&args(&["--dry-run", "vol", "-10"])).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--dry-run is not supported for 'vol'")
+        );
+        let err = run(&args(&["--dry-run", "eq", "use", "0"])).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--dry-run is not supported for 'eq'")
+        );
+    }
+
+    #[test]
+    fn json_helpers_cover_game_uac_pipewire_and_errors() {
+        let err_json: serde_json::Value =
+            serde_json::from_str(&format_json_error("uac", "bad value").unwrap()).unwrap();
+        assert_eq!(err_json["ok"], false);
+        assert_eq!(err_json["command"], "uac");
+        assert_eq!(err_json["error"], "bad value");
+
+        let json_err = emit_command_result("game", true, Err("boom".into())).unwrap_err();
+        assert!(matches!(json_err, RunError::JsonReported(ref m) if m == "boom"));
+        assert_eq!(json_err.to_string(), "boom");
+        assert!(std::error::Error::source(&json_err).is_none());
+
+        let plain_err = emit_command_result("game", false, Err("boom".into())).unwrap_err();
+        assert!(matches!(plain_err, RunError::Plain(ref e) if e.to_string() == "boom"));
+        assert_eq!(plain_err.to_string(), "boom");
+        assert!(std::error::Error::source(&plain_err).is_some());
+
+        assert!(emit_command_result("game", true, Ok("{\"ok\":true}".into())).is_ok());
+
+        assert!(matches!(
+            run_cli(&args(&["--json", "--dry-run", "panic"])),
+            Err(RunError::JsonReported(ref m))
+                if m.contains("--dry-run is not supported for 'panic'")
+        ));
+
+        // run_cli emits JsonReported on --json errors for game/uac/pipewire.
+        assert!(matches!(
+            run_cli(&args(&["--json", "game", "bogus"])),
+            Err(RunError::JsonReported(ref m)) if m.contains("invalid game mode 'bogus'")
+        ));
+        assert!(matches!(
+            run_cli(&args(&["--json", "uac", "bogus"])),
+            Err(RunError::JsonReported(ref m)) if m.contains("unknown uac subcommand 'bogus'")
+        ));
+        assert!(matches!(
+            run_cli(&args(&["--json", "pipewire", "bogus"])),
+            Err(RunError::JsonReported(ref m)) if m.contains("unknown pipewire subcommand 'bogus'")
+        ));
+        assert!(matches!(
+            run_cli(&args(&["uac", "bogus"])),
+            Err(RunError::Plain(ref e)) if e.to_string().contains("unknown uac subcommand 'bogus'")
+        ));
+
+        // game parser + formatters.
+        assert_eq!(parse_game_action(&args(&["game"])).unwrap(), None);
+        assert_eq!(
+            parse_game_action(&args(&["game", "off"])).unwrap(),
+            Some(GameMode::Off)
+        );
+        assert_eq!(
+            parse_game_action(&args(&["game", "fps"])).unwrap(),
+            Some(GameMode::FpsStepSense)
+        );
+        assert_eq!(
+            parse_game_action(&args(&["game", "spatial"])).unwrap(),
+            Some(GameMode::Spatial71)
+        );
+        assert_eq!(
+            parse_game_action(&args(&["game", "7.1"])).unwrap(),
+            Some(GameMode::Spatial71)
+        );
+        assert!(
+            parse_game_action(&args(&["game", "off", "extra"]))
+                .unwrap_err()
+                .contains("unexpected extra argument 'extra'")
+        );
+        assert!(
+            parse_game_action(&args(&["game", "invalid"]))
+                .unwrap_err()
+                .contains("invalid game mode 'invalid'")
+        );
+
+        assert_eq!(
+            format_game_get_out(GameMode::FpsStepSense, false).unwrap(),
+            "fps"
+        );
+        let g_get: serde_json::Value =
+            serde_json::from_str(&format_game_get_out(GameMode::Spatial71, true).unwrap()).unwrap();
+        assert_eq!(g_get["ok"], true);
+        assert_eq!(g_get["action"], "game_get");
+        assert_eq!(g_get["mode"], "spatial");
+        assert_eq!(g_get["reenumerates_usb"], true);
+
+        let g_dry_need_force: serde_json::Value = serde_json::from_str(
+            &format_game_dry_run_out(GameMode::Off, GameMode::Spatial71, false, true).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(g_dry_need_force["dry_run"], true);
+        assert_eq!(g_dry_need_force["current_mode"], "off");
+        assert_eq!(g_dry_need_force["target_mode"], "spatial");
+        assert_eq!(g_dry_need_force["reenumerates_usb"], true);
+        assert_eq!(g_dry_need_force["requires_force"], true);
+        assert!(
+            g_dry_need_force["message"]
+                .as_str()
+                .unwrap()
+                .contains("pass --force")
+        );
+
+        let g_dry_forced_txt =
+            format_game_dry_run_out(GameMode::Spatial71, GameMode::Off, true, false).unwrap();
+        assert!(g_dry_forced_txt.contains("re-enumerates USB"));
+        assert!(!g_dry_forced_txt.contains("pass --force"));
+
+        let g_dry_plain: serde_json::Value = serde_json::from_str(
+            &format_game_dry_run_out(GameMode::Off, GameMode::FpsStepSense, false, true).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(g_dry_plain["reenumerates_usb"], false);
+        assert_eq!(g_dry_plain["requires_force"], false);
+        assert!(!g_dry_plain["message"].as_str().unwrap().contains("USB"));
+
+        let g_set: serde_json::Value = serde_json::from_str(
+            &format_game_set_out(GameMode::Spatial71, true, true, &[42], "switched", true).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(g_set["ok"], true);
+        assert_eq!(g_set["action"], "game_set");
+        assert_eq!(g_set["mode"], "spatial");
+        assert_eq!(g_set["reenumerates_usb"], true);
+        assert_eq!(g_set["switched"], true);
+        assert_eq!(g_set["fallbacks_left_muted"], serde_json::json!([42]));
+        assert_eq!(g_set["message"], "switched");
+        assert_eq!(
+            format_game_set_out(GameMode::Off, false, false, &[], "off", false).unwrap(),
+            "off"
+        );
+
+        // uac parser + formatters.
+        assert_eq!(parse_uac_action(&args(&["uac"])).unwrap(), UacAction::Get);
+        assert_eq!(
+            parse_uac_action(&args(&["uac", "get"])).unwrap(),
+            UacAction::Get
+        );
+        assert_eq!(
+            parse_uac_action(&args(&["uac", "status"])).unwrap(),
+            UacAction::Get
+        );
+        assert_eq!(
+            parse_uac_action(&args(&["uac", "set", "1"])).unwrap(),
+            UacAction::Set { target_uac1: true }
+        );
+        assert_eq!(
+            parse_uac_action(&args(&["uac", "set", "uac1"])).unwrap(),
+            UacAction::Set { target_uac1: true }
+        );
+        assert_eq!(
+            parse_uac_action(&args(&["uac", "set", "2.0"])).unwrap(),
+            UacAction::Set { target_uac1: false }
+        );
+        assert!(
+            parse_uac_action(&args(&["uac", "get", "extra"]))
+                .unwrap_err()
+                .contains("unexpected extra argument 'extra'")
+        );
+        assert!(
+            parse_uac_action(&args(&["uac", "set", "1", "extra"]))
+                .unwrap_err()
+                .contains("unexpected extra argument 'extra'")
+        );
+        assert!(
+            parse_uac_action(&args(&["uac", "set", "3"]))
+                .unwrap_err()
+                .contains("usage: fosi-c3 uac set")
+        );
+        assert!(
+            parse_uac_action(&args(&["uac", "foo"]))
+                .unwrap_err()
+                .contains("unknown uac subcommand 'foo'")
+        );
+
+        let uac1 = UacMode {
+            index: 1,
+            name: "UAC1.0".into(),
+        };
+        let uac2 = UacMode {
+            index: 0,
+            name: "UAC2.0".into(),
+        };
+        let u_get1: serde_json::Value = serde_json::from_str(
+            &format_uac_get_out(&uac1, true, &[uac2.clone(), uac1.clone()], true).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(u_get1["ok"], true);
+        assert_eq!(u_get1["action"], "uac_get");
+        assert_eq!(u_get1["active"]["display_name"], "UAC 1.0");
+        assert_eq!(u_get1["mic_enabled"], true);
+        assert_eq!(u_get1["playback_cap"], "24-bit/48 kHz");
+        assert_eq!(u_get1["ota_enabled"], false);
+        assert_eq!(u_get1["available_modes"].as_array().unwrap().len(), 2);
+
+        let u_get1_16 = format_uac_get_out(&uac1, false, &[], false).unwrap();
+        assert!(u_get1_16.contains("16-bit/48 kHz"));
+        assert!(!u_get1_16.contains("Available:"));
+
+        let u_get2: serde_json::Value =
+            serde_json::from_str(&format_uac_get_out(&uac2, true, &[], true).unwrap()).unwrap();
+        assert_eq!(u_get2["mic_enabled"], false);
+        assert_eq!(u_get2["playback_cap"], "32-bit/384 kHz + DSD");
+        assert_eq!(u_get2["ota_enabled"], true);
+        let u_get2_txt =
+            format_uac_get_out(&uac2, true, std::slice::from_ref(&uac2), false).unwrap();
+        assert!(u_get2_txt.contains("OTA: ON") && u_get2_txt.contains("Available: 0=UAC 2.0"));
+
+        let prev_empty = UacSwitchPreview {
+            current_uac1: false,
+            target_uac1: true,
+            pw_card_name: None,
+            sinks_to_mute: vec![],
+        };
+        let p_empty_txt = format_uac_preview_out(&prev_empty, false).unwrap();
+        assert!(p_empty_txt.contains("UAC 2.0 -> UAC 1.0"));
+        assert!(p_empty_txt.contains("(not detected)"));
+        assert!(p_empty_txt.contains("(none unmuted)"));
+
+        let prev_full = UacSwitchPreview {
+            current_uac1: true,
+            target_uac1: false,
+            pw_card_name: Some("alsa_card.test".into()),
+            sinks_to_mute: vec![(10, "HDMI".into(), Some(0.5)), (11, "BT".into(), None)],
+        };
+        let p_full_json: serde_json::Value =
+            serde_json::from_str(&format_uac_preview_out(&prev_full, true).unwrap()).unwrap();
+        assert_eq!(p_full_json["ok"], true);
+        assert_eq!(p_full_json["dry_run"], true);
+        assert_eq!(p_full_json["current_uac"], "1.0");
+        assert_eq!(p_full_json["target_uac"], "2.0");
+        assert_eq!(p_full_json["pw_card_name"], "alsa_card.test");
+        assert_eq!(p_full_json["sinks_to_mute"][0]["id"], 10);
+        assert_eq!(p_full_json["sinks_to_mute"][0]["volume"], 0.5);
+        assert!(p_full_json["sinks_to_mute"][1]["volume"].is_null());
+        let p_full_txt = format_uac_preview_out(&prev_full, false).unwrap();
+        assert!(p_full_txt.contains("vol 50%") && p_full_txt.contains("vol ?"));
+
+        let u_set: serde_json::Value = serde_json::from_str(
+            &format_uac_set_out(true, true, &[7], "switched uac", true).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(u_set["ok"], true);
+        assert_eq!(u_set["action"], "uac_set");
+        assert_eq!(u_set["target_uac"], "1.0");
+        assert_eq!(u_set["switched"], true);
+        assert_eq!(u_set["fallbacks_left_muted"], serde_json::json!([7]));
+        assert_eq!(u_set["message"], "switched uac");
+        assert_eq!(
+            format_uac_set_out(false, true, &[7], "switched uac", false).unwrap(),
+            "switched uac"
+        );
+        let u_set2: serde_json::Value = serde_json::from_str(
+            &format_uac_set_out(false, false, &[], "already uac2", true).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(u_set2["target_uac"], "2.0");
+        assert_eq!(u_set2["switched"], false);
+
+        // pipewire parser + formatters.
+        assert_eq!(
+            parse_pipewire_action(&args(&["pipewire", "tune-rates"])).unwrap(),
+            PipewireAction::TuneRates
+        );
+        assert_eq!(
+            parse_pipewire_action(&args(&["pipewire", "enable-duplex"])).unwrap(),
+            PipewireAction::EnableDuplex
+        );
+        assert_eq!(
+            parse_pipewire_action(&args(&["pipewire", "stage-unity"])).unwrap(),
+            PipewireAction::StageUnity
+        );
+        assert!(
+            parse_pipewire_action(&args(&["pipewire", "tune-rates", "extra"]))
+                .unwrap_err()
+                .contains("unexpected extra argument 'extra'")
+        );
+        assert!(
+            parse_pipewire_action(&args(&["pipewire", "bad"]))
+                .unwrap_err()
+                .contains("unknown pipewire subcommand 'bad'")
+        );
+
+        let pw_p = Path::new("/cfg/50-fosi-c3-rates.conf");
+        let pw_dry: serde_json::Value =
+            serde_json::from_str(&format_pw_tune_rates_out(pw_p, true, true, true).unwrap())
+                .unwrap();
+        assert_eq!(pw_dry["ok"], true);
+        assert_eq!(pw_dry["dry_run"], true);
+        assert_eq!(pw_dry["applied_live"], false);
+        assert_eq!(pw_dry["path"], "/cfg/50-fosi-c3-rates.conf");
+        assert!(pw_dry["message"].as_str().unwrap().contains("DRY-RUN"));
+
+        let pw_live: serde_json::Value =
+            serde_json::from_str(&format_pw_tune_rates_out(pw_p, true, false, true).unwrap())
+                .unwrap();
+        assert_eq!(pw_live["dry_run"], false);
+        assert_eq!(pw_live["applied_live"], true);
+        assert!(
+            pw_live["message"]
+                .as_str()
+                .unwrap()
+                .contains("no restart needed")
+        );
+
+        let pw_fallback = format_pw_tune_rates_out(pw_p, false, false, false).unwrap();
+        assert!(pw_fallback.contains("restart PipeWire"));
+
+        let dup_dry: serde_json::Value =
+            serde_json::from_str(&format_pw_enable_duplex_out(true, true).unwrap()).unwrap();
+        assert_eq!(dup_dry["ok"], true);
+        assert_eq!(dup_dry["dry_run"], true);
+        assert_eq!(dup_dry["action"], "pipewire_enable_duplex");
+        assert!(dup_dry["message"].as_str().unwrap().contains("DRY-RUN"));
+        assert!(
+            format_pw_enable_duplex_out(false, false)
+                .unwrap()
+                .contains("Analog Stereo Duplex")
+        );
+
+        let stg_dry: serde_json::Value = serde_json::from_str(
+            &format_pw_stage_unity_out(VolumeAtten::HalfDb(0x64), Some(42), true, true).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stg_dry["ok"], true);
+        assert_eq!(stg_dry["dry_run"], true);
+        assert_eq!(stg_dry["action"], "pipewire_stage_unity");
+        assert_eq!(stg_dry["volume_raw"], 0x64);
+        assert_eq!(stg_dry["sink_id"], 42);
+        assert!(stg_dry["message"].as_str().unwrap().contains("DRY-RUN"));
+        let stg_live_txt =
+            format_pw_stage_unity_out(VolumeAtten::HalfDb(0x64), None, false, false).unwrap();
+        assert!(stg_live_txt.contains("Safe unity staged"));
+    }
+
+    #[test]
+    fn read_apo_file_bounded_rejects_symlink_and_oversized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("ok.txt");
+        let content = "Preamp: -1.0 dB\n";
+        std::fs::write(&real, content).unwrap();
+        assert_eq!(read_apo_file_bounded(&real, "eq import").unwrap(), content);
+
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let sym_err = read_apo_file_bounded(&link, "eq import").unwrap_err();
+        assert!(sym_err.contains("failed to read eq import"));
+
+        let over = dir.path().join("over.txt");
+        std::fs::write(&over, " ".repeat(MAX_AUTOEQ_BYTES as usize + 1)).unwrap();
+        let over_err = read_apo_file_bounded(&over, "eq import").unwrap_err();
+        assert!(over_err.contains("exceeds max size"));
     }
 
     #[test]
