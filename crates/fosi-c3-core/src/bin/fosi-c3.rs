@@ -150,6 +150,14 @@ fn format_help_text() -> String {
     )
 }
 
+fn parse_step_magnitude(step: &str, arg: &str) -> Result<i16, String> {
+    if step.is_empty() || !step.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid step '{arg}'"));
+    }
+    step.parse::<i16>()
+        .map_err(|_| format!("invalid step '{arg}'"))
+}
+
 fn parse_vol_arg(arg: &str, cur: VolumeAtten) -> Result<VolumeAtten, String> {
     let lower = arg.trim().to_ascii_lowercase();
     if lower == "mute" || lower == "off" {
@@ -166,15 +174,11 @@ fn parse_vol_arg(arg: &str, cur: VolumeAtten) -> Result<VolumeAtten, String> {
         return VolumeAtten::from_db(db).map_err(|e| e.to_string());
     }
     if let Some(step) = lower.strip_prefix('+') {
-        let n = step
-            .parse::<i16>()
-            .map_err(|_| format!("invalid step '{arg}'"))?;
+        let n = parse_step_magnitude(step, arg)?;
         return Ok(cur.step_louder(n));
     }
     if let Some(step) = lower.strip_prefix('-') {
-        let n = step
-            .parse::<i16>()
-            .map_err(|_| format!("invalid step '{arg}'"))?;
+        let n = parse_step_magnitude(step, arg)?;
         return Ok(cur.step_louder(-n));
     }
     let raw = lower
@@ -2046,6 +2050,26 @@ mod tests {
         );
         assert!(parse_vol_arg("+bad", cur).is_err());
         assert!(parse_vol_arg("-bad", cur).is_err());
+        assert_eq!(parse_vol_arg("+", cur), Err("invalid step '+'".to_string()));
+        assert_eq!(parse_vol_arg("-", cur), Err("invalid step '-'".to_string()));
+        assert_eq!(
+            parse_vol_arg("--10", cur),
+            Err("invalid step '--10'".to_string())
+        );
+        assert_eq!(
+            parse_vol_arg("+-10", cur),
+            Err("invalid step '+-10'".to_string())
+        );
+        assert_eq!(
+            parse_vol_arg("--32768", cur),
+            Err("invalid step '--32768'".to_string())
+        );
+        assert_eq!(
+            parse_vol_arg("-32768", cur),
+            Err("invalid step '-32768'".to_string())
+        );
+        assert_eq!(parse_vol_arg("-32767", cur), Ok(VolumeAtten::Mute));
+        assert_eq!(parse_vol_arg("+32767", cur), Ok(VolumeAtten::HalfDb(0)));
     }
 
     #[test]

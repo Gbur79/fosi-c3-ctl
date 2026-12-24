@@ -8,10 +8,10 @@ use fosi_c3_core::doctor::{
     DoctorInput, DoctorReport, Severity, evaluate_doctor, udev_rule_exists,
 };
 use fosi_c3_core::hid::{
-    C3Client, DeviceStatus, LinuxHidTransport, ProbeOutcome, RuntimeLock, SingleInstanceLock,
-    SingleInstanceOutcome, check_not_root, current_euid, discover_devices_at,
-    probe_holders_and_status_checked, runtime_dir, select_single_device, spawn_stamp_watcher,
-    write_stamp_atomic,
+    C3Client, DeviceStatus, HotplugTracker, LinuxHidTransport, ProbeOutcome, RuntimeLock,
+    SingleInstanceLock, SingleInstanceOutcome, check_not_root, current_euid, discover_devices_at,
+    probe_device_presence_at, probe_holders_and_status_checked, runtime_dir, select_single_device,
+    spawn_stamp_watcher, write_stamp_atomic,
 };
 use fosi_c3_core::icon::{IconState, render_icon_rgba};
 use fosi_c3_core::mic::{
@@ -1412,9 +1412,11 @@ fn main() {
 
     std::thread::spawn(move || {
         // Initial fetch
+        let init_presence = probe_device_presence_at(Path::new("/sys/class/hidraw"));
         let init = collect_snapshot(None, String::new());
         let mut last_snap = init.clone();
         let mut last_hw = init.hw_params_text.clone();
+        let mut hotplug = HotplugTracker::from_initial(init_presence, init.status.is_some());
         let w = ui_weak.clone();
         let sh = Arc::clone(&shared_worker);
         let _ = slint::invoke_from_event_loop(move || {
@@ -1433,9 +1435,11 @@ fn main() {
             match rx.recv_timeout(wait) {
                 Ok(action) => {
                     let banner = handle_action(action, &shared_worker);
+                    let probed_presence = probe_device_presence_at(Path::new("/sys/class/hidraw"));
                     let mut snap = collect_snapshot(Some(&last_snap), banner);
                     snap.vol_cap_warning = shared_worker.vol_cap_hit.load(Ordering::Acquire);
                     last_hw = snap.hw_params_text.clone();
+                    hotplug.record_probe(probed_presence, snap.status.is_some());
                     last_snap = snap.clone();
                     let w = ui_weak.clone();
                     let sh = Arc::clone(&shared_worker);
@@ -1518,11 +1522,19 @@ fn main() {
                     }
 
                     if !has_pending {
-                        if last_snap.stale_busy {
+                        if last_snap.stale_busy
+                            || hotplug.poll_should_refresh(
+                                probe_device_presence_at(Path::new("/sys/class/hidraw")),
+                                last_snap.status.is_some(),
+                            )
+                        {
+                            let probed_presence =
+                                probe_device_presence_at(Path::new("/sys/class/hidraw"));
                             let mut snap = collect_snapshot(Some(&last_snap), String::new());
                             snap.vol_cap_warning =
                                 shared_worker.vol_cap_hit.load(Ordering::Acquire);
                             last_hw = snap.hw_params_text.clone();
+                            hotplug.record_probe(probed_presence, snap.status.is_some());
                             last_snap = snap.clone();
                             let w = ui_weak.clone();
                             let sh = Arc::clone(&shared_worker);

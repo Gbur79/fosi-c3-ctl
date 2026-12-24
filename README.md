@@ -60,16 +60,16 @@ fosi-c3 panic
 
 <img width="432" height="88" alt="image" src="https://github.com/user-attachments/assets/12fcf11b-d789-4476-87b9-9d8cc84588b0" />
 
-## Audit Status (`v0.3.3`)
+## Audit Status (`v0.3.4`)
 - **Audited & Hardened (Priority 1 complete):**
   - `crates/fosi-c3-core/src/hid.rs` & `proto.rs` (lock & stamp symlink/FIFO/UID guards, `O_NOFOLLOW`/char-device hidraw open, `O_CLOEXEC`, bounded sysfs reads, single-write `Set*` commands, `send_game_mode_once`, `panic_safe_drop`, `set_gain(High)` readback, EQ & FPS PEQ finite/bounds validation, live-verified 15-byte `SET_FPS_EQ_BAND (185)` fix & `SET_GAME_CONFIG (200)` roundtrip, `GameConfig` `57 B` decoder, `C3Client::cycle_drc`, OOB-before-RO slot guard, `ProbeOutcome::Error`, structured `HidError` variants, cancellable `StampWatcherHandle`)
   - `crates/fosi-c3-core/src/update.rs` & `exec.rs` (strict segment-validated release URL allowlist, `O_NOFOLLOW | O_NONBLOCK` bounded `65_536 B` cache + atomic `0600` writes, structured `ReleaseError`/`ReleaseCheckOutcome` with `sanitize_inline` & `short_label()`, strict HTTP trailer & rate-limit/offline/timeout classification, TOCTOU-free `open_regular_nofollow` fd piped to `sha256sum -`, `SHA256SUMS` verifier, `ZERO-GL` symlink guard + `ldd --`, `"cargo"` allowlist closure + `TimeoutExecOpts`/`run_capture_timeout_ext`, timeout-bounded `git`/`cargo` updates with `GIT_TERMINAL_PROMPT=0`, pre-merge `is_valid_git_oid`, honest rollback reporting)
   - `crates/fosi-c3-core/src/profiles.rs`, `peq.rs`, `doctor.rs`, `pipewire_hygiene.rs`, `audio.rs` (atomic `0600` `profiles.toml` & `work_snapshot.json`, sanitized `rename_profile` return, 4-stage Comms Clarity cascade with offline `--autoeq` & graceful plugin fallback, multi-distro `x86_64`/`aarch64` LADSPA/LV2 scanner, mono mic hygiene & virtual source filtering, safe post-switch `61-fosi-c3-comms.conf` lifecycle including `mode music` cleanup, `NO-DOUBLE-EQ`/`DOUBLE-NR`/`DOUBLE-AEC`/`WORK-CALL-DSP` checks, timeout-bounded PipeWire/ALSA subprocesses, fail-closed `wpctl status` check, two-phase mute readback & post-settle verification, unified guarded UAC & Spatial 7.1 switching)
-  - `crates/fosi-c3-tray` (event loop, worker serialization, `switch_busy`/`mic_busy`/`panic_busy`, `Profiles` submenu with DBusMenu `_` escaping, `Restore Previous`, update-state SSOT merge + concise `app_update_note`, child reaping, `hid_contention` preservation, clean `shutdown().wait()`, unused `libc` removal)
+  - `crates/fosi-c3-tray` (event loop, worker serialization, `HotplugTracker` power-on/unplug/UAC detection with `!switch_busy` guard, `switch_busy`/`mic_busy`/`panic_busy`, `Profiles` submenu with DBusMenu `_` escaping, `Restore Previous`, update-state SSOT merge + concise `app_update_note`, child reaping, `hid_contention` preservation, clean `shutdown().wait()`, unused `libc` removal)
   - `crates/fosi-c3-core/src/mic.rs` (`--raw` on `pw-record`/`pw-play`, `timeout -k 2` bounds, `rate_hz == 0` guard, chunked writes, `EINTR` retry, `SIGTERM` forwarding to `timeout`)
   - `crates/fosi-c3` CLI & `crates/fosi-c3-gui` (Tab 2 Voice/DRC `ComboBox` pickers, Profile Manager, `Restore Previous`, poll-safe `ModelRc` updates, concise update error tooltips, `hid_contention` preservation, guarded Spatial 7.1 transitions, explicit `ProbeOutcome::Error`, watcher handle retention)
   - `dev-tools/` (`install-local.sh` with `--uninstall` & `0700`/`0600` XDG logs, read-only `hid-probe.py` blocking `167/168`, `O_RDONLY` `hid-capture.py`, hardened `verify-rust.sh` / `lint-universalism.sh` / `test-verify-rust.sh`)
-- **Pending Future Audit (Priority 2):** remaining full `fosi-c3-gui` / `main.slint`, `fosi-c3` CLI, `proto.rs`, and `exec.rs` review.
+- **Pending Future Audit (Priority 2):** remaining full `fosi-c3-gui` / `main.slint` and `fosi-c3` CLI review (`proto.rs` and `exec.rs` audited & hardened in `629b9d7`).
 
 ## License
 MIT

@@ -279,6 +279,88 @@ pub fn select_single_device(
     }
 }
 
+/// Lightweight sysfs presence signature for hotplug polling (zero `/dev/hidraw` opens or USB I/O).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DevicePresence {
+    pub dev_path: PathBuf,
+    pub vendor_id: u16,
+    pub product_id: u16,
+}
+
+/// Returns the single vendor-`0xFF83` C3 presence signature under `sysfs_root`, or `None` when
+/// absent or ambiguous (`MultipleDevices`).
+pub fn probe_device_presence_at(sysfs_root: &Path) -> Option<DevicePresence> {
+    let devs = discover_devices_at(sysfs_root);
+    let dev = select_single_device(&devs, None).ok()?;
+    Some(DevicePresence {
+        dev_path: dev.dev_path,
+        vendor_id: dev.vendor_id,
+        product_id: dev.product_id,
+    })
+}
+
+/// Tracks sysfs device presence across idle polling ticks with bounded retries for udev ACL races.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotplugTracker {
+    last_seen: Option<DevicePresence>,
+    retries_left: u8,
+}
+
+impl HotplugTracker {
+    pub const MAX_CONNECT_RETRIES: u8 = 3;
+
+    pub fn from_initial(initial: Option<DevicePresence>, status_ok: bool) -> Self {
+        let retries_left = if initial.is_some() && !status_ok {
+            Self::MAX_CONNECT_RETRIES
+        } else {
+            0
+        };
+        Self {
+            last_seen: initial,
+            retries_left,
+        }
+    }
+
+    /// Records the result of a completed state probe (startup, action, stamp, or hotplug refresh).
+    pub fn record_probe(&mut self, current: Option<DevicePresence>, status_ok: bool) {
+        if current.is_none() && status_ok {
+            return;
+        }
+        if current != self.last_seen {
+            self.retries_left = if current.is_some() && !status_ok {
+                Self::MAX_CONNECT_RETRIES
+            } else {
+                0
+            };
+            self.last_seen = current;
+        } else if status_ok {
+            self.retries_left = 0;
+        }
+    }
+
+    /// Returns `true` when an idle tick should trigger a full state refresh.
+    pub fn poll_should_refresh(
+        &mut self,
+        current: Option<DevicePresence>,
+        has_status: bool,
+    ) -> bool {
+        if current != self.last_seen {
+            self.retries_left = if current.is_some() {
+                Self::MAX_CONNECT_RETRIES
+            } else {
+                0
+            };
+            self.last_seen = current;
+            return true;
+        }
+        if self.last_seen.is_some() && !has_status && self.retries_left > 0 {
+            self.retries_left -= 1;
+            return true;
+        }
+        false
+    }
+}
+
 pub fn runtime_dir() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -3306,5 +3388,134 @@ mod tests {
             Err(HidError::Safety(SafetyError::UntestedFirmware(_)))
         ));
         assert_eq!(c_fw14.transport.sent.len(), 1);
+    }
+
+    #[test]
+    fn probe_device_presence_at_detects_single_c3_and_ignores_others_or_multi() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(probe_device_presence_at(tmp.path()), None);
+
+        // Non-C3 device is ignored.
+        let other = tmp.path().join("hidraw0").join("device");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("uevent"), "HID_ID=0003:00001234:00005678\n").unwrap();
+        fs::write(other.join("report_descriptor"), [0x06, 0x83, 0xFF]).unwrap();
+        assert_eq!(probe_device_presence_at(tmp.path()), None);
+
+        // Single C3 without ff83 usage page is ignored.
+        let c3_non_vendor = tmp.path().join("hidraw1").join("device");
+        fs::create_dir_all(&c3_non_vendor).unwrap();
+        fs::write(
+            c3_non_vendor.join("uevent"),
+            "HID_ID=0003:0000152B:000021C1\n",
+        )
+        .unwrap();
+        fs::write(c3_non_vendor.join("report_descriptor"), [0x05, 0x01]).unwrap();
+        assert_eq!(probe_device_presence_at(tmp.path()), None);
+
+        // Single C3 with ff83 usage page matches.
+        let c3_vendor = tmp.path().join("hidraw2").join("device");
+        fs::create_dir_all(&c3_vendor).unwrap();
+        fs::write(c3_vendor.join("uevent"), "HID_ID=0003:0000152B:000021C1\n").unwrap();
+        fs::write(c3_vendor.join("report_descriptor"), [0x06, 0x83, 0xFF]).unwrap();
+        assert_eq!(
+            probe_device_presence_at(tmp.path()),
+            Some(DevicePresence {
+                dev_path: PathBuf::from("/dev/hidraw2"),
+                vendor_id: 0x152B,
+                product_id: 0x21C1,
+            })
+        );
+
+        // Second C3 vendor node becomes ambiguous -> None.
+        let c3_dup = tmp.path().join("hidraw3").join("device");
+        fs::create_dir_all(&c3_dup).unwrap();
+        fs::write(c3_dup.join("uevent"), "HID_ID=0003:0000152A:00008977\n").unwrap();
+        fs::write(c3_dup.join("report_descriptor"), [0x06, 0x83, 0xFF]).unwrap();
+        assert_eq!(probe_device_presence_at(tmp.path()), None);
+    }
+
+    #[test]
+    fn hotplug_tracker_handles_boot_connect_acl_retries_uac_switch_and_unplug() {
+        let uac1 = DevicePresence {
+            dev_path: PathBuf::from("/dev/hidraw5"),
+            vendor_id: 0x152B,
+            product_id: 0x21C1,
+        };
+        let uac2 = DevicePresence {
+            dev_path: PathBuf::from("/dev/hidraw6"),
+            vendor_id: 0x152A,
+            product_id: 0x8977,
+        };
+
+        // Boot with amp OFF: idle ticks stay quiet.
+        let mut t = HotplugTracker::from_initial(None, false);
+        assert!(!t.poll_should_refresh(None, false));
+
+        // Amp powered ON -> first poll triggers refresh; simulates udev ACL race (status_ok=false).
+        assert!(t.poll_should_refresh(Some(uac1.clone()), false));
+        t.record_probe(Some(uac1.clone()), false);
+
+        // Exactly MAX_CONNECT_RETRIES bounded retries while status remains None, then stops.
+        for _ in 0..HotplugTracker::MAX_CONNECT_RETRIES {
+            assert!(t.poll_should_refresh(Some(uac1.clone()), false));
+            t.record_probe(Some(uac1.clone()), false);
+        }
+        assert!(!t.poll_should_refresh(Some(uac1.clone()), false));
+
+        // Manual refresh succeeds -> stays quiet until device changes.
+        t.record_probe(Some(uac1.clone()), true);
+        assert!(!t.poll_should_refresh(Some(uac1.clone()), true));
+        assert!(!t.poll_should_refresh(Some(uac1.clone()), false));
+
+        // External UAC mode switch (PID/hidraw change) triggers refresh once.
+        assert!(t.poll_should_refresh(Some(uac2.clone()), true));
+        t.record_probe(Some(uac2.clone()), true);
+        assert!(!t.poll_should_refresh(Some(uac2.clone()), true));
+
+        // Unplug triggers refresh once and clears retries.
+        assert!(t.poll_should_refresh(None, true));
+        t.record_probe(None, false);
+        assert!(!t.poll_should_refresh(None, false));
+
+        // Boot with amp ON but probe failed -> retries bounded times.
+        let mut t_boot = HotplugTracker::from_initial(Some(uac1.clone()), false);
+        for _ in 0..HotplugTracker::MAX_CONNECT_RETRIES {
+            assert!(t_boot.poll_should_refresh(Some(uac1.clone()), false));
+        }
+        assert!(!t_boot.poll_should_refresh(Some(uac1.clone()), false));
+
+        // Boot with amp ON and probe succeeded -> no spurious retry.
+        let mut t_ok = HotplugTracker::from_initial(Some(uac1.clone()), true);
+        assert!(!t_ok.poll_should_refresh(Some(uac1.clone()), false));
+    }
+
+    #[test]
+    fn hotplug_tracker_record_probe_handles_unplug_and_new_connect_mid_flight() {
+        let uac1 = DevicePresence {
+            dev_path: PathBuf::from("/dev/hidraw5"),
+            vendor_id: 0x152B,
+            product_id: 0x21C1,
+        };
+        let mut t = HotplugTracker::from_initial(Some(uac1.clone()), true);
+        // Unplug observed during unrelated Refresh clears state so next tick stays quiet.
+        t.record_probe(None, false);
+        assert!(!t.poll_should_refresh(None, false));
+        // Connect observed with failed status arms retries.
+        t.record_probe(Some(uac1.clone()), false);
+        assert!(t.poll_should_refresh(Some(uac1.clone()), false));
+        // Connect observed with ok status does not arm retries.
+        t.record_probe(None, false);
+        t.record_probe(Some(uac1.clone()), true);
+        assert!(!t.poll_should_refresh(Some(uac1.clone()), false));
+        // Successful probe while retries are armed clears retries immediately.
+        let mut t_clear = HotplugTracker::from_initial(None, false);
+        assert!(t_clear.poll_should_refresh(Some(uac1.clone()), false));
+        t_clear.record_probe(Some(uac1.clone()), true);
+        assert!(!t_clear.poll_should_refresh(Some(uac1.clone()), false));
+        // Unplug/ambiguity observed right after a connected probe must not swallow disconnect refresh.
+        let mut t_race = HotplugTracker::from_initial(Some(uac1.clone()), true);
+        t_race.record_probe(None, true);
+        assert!(t_race.poll_should_refresh(None, true));
     }
 }

@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.4] - 2026-12-24
+### Fixed & Hardened
+- **Sysfs Hotplug / Power-On Detection (`fosi-c3-core::hid`, `fosi-c3-tray`, `fosi-c3-gui`):** Added pure sysfs `DevicePresence` / `probe_device_presence_at` and `HotplugTracker` (zero `/dev/hidraw` opens, zero USB I/O, zero subprocesses; `MultipleDevices -> None`; bounded `MAX_CONNECT_RETRIES = 3` for `udev` `uaccess` ACL timing races; `record_probe(None, true)` guard against async disconnect swallow). Wired into both `fosi-c3-tray` (guarded by `!switch_busy`) and `fosi-c3-gui` (pre-probe presence linearization) so powering on, unplugging, or externally switching UAC mode updates the tray icon and GUI immediately even while ALSA stays `idle`.
+- **CLI Relative Volume Step Guard (`fosi-c3`):** Added `parse_step_magnitude` in `parse_vol_arg` requiring non-empty ASCII digits before `parse::<i16>()`, rejecting malformed or overflowing inputs (`+`, `-`, `--10`, `+-10`, `--32768`, `-32768`) instead of silently flipping `--10` louder or overflowing `-n`, while preserving `-32767..=+32767`.
+
+### Audit Status
+- Priority 1 modules complete: `hid.rs`, `pipewire_hygiene.rs`, and `update.rs`; `proto.rs` and `exec.rs` also audited & hardened (`629b9d7`).
+- Pending audit: Priority 2 (`fosi-c3-gui`, `main.slint`, `fosi-c3` CLI full review).
+
 ## [0.3.3] - 2026-12-23
 ### Added
 - **CLI Version Flag (`fosi-c3`):** Added `-V` / `--version` / `version` printing `fosi-c3 <CARGO_PKG_VERSION>`.

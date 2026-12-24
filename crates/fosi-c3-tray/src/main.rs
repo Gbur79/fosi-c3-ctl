@@ -8,10 +8,10 @@ use fosi_c3_core::doctor::{
 };
 use fosi_c3_core::exec::{new_self_command, new_std_command};
 use fosi_c3_core::hid::{
-    C3Client, DeviceStatus, LinuxHidTransport, ProbeOutcome, RuntimeLock, SingleInstanceLock,
-    SingleInstanceOutcome, check_not_root, current_euid, discover_devices_at,
-    probe_holders_and_status_checked, runtime_dir, select_single_device, spawn_stamp_watcher,
-    write_stamp_atomic,
+    C3Client, DeviceStatus, HotplugTracker, LinuxHidTransport, ProbeOutcome, RuntimeLock,
+    SingleInstanceLock, SingleInstanceOutcome, check_not_root, current_euid, discover_devices_at,
+    probe_device_presence_at, probe_holders_and_status_checked, runtime_dir, select_single_device,
+    spawn_stamp_watcher, write_stamp_atomic,
 };
 use fosi_c3_core::mic::{MIC_TEST_LABEL_FULL, playback_s16le_stereo_ram, record_s16le_stereo_ram};
 use fosi_c3_core::peq::{AudioPluginAvailability, detect_audio_plugins};
@@ -1310,8 +1310,10 @@ fn main() {
     let panic_busy = Arc::new(AtomicBool::new(false));
     let refresh_queued = Arc::new(AtomicBool::new(false));
 
+    let init_presence = probe_device_presence_at(Path::new("/sys/class/hidraw"));
     let mut last_state = collect_state(None);
     let mut last_hw = last_state.hw_params_label.clone();
+    let mut hotplug = HotplugTracker::from_initial(init_presence, last_state.status.is_some());
     let tray = FosiTray {
         state: last_state.clone(),
         event_tx: event_tx.clone(),
@@ -1525,6 +1527,10 @@ fn main() {
             Ok(TrayEvent::StateReady(next)) => {
                 let merged = merge_worker_state(&last_state, *next);
                 last_hw = merged.hw_params_label.clone();
+                hotplug.record_probe(
+                    probe_device_presence_at(Path::new("/sys/class/hidraw")),
+                    merged.status.is_some(),
+                );
                 last_state = merged.clone();
                 handle.update(|t| {
                     t.state = merged;
@@ -1537,7 +1543,13 @@ fn main() {
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 reap_exited_children(&mut children);
-                if last_state.stale_busy {
+                if last_state.stale_busy
+                    || (!switch_busy.load(Ordering::Acquire)
+                        && hotplug.poll_should_refresh(
+                            probe_device_presence_at(Path::new("/sys/class/hidraw")),
+                            last_state.status.is_some(),
+                        ))
+                {
                     enqueue_refresh(&work_tx, &refresh_queued);
                 } else {
                     // Pure /proc read (zero subprocesses, zero HID); updates D-Bus only on change.
