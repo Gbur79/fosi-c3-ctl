@@ -60,7 +60,7 @@ fosi-c3 panic
 
 <img width="432" height="88" alt="image" src="https://github.com/user-attachments/assets/12fcf11b-d789-4476-87b9-9d8cc84588b0" />
 
-## Audit Status (`v0.3.4+`)
+## Audit Status (`v0.3.5`)
 - **Audited & Hardened (Priority 1 & Priority 2 complete):**
   - `crates/fosi-c3-core/src/hid.rs` & `proto.rs` (lock & stamp symlink/FIFO/UID guards, `O_NOFOLLOW`/char-device hidraw open, `O_CLOEXEC`, bounded sysfs reads, single-write `Set*` commands, `send_game_mode_once`, `panic_safe_drop`, `set_gain(High)` readback, EQ & FPS PEQ finite/bounds validation, live-verified 15-byte `SET_FPS_EQ_BAND (185)` fix & `SET_GAME_CONFIG (200)` roundtrip, `GameConfig` `57 B` decoder, `C3Client::cycle_drc`, OOB-before-RO slot guard, `ProbeOutcome::Error`, structured `HidError` variants, cancellable `StampWatcherHandle`)
   - `crates/fosi-c3-core/src/update.rs` & `exec.rs` (strict segment-validated release URL allowlist, `O_NOFOLLOW | O_NONBLOCK` bounded `65_536 B` cache + atomic `0600` writes, structured `ReleaseError`/`ReleaseCheckOutcome` with `sanitize_inline` & `short_label()`, strict HTTP trailer & rate-limit/offline/timeout classification, TOCTOU-free `open_regular_nofollow` fd piped to `sha256sum -`, `SHA256SUMS` verifier, `ZERO-GL` symlink guard + `ldd --`, `"cargo"` allowlist closure + `TimeoutExecOpts`/`run_capture_timeout_ext`, timeout-bounded `git`/`cargo` updates with `GIT_TERMINAL_PROMPT=0`, pre-merge `is_valid_git_oid`, honest rollback reporting)

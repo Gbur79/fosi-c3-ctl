@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.5] - 2026-12-25
 ### Fixed & Hardened
 - **GUI `VOL` & `MIC` Sliders and Wayland Safety (`fosi-c3-gui`, `main.slint`):**
   - Replaced the up-to-1 s idle sleep latency with coalesced `GuiAction::SliderTick` worker wakeups (`wake_slider`, `next_slider_wait`), keeping immediate first ticks and immediate downward drops (`peek_vol > last_hw` when `vol_lock_retries == 0`) while pacing upward slew to `66 ms` (`+1.0 dB/tick`) and capping each gesture to `+5.0 dB`.
