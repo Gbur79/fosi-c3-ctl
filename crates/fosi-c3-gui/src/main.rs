@@ -50,7 +50,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[allow(clippy::unwrap_used, clippy::todo)]
 mod slint_generated {
@@ -62,6 +62,8 @@ const LOCK_TIMEOUT: Duration = Duration::from_secs(3);
 const UDEV_RULE_PATH: &str = "/etc/udev/rules.d/65-fosi-c3-uaccess.rules";
 const VOL_TICK_INTERVAL: Duration = Duration::from_millis(66); // ~15 Hz coalesced slider write
 const VOL_UP_SLEW_HALF_DB_PER_TICK: u8 = 2; // +1.0 dB / 66 ms (max +15 dB/s, capped +5 dB/drag)
+const VOL_MAX_LOCK_RETRIES: u8 = 3;
+const VOL_CAP_WARNING_MSG: &str = "Safe cap: +5.0 dB / gesture — release & drag again";
 const PENDING_NONE: u8 = u8::MAX;
 
 const VOICES: [VoiceMode; 5] = [
@@ -119,6 +121,7 @@ struct Snapshot {
 
 enum GuiAction {
     Refresh,
+    SliderTick,
     SyncVolAfterDrag,
     ToggleMute,
     ToggleGain,
@@ -147,29 +150,273 @@ enum GuiAction {
 }
 
 struct SharedSliderState {
+    state_mu: Mutex<()>,
     vol_drag_active: AtomicBool,
+    vol_flush_after_drag: AtomicBool,
+    vol_in_flight: AtomicBool,
     vol_pending_raw: AtomicU8,
     vol_drag_start_raw: AtomicU8,
     vol_last_hw_raw: AtomicU8,
     vol_cap_hit: AtomicBool,
     mic_drag_active: AtomicBool,
+    mic_flush_after_drag: AtomicBool,
+    mic_in_flight: AtomicBool,
     mic_pending_pct: AtomicU8,
+    mic_last_pct: AtomicU8,
+    slider_wake_queued: AtomicBool,
     switch_busy: AtomicBool,
 }
 
 impl SharedSliderState {
     fn new() -> Self {
         Self {
+            state_mu: Mutex::new(()),
             vol_drag_active: AtomicBool::new(false),
+            vol_flush_after_drag: AtomicBool::new(false),
+            vol_in_flight: AtomicBool::new(false),
             vol_pending_raw: AtomicU8::new(PENDING_NONE),
             vol_drag_start_raw: AtomicU8::new(PENDING_NONE),
             vol_last_hw_raw: AtomicU8::new(0xAA),
             vol_cap_hit: AtomicBool::new(false),
             mic_drag_active: AtomicBool::new(false),
+            mic_flush_after_drag: AtomicBool::new(false),
+            mic_in_flight: AtomicBool::new(false),
             mic_pending_pct: AtomicU8::new(PENDING_NONE),
+            mic_last_pct: AtomicU8::new(PENDING_NONE),
+            slider_wake_queued: AtomicBool::new(false),
             switch_busy: AtomicBool::new(false),
         }
     }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.state_mu.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn vol_ui_locked(&self) -> bool {
+        self.vol_drag_active.load(Ordering::Acquire)
+            || self.vol_flush_after_drag.load(Ordering::Acquire)
+    }
+
+    fn mic_ui_locked(&self) -> bool {
+        self.mic_drag_active.load(Ordering::Acquire)
+            || self.mic_flush_after_drag.load(Ordering::Acquire)
+    }
+}
+
+fn wake_slider(tx: &mpsc::Sender<GuiAction>, shared: &SharedSliderState) {
+    if !shared.slider_wake_queued.swap(true, Ordering::AcqRel)
+        && tx.send(GuiAction::SliderTick).is_err()
+    {
+        shared.slider_wake_queued.store(false, Ordering::Release);
+    }
+}
+
+fn norm_to_mic_pct(norm: f32) -> u8 {
+    if norm.is_finite() {
+        (norm.clamp(0.0, 1.0) * 100.0).round() as u8
+    } else {
+        0
+    }
+}
+
+fn format_vol_db_label(vol: VolumeAtten) -> String {
+    vol.attenuation_db()
+        .map(|d| format!("{d:.1} dB"))
+        .unwrap_or_else(|| "MUTE".into())
+}
+
+fn record_stamp(op: &str) {
+    if let Err(e) = write_stamp_atomic(&runtime_dir(), op) {
+        eprintln!("fosi-c3-gui: failed to write runtime stamp '{op}': {e}");
+    }
+}
+
+fn begin_vol_drag(shared: &SharedSliderState, norm: f32) {
+    let _g = shared.lock_state();
+    let start = shared.vol_last_hw_raw.load(Ordering::Acquire).min(0xAA);
+    shared.vol_drag_start_raw.store(start, Ordering::Release);
+    shared.vol_cap_hit.store(false, Ordering::Release);
+    shared.vol_flush_after_drag.store(false, Ordering::Release);
+    shared.vol_drag_active.store(true, Ordering::Release);
+    let pending = match norm_to_vol_atten(norm) {
+        VolumeAtten::HalfDb(raw) if raw != start => raw,
+        _ => PENDING_NONE,
+    };
+    shared.vol_pending_raw.store(pending, Ordering::Release);
+}
+
+fn update_vol_drag(shared: &SharedSliderState, norm: f32) {
+    let _g = shared.lock_state();
+    if let VolumeAtten::HalfDb(raw) = norm_to_vol_atten(norm) {
+        shared.vol_pending_raw.store(raw, Ordering::Release);
+    }
+}
+
+fn end_vol_drag(shared: &SharedSliderState) -> bool {
+    let _g = shared.lock_state();
+    let keep_flushing = shared.vol_pending_raw.load(Ordering::Acquire) != PENDING_NONE
+        || shared.vol_in_flight.load(Ordering::Acquire);
+    shared
+        .vol_flush_after_drag
+        .store(keep_flushing, Ordering::Release);
+    shared.vol_drag_active.store(false, Ordering::Release);
+    if !keep_flushing {
+        shared
+            .vol_drag_start_raw
+            .store(PENDING_NONE, Ordering::Release);
+    }
+    keep_flushing
+}
+
+fn cancel_vol_drag(shared: &SharedSliderState) {
+    let _g = shared.lock_state();
+    shared
+        .vol_pending_raw
+        .store(PENDING_NONE, Ordering::Release);
+    shared
+        .vol_drag_start_raw
+        .store(PENDING_NONE, Ordering::Release);
+    shared.vol_drag_active.store(false, Ordering::Release);
+    shared.vol_flush_after_drag.store(false, Ordering::Release);
+    shared.vol_cap_hit.store(false, Ordering::Release);
+}
+
+fn begin_mic_drag(shared: &SharedSliderState, norm: f32) {
+    let _g = shared.lock_state();
+    shared.mic_flush_after_drag.store(false, Ordering::Release);
+    shared.mic_drag_active.store(true, Ordering::Release);
+    let pct = norm_to_mic_pct(norm);
+    let last = shared.mic_last_pct.load(Ordering::Acquire);
+    let pending = if pct == last { PENDING_NONE } else { pct };
+    shared.mic_pending_pct.store(pending, Ordering::Release);
+}
+
+fn update_mic_drag(shared: &SharedSliderState, norm: f32) {
+    let _g = shared.lock_state();
+    shared
+        .mic_pending_pct
+        .store(norm_to_mic_pct(norm), Ordering::Release);
+}
+
+fn end_mic_drag(shared: &SharedSliderState) -> bool {
+    let _g = shared.lock_state();
+    let keep_flushing = shared.mic_pending_pct.load(Ordering::Acquire) != PENDING_NONE
+        || shared.mic_in_flight.load(Ordering::Acquire);
+    shared
+        .mic_flush_after_drag
+        .store(keep_flushing, Ordering::Release);
+    shared.mic_drag_active.store(false, Ordering::Release);
+    keep_flushing
+}
+
+fn cancel_mic_drag(shared: &SharedSliderState) {
+    let _g = shared.lock_state();
+    shared
+        .mic_pending_pct
+        .store(PENDING_NONE, Ordering::Release);
+    shared.mic_drag_active.store(false, Ordering::Release);
+    shared.mic_flush_after_drag.store(false, Ordering::Release);
+}
+
+/// Computes a bounded relative volume nudge (`delta_half_db > 0` = louder, `< 0` = quieter),
+/// clamped to `0x00..=0xAA` and capped upward to `MAX_SAFE_STEP_UP_HALF_DB` from `drag_start_raw`.
+fn compute_vol_nudge_target(base_raw: u8, drag_start_raw: u8, delta_half_db: i16) -> (u8, bool) {
+    let base = base_raw.min(0xAA);
+    let start = drag_start_raw.min(0xAA);
+    if delta_half_db <= 0 {
+        let mag = u8::try_from(delta_half_db.unsigned_abs()).unwrap_or(0xAA);
+        return (base.saturating_add(mag).min(0xAA), false);
+    }
+    let mag = u8::try_from(delta_half_db).unwrap_or(0xAA);
+    let uncapped = base.saturating_sub(mag);
+    let drag_floor = start.saturating_sub(MAX_SAFE_STEP_UP_HALF_DB);
+    let capped = uncapped.max(drag_floor);
+    (capped, uncapped < drag_floor)
+}
+
+fn queue_vol_nudge(shared: &SharedSliderState, delta_half_db: i16) -> Option<(u8, bool)> {
+    let _g = shared.lock_state();
+    if delta_half_db == 0 {
+        return None;
+    }
+    let last_hw = shared.vol_last_hw_raw.load(Ordering::Acquire).min(0xAA);
+    if !shared.vol_ui_locked() {
+        shared.vol_drag_start_raw.store(last_hw, Ordering::Release);
+        shared.vol_cap_hit.store(false, Ordering::Release);
+    }
+    let stored_start = shared.vol_drag_start_raw.load(Ordering::Acquire);
+    let start = if stored_start == PENDING_NONE {
+        last_hw
+    } else {
+        stored_start
+    };
+    let pending = shared.vol_pending_raw.load(Ordering::Acquire);
+    let base = if pending == PENDING_NONE {
+        last_hw
+    } else {
+        pending
+    };
+    let (target, hit_cap) = compute_vol_nudge_target(base, start, delta_half_db);
+    if hit_cap {
+        shared.vol_cap_hit.store(true, Ordering::Release);
+    }
+    shared.vol_pending_raw.store(target, Ordering::Release);
+    shared.vol_flush_after_drag.store(true, Ordering::Release);
+    Some((target, hit_cap))
+}
+
+fn queue_mic_nudge(shared: &SharedSliderState, delta_pct: i16) -> Option<u8> {
+    let _g = shared.lock_state();
+    if delta_pct == 0 {
+        return None;
+    }
+    let pending = shared.mic_pending_pct.load(Ordering::Acquire);
+    let base = if pending != PENDING_NONE {
+        i16::from(pending)
+    } else {
+        let last = shared.mic_last_pct.load(Ordering::Acquire);
+        if last == PENDING_NONE {
+            return None;
+        }
+        i16::from(last)
+    };
+    let next = u8::try_from(base.saturating_add(delta_pct).clamp(0, 100)).unwrap_or(0);
+    shared.mic_pending_pct.store(next, Ordering::Release);
+    shared.mic_flush_after_drag.store(true, Ordering::Release);
+    Some(next)
+}
+
+fn should_rearm_vol_error(err: &fosi_c3_core::hid::HidError, retries: u8) -> bool {
+    matches!(err, fosi_c3_core::hid::HidError::LockBusy(_)) && retries < VOL_MAX_LOCK_RETRIES
+}
+
+fn next_slider_wait(
+    shared: &SharedSliderState,
+    last_vol_step_at: Option<Instant>,
+    last_mic_step_at: Option<Instant>,
+    now: Instant,
+    vol_lock_retries: u8,
+) -> Duration {
+    let mut wait: Option<Duration> = None;
+    let peek_vol = shared.vol_pending_raw.load(Ordering::Acquire);
+    if peek_vol != PENDING_NONE {
+        let last_hw = shared.vol_last_hw_raw.load(Ordering::Acquire).min(0xAA);
+        let rem = if vol_lock_retries == 0 && peek_vol > last_hw {
+            Duration::ZERO
+        } else {
+            last_vol_step_at
+                .map(|t| VOL_TICK_INTERVAL.saturating_sub(now.saturating_duration_since(t)))
+                .unwrap_or(Duration::ZERO)
+        };
+        wait = Some(wait.map_or(rem, |w| w.min(rem)));
+    }
+    if shared.mic_pending_pct.load(Ordering::Acquire) != PENDING_NONE {
+        let rem = last_mic_step_at
+            .map(|t| VOL_TICK_INTERVAL.saturating_sub(now.saturating_duration_since(t)))
+            .unwrap_or(Duration::ZERO);
+        wait = Some(wait.map_or(rem, |w| w.min(rem)));
+    }
+    wait.unwrap_or(Duration::from_secs(1))
 }
 
 fn open_client() -> Result<(RuntimeLock, C3Client<LinuxHidTransport>), fosi_c3_core::hid::HidError>
@@ -404,29 +651,31 @@ fn compute_vol_drag_step(cur_raw: u8, target_raw: u8, drag_start_raw: u8) -> (Vo
 
 fn handle_action(action: GuiAction, shared: &Arc<SharedSliderState>) -> String {
     match action {
-        GuiAction::Refresh => String::new(),
+        GuiAction::Refresh | GuiAction::SliderTick => String::new(),
         GuiAction::SyncVolAfterDrag => {
             if shared.vol_cap_hit.load(Ordering::Acquire) {
-                "Safe cap: +5 dB/drag — release & drag again".into()
+                VOL_CAP_WARNING_MSG.into()
             } else {
                 String::new()
             }
         }
-        GuiAction::Panic => match open_client() {
-            Ok((_l, mut c)) => match c.panic_safe_drop(false) {
-                Ok(()) => {
-                    shared.vol_cap_hit.store(false, Ordering::Release);
-                    let _ = write_stamp_atomic(&runtime_dir(), "panic");
-                    "Dropped to -50.0 dB (Low Gain)".into()
-                }
-                Err(e) => format!("Safe Drop failed: {e}"),
-            },
-            Err(e) => format!("Device error: {e}"),
-        },
+        GuiAction::Panic => {
+            cancel_vol_drag(shared);
+            match open_client() {
+                Ok((_l, mut c)) => match c.panic_safe_drop(false) {
+                    Ok(()) => {
+                        record_stamp("panic");
+                        "Dropped to -50.0 dB (Low Gain)".into()
+                    }
+                    Err(e) => format!("Safe Drop failed: {e}"),
+                },
+                Err(e) => format!("Device error: {e}"),
+            }
+        }
         GuiAction::ToggleMute => match open_client() {
             Ok((_l, mut c)) => match c.mute().and_then(|m| c.set_mute(!m, false).map(|_| !m)) {
                 Ok(m) => {
-                    let _ = write_stamp_atomic(&runtime_dir(), "mute");
+                    record_stamp("mute");
                     if m {
                         "Mic muted (HW 177)".into()
                     } else {
@@ -447,7 +696,7 @@ fn handle_action(action: GuiAction, shared: &Arc<SharedSliderState>) -> String {
                     };
                     match c.set_gain(next, false) {
                         Ok(()) => {
-                            let _ = write_stamp_atomic(&runtime_dir(), "gain");
+                            record_stamp("gain");
                             format!("Gain set to {:?}", next)
                         }
                         Err(e) => format!("Gain error: {e}"),
@@ -460,7 +709,7 @@ fn handle_action(action: GuiAction, shared: &Arc<SharedSliderState>) -> String {
         GuiAction::ToggleLed => match open_client() {
             Ok((_l, mut c)) => match c.led_enabled().and_then(|on| c.set_led_enabled(!on, false)) {
                 Ok(()) => {
-                    let _ = write_stamp_atomic(&runtime_dir(), "led");
+                    record_stamp("led");
                     "Main LED toggled".into()
                 }
                 Err(e) => format!("LED error: {e}"),
@@ -470,7 +719,7 @@ fn handle_action(action: GuiAction, shared: &Arc<SharedSliderState>) -> String {
         GuiAction::ToggleEq => match open_client() {
             Ok((_l, mut c)) => match c.eq_enabled().and_then(|on| c.set_eq_enabled(!on, false)) {
                 Ok(()) => {
-                    let _ = write_stamp_atomic(&runtime_dir(), "eq");
+                    record_stamp("eq");
                     "HW EQ toggled".into()
                 }
                 Err(e) => format!("EQ error: {e}"),
@@ -512,7 +761,7 @@ fn handle_action(action: GuiAction, shared: &Arc<SharedSliderState>) -> String {
         GuiAction::ToggleNr => match open_client() {
             Ok((_l, mut c)) => match c.ns_process().and_then(|on| c.set_ns_process(!on, false)) {
                 Ok(on) => {
-                    let _ = write_stamp_atomic(&runtime_dir(), "nr");
+                    record_stamp("nr");
                     format!("AI NR (FW 193 exp.): {}", if on { "ON" } else { "OFF" })
                 }
                 Err(e) => format!("AI NR error: {e}"),
@@ -526,7 +775,7 @@ fn handle_action(action: GuiAction, shared: &Arc<SharedSliderState>) -> String {
                     .and_then(|on| c.set_listen_switch(!on, false))
                 {
                     Ok(on) => {
-                        let _ = write_stamp_atomic(&runtime_dir(), "monitor");
+                        record_stamp("monitor");
                         format!("Mic Monitor (Sidetone): {}", if on { "ON" } else { "OFF" })
                     }
                     Err(e) => format!("Monitor error: {e}"),
@@ -537,7 +786,7 @@ fn handle_action(action: GuiAction, shared: &Arc<SharedSliderState>) -> String {
         GuiAction::SetVoice(mode) => match open_client() {
             Ok((_l, mut c)) => match c.set_ns_voice_mode(mode, false) {
                 Ok(vm) => {
-                    let _ = write_stamp_atomic(&runtime_dir(), "voice");
+                    record_stamp("voice");
                     format!("Voice Change: {}", vm.label())
                 }
                 Err(e) => format!("Voice error: {e}"),
@@ -551,7 +800,7 @@ fn handle_action(action: GuiAction, shared: &Arc<SharedSliderState>) -> String {
                         let next = fosi_c3_core::proto::FpsModuleEnable { drc: false, ..cur };
                         match c.set_fps_module_enable(next, false) {
                             Ok(_) => {
-                                let _ = write_stamp_atomic(&runtime_dir(), "drc");
+                                record_stamp("drc");
                                 "Blast DRC: OFF".into()
                             }
                             Err(e) => format!("Blast DRC error: {e}"),
@@ -562,7 +811,7 @@ fn handle_action(action: GuiAction, shared: &Arc<SharedSliderState>) -> String {
                             let next = fosi_c3_core::proto::FpsModuleEnable { drc: true, ..cur };
                             match c.set_fps_module_enable(next, false) {
                                 Ok(_) => {
-                                    let _ = write_stamp_atomic(&runtime_dir(), "drc");
+                                    record_stamp("drc");
                                     format!("Blast DRC: {}", format_drc_label(true, applied_lvl))
                                 }
                                 Err(e) => format!("Blast DRC error: {e}"),
@@ -790,7 +1039,7 @@ fn handle_action(action: GuiAction, shared: &Arc<SharedSliderState>) -> String {
                             false,
                         ) {
                             Ok(()) => {
-                                let _ = write_stamp_atomic(&runtime_dir(), "eq-copy-safe");
+                                record_stamp("eq-copy-safe");
                                 format!(
                                     "Copied safe EQ to slot {target_slot} (preamp {safe_preamp} dB)"
                                 )
@@ -822,7 +1071,7 @@ fn handle_action(action: GuiAction, shared: &Arc<SharedSliderState>) -> String {
             "double_attenuation" => match open_client() {
                 Ok((_l, mut c)) => match stage_pipewire_unity(&mut c, false, false) {
                     Ok((vol, _)) => {
-                        let _ = write_stamp_atomic(&runtime_dir(), "vol");
+                        record_stamp("vol");
                         format!("Staged PipeWire Unity (C3 at {vol})")
                     }
                     Err(e) => format!("Unity fix failed: {e}"),
@@ -832,7 +1081,7 @@ fn handle_action(action: GuiAction, shared: &Arc<SharedSliderState>) -> String {
             "double_eq" => match open_client() {
                 Ok((_l, mut c)) => match c.set_eq_enabled(false, false) {
                     Ok(()) => {
-                        let _ = write_stamp_atomic(&runtime_dir(), "eq");
+                        record_stamp("eq");
                         "HW EQ disabled".into()
                     }
                     Err(e) => format!("Disable HW EQ error: {e}"),
@@ -935,18 +1184,20 @@ fn apply_snapshot(ui: &MainWindow, snap: Snapshot, shared: &SharedSliderState) {
             VolumeAtten::HalfDb(raw) => shared.vol_last_hw_raw.store(raw, Ordering::Release),
             VolumeAtten::Mute => shared.vol_last_hw_raw.store(0xAA, Ordering::Release),
         }
-        if !shared.vol_drag_active.load(Ordering::Acquire) {
+        if !shared.vol_ui_locked() {
             ui.set_vol_norm(vol_atten_to_norm(st.volume));
-            ui.set_vol_db_label(
-                st.volume
-                    .attenuation_db()
-                    .map(|d| format!("{d:.1} dB"))
-                    .unwrap_or_else(|| "MUTE".into())
-                    .into(),
-            );
+            ui.set_vol_db_label(format_vol_db_label(st.volume).into());
         }
         ui.set_fosi_source_available(is_uac1 && snap.fosi_source_available);
-        if !shared.mic_drag_active.load(Ordering::Acquire) {
+        if is_uac1 && snap.fosi_source_available {
+            let vol = snap.fosi_source_volume.unwrap_or(1.0).clamp(0.0, 1.0);
+            shared
+                .mic_last_pct
+                .store(norm_to_mic_pct(vol as f32), Ordering::Release);
+        } else {
+            shared.mic_last_pct.store(PENDING_NONE, Ordering::Release);
+        }
+        if !shared.mic_ui_locked() {
             if is_uac1 && snap.fosi_source_available {
                 let vol = snap.fosi_source_volume.unwrap_or(1.0).clamp(0.0, 1.0);
                 ui.set_mic_norm(vol as f32);
@@ -1003,11 +1254,14 @@ fn apply_snapshot(ui: &MainWindow, snap: Snapshot, shared: &SharedSliderState) {
         ui.set_fw_label("FW —".into());
         ui.set_preset_label("Preset: —".into());
         ui.set_accent_color(Color::from_rgb_u8(0x64, 0x74, 0x8B));
-        if !shared.vol_drag_active.load(Ordering::Acquire) {
+        if !shared.vol_ui_locked() {
             ui.set_vol_db_label("—".into());
         }
         ui.set_fosi_source_available(false);
-        ui.set_mic_label("Offline".into());
+        shared.mic_last_pct.store(PENDING_NONE, Ordering::Release);
+        if !shared.mic_ui_locked() {
+            ui.set_mic_label("Offline".into());
+        }
         ui.set_nr_available(false);
         ui.set_nr_enabled(false);
         ui.set_monitor_available(false);
@@ -1181,7 +1435,15 @@ fn spawn_restart_after_update(repo_root: &Path) {
     if tray_bin.is_file() {
         match fosi_c3_core::exec::new_self_command(&tray_bin) {
             Ok(mut cmd) => {
-                let _ = cmd.spawn();
+                use std::os::unix::process::CommandExt;
+                use std::process::Stdio;
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .process_group(0);
+                if let Err(e) = cmd.spawn() {
+                    eprintln!("fosi-c3-gui: failed to restart fosi-c3-tray: {e}");
+                }
             }
             Err(e) => eprintln!("fosi-c3-gui: refusing tray restart: {e}"),
         }
@@ -1189,7 +1451,15 @@ fn spawn_restart_after_update(repo_root: &Path) {
     if gui_bin.is_file() {
         match fosi_c3_core::exec::new_self_command(&gui_bin) {
             Ok(mut cmd) => {
-                let _ = cmd.spawn();
+                use std::os::unix::process::CommandExt;
+                use std::process::Stdio;
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .process_group(0);
+                if let Err(e) = cmd.spawn() {
+                    eprintln!("fosi-c3-gui: failed to restart fosi-c3-gui: {e}");
+                }
             }
             Err(e) => eprintln!("fosi-c3-gui: refusing gui restart: {e}"),
         }
@@ -1297,7 +1567,7 @@ fn main() {
     {
         let w = ui.as_weak();
         let ctx_bg = Arc::clone(&update_ctx);
-        let _ = std::thread::Builder::new()
+        if let Err(e) = std::thread::Builder::new()
             .name("update-check".into())
             .spawn(move || {
                 let (origin, repo_root) = detect_install_origin();
@@ -1317,21 +1587,27 @@ fn main() {
                     origin,
                     status_note.as_deref(),
                 );
-                if let Ok(mut guard) = ctx_bg.lock() {
-                    *guard = AppUpdateContext {
-                        origin,
-                        repo_root,
-                        latest_version: view.latest_version.clone(),
-                        release_url: view.release_url.clone(),
-                        clickable: view.clickable,
-                    };
+                match ctx_bg.lock() {
+                    Ok(mut guard) => {
+                        *guard = AppUpdateContext {
+                            origin,
+                            repo_root,
+                            latest_version: view.latest_version.clone(),
+                            release_url: view.release_url.clone(),
+                            clickable: view.clickable,
+                        };
+                    }
+                    Err(e) => eprintln!("fosi-c3-gui: update_ctx lock poisoned: {e}"),
                 }
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(app) = w.upgrade() {
                         apply_app_update_view(&app, &view);
                     }
                 });
-            });
+            })
+        {
+            eprintln!("fosi-c3-gui: failed to spawn update-check thread: {e}");
+        }
     }
     {
         let w = ui.as_weak();
@@ -1341,7 +1617,10 @@ fn main() {
         ui.on_app_update_clicked(move || {
             let snap_ctx = match ctx_click.lock() {
                 Ok(g) => g.clone(),
-                Err(_) => return,
+                Err(e) => {
+                    eprintln!("fosi-c3-gui: update_ctx lock poisoned: {e}");
+                    return;
+                }
             };
             if !should_trigger_app_update(busy.load(Ordering::Acquire), &snap_ctx) {
                 return;
@@ -1363,17 +1642,26 @@ fn main() {
                     busy_bg.store(false, Ordering::Release);
                     match res {
                         Ok((msg, should_restart)) => {
-                            if should_restart
-                                && let Some(root) = snap_ctx.repo_root.clone()
-                                && let Ok(mut guard) = restart_bg.lock()
-                            {
-                                *guard = Some(root);
-                            }
+                            let restart_queued =
+                                if should_restart && let Some(root) = snap_ctx.repo_root.clone() {
+                                    match restart_bg.lock() {
+                                        Ok(mut guard) => {
+                                            *guard = Some(root);
+                                            true
+                                        }
+                                        Err(e) => {
+                                            eprintln!("fosi-c3-gui: restart lock poisoned: {e}");
+                                            false
+                                        }
+                                    }
+                                } else {
+                                    false
+                                };
                             let _ = slint::invoke_from_event_loop(move || {
                                 if let Some(app) = w_bg.upgrade() {
                                     app.set_app_update_busy(false);
                                     app.set_status_banner(msg.into());
-                                    if should_restart {
+                                    if restart_queued {
                                         let _ = slint::quit_event_loop();
                                     }
                                 }
@@ -1410,161 +1698,379 @@ fn main() {
     let shared_worker = Arc::clone(&shared);
     let ui_weak = ui.as_weak();
 
-    std::thread::spawn(move || {
-        // Initial fetch
-        let init_presence = probe_device_presence_at(Path::new("/sys/class/hidraw"));
-        let init = collect_snapshot(None, String::new());
-        let mut last_snap = init.clone();
-        let mut last_hw = init.hw_params_text.clone();
-        let mut hotplug = HotplugTracker::from_initial(init_presence, init.status.is_some());
-        let w = ui_weak.clone();
-        let sh = Arc::clone(&shared_worker);
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(app) = w.upgrade() {
-                apply_snapshot(&app, init, &sh);
-            }
-        });
-        loop {
-            let has_pending = shared_worker.vol_pending_raw.load(Ordering::Acquire) != PENDING_NONE
-                || shared_worker.mic_pending_pct.load(Ordering::Acquire) != PENDING_NONE;
-            let wait = if has_pending {
-                VOL_TICK_INTERVAL
-            } else {
-                Duration::from_secs(1)
+    let process_pending_sliders =
+        |shared_worker: &Arc<SharedSliderState>,
+         ui_weak: &slint::Weak<MainWindow>,
+         vol_lock_retries: &mut u8,
+         last_vol_step_at: &mut Option<Instant>,
+         last_mic_step_at: &mut Option<Instant>| {
+            // VOL Phase 1: claim pending target + in-flight marker under lock_state().
+            let claimed_vol = {
+                let _g = shared_worker.lock_state();
+                let now = Instant::now();
+                let vol_due = last_vol_step_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= VOL_TICK_INTERVAL);
+                let peek_vol = shared_worker.vol_pending_raw.load(Ordering::Acquire);
+                let last_hw = shared_worker
+                    .vol_last_hw_raw
+                    .load(Ordering::Acquire)
+                    .min(0xAA);
+                let vol_is_downward =
+                    *vol_lock_retries == 0 && peek_vol != PENDING_NONE && peek_vol > last_hw;
+                if peek_vol != PENDING_NONE
+                    && (vol_due || vol_is_downward)
+                    && shared_worker.vol_ui_locked()
+                {
+                    shared_worker
+                        .vol_pending_raw
+                        .store(PENDING_NONE, Ordering::Release);
+                    shared_worker.vol_in_flight.store(true, Ordering::Release);
+                    let drag_start = shared_worker.vol_drag_start_raw.load(Ordering::Acquire);
+                    Some((peek_vol, drag_start))
+                } else {
+                    None
+                }
             };
-            match rx.recv_timeout(wait) {
-                Ok(action) => {
-                    let banner = handle_action(action, &shared_worker);
-                    let probed_presence = probe_device_presence_at(Path::new("/sys/class/hidraw"));
-                    let mut snap = collect_snapshot(Some(&last_snap), banner);
-                    snap.vol_cap_warning = shared_worker.vol_cap_hit.load(Ordering::Acquire);
-                    last_hw = snap.hw_params_text.clone();
-                    hotplug.record_probe(probed_presence, snap.status.is_some());
-                    last_snap = snap.clone();
+
+            // VOL Phase 2 & 3: perform HID I/O outside lock_state(), then commit atomically.
+            if let Some((pending_vol, drag_start)) = claimed_vol {
+                let io_res = open_client().and_then(|(_l, mut c)| {
+                    let cur = c.volume()?;
+                    let cur_raw = match cur {
+                        VolumeAtten::HalfDb(r) => r,
+                        VolumeAtten::Mute => 0xAA,
+                    };
+                    let start_raw = if drag_start == PENDING_NONE {
+                        cur_raw
+                    } else {
+                        drag_start
+                    };
+                    let (step_target, hit_cap) =
+                        compute_vol_drag_step(cur_raw, pending_vol, start_raw);
+                    let applied = c.set_volume_checked(step_target, false, false)?;
+                    Ok((applied, hit_cap))
+                });
+
+                let mut ui_vol_update: Option<(VolumeAtten, bool, bool, Option<String>, bool)> =
+                    None;
+                {
+                    let _g = shared_worker.lock_state();
+                    shared_worker.vol_in_flight.store(false, Ordering::Release);
+                    match io_res {
+                        Ok((applied, hit_cap)) => {
+                            *vol_lock_retries = 0;
+                            *last_vol_step_at = Some(Instant::now());
+                            match applied {
+                                VolumeAtten::HalfDb(r) => {
+                                    shared_worker.vol_last_hw_raw.store(r, Ordering::Release);
+                                }
+                                VolumeAtten::Mute => {
+                                    shared_worker.vol_last_hw_raw.store(0xAA, Ordering::Release);
+                                }
+                            }
+                            if shared_worker.vol_ui_locked() {
+                                shared_worker.vol_cap_hit.store(hit_cap, Ordering::Release);
+                            }
+                            let should_rearm = matches!(applied, VolumeAtten::HalfDb(r) if r != pending_vol)
+                                && !hit_cap
+                                && shared_worker.vol_ui_locked();
+                            let done = if should_rearm {
+                                if shared_worker.vol_pending_raw.load(Ordering::Acquire)
+                                    == PENDING_NONE
+                                {
+                                    shared_worker
+                                        .vol_pending_raw
+                                        .store(pending_vol, Ordering::Release);
+                                }
+                                false
+                            } else {
+                                true
+                            };
+                            let finish_flush = done
+                                && shared_worker.vol_pending_raw.load(Ordering::Acquire)
+                                    == PENDING_NONE
+                                && !shared_worker.vol_drag_active.load(Ordering::Acquire);
+                            if finish_flush {
+                                shared_worker
+                                    .vol_flush_after_drag
+                                    .store(false, Ordering::Release);
+                                shared_worker
+                                    .vol_drag_start_raw
+                                    .store(PENDING_NONE, Ordering::Release);
+                            }
+                            let sync_norm = hit_cap || finish_flush;
+                            let banner = hit_cap.then(|| VOL_CAP_WARNING_MSG.to_string());
+                            ui_vol_update = Some((applied, hit_cap, sync_norm, banner, true));
+                        }
+                        Err(e) => {
+                            if should_rearm_vol_error(&e, *vol_lock_retries)
+                                && shared_worker.vol_ui_locked()
+                            {
+                                *vol_lock_retries += 1;
+                                *last_vol_step_at = Some(Instant::now());
+                                if shared_worker.vol_pending_raw.load(Ordering::Acquire)
+                                    == PENDING_NONE
+                                {
+                                    shared_worker
+                                        .vol_pending_raw
+                                        .store(pending_vol, Ordering::Release);
+                                }
+                            } else {
+                                *vol_lock_retries = 0;
+                                if !shared_worker.vol_drag_active.load(Ordering::Acquire)
+                                    && shared_worker.vol_pending_raw.load(Ordering::Acquire)
+                                        == PENDING_NONE
+                                {
+                                    shared_worker
+                                        .vol_flush_after_drag
+                                        .store(false, Ordering::Release);
+                                    shared_worker
+                                        .vol_drag_start_raw
+                                        .store(PENDING_NONE, Ordering::Release);
+                                }
+                                let msg = format!("Volume guard: {e}");
+                                eprintln!("fosi-c3-gui: {msg}");
+                                let revert = VolumeAtten::HalfDb(
+                                    shared_worker
+                                        .vol_last_hw_raw
+                                        .load(Ordering::Acquire)
+                                        .min(0xAA),
+                                );
+                                let cap_warn = shared_worker.vol_cap_hit.load(Ordering::Acquire);
+                                ui_vol_update = Some((revert, cap_warn, true, Some(msg), false));
+                            }
+                        }
+                    }
+                }
+                if let Some((vol_val, cap_warn, sync_norm, banner, wrote_hw)) = ui_vol_update {
+                    if wrote_hw {
+                        record_stamp("vol");
+                    }
                     let w = ui_weak.clone();
-                    let sh = Arc::clone(&shared_worker);
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(app) = w.upgrade() {
-                            apply_snapshot(&app, snap, &sh);
+                            app.set_vol_cap_warning(cap_warn);
+                            app.set_vol_db_label(format_vol_db_label(vol_val).into());
+                            if sync_norm {
+                                app.set_vol_norm(vol_atten_to_norm(vol_val));
+                            }
+                            if let Some(msg) = banner {
+                                app.set_status_banner(msg.into());
+                            }
                         }
                     });
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let pending_vol = shared_worker
-                        .vol_pending_raw
-                        .swap(PENDING_NONE, Ordering::AcqRel);
-                    if pending_vol != PENDING_NONE
-                        && shared_worker.vol_drag_active.load(Ordering::Acquire)
-                        && let Ok((_l, mut c)) = open_client()
-                        && let Ok(cur) = c.volume()
-                    {
-                        let cur_raw = match cur {
-                            VolumeAtten::HalfDb(r) => r,
-                            VolumeAtten::Mute => 0xAA,
-                        };
-                        let drag_start = shared_worker.vol_drag_start_raw.load(Ordering::Acquire);
-                        let start_raw = if drag_start == PENDING_NONE {
-                            cur_raw
-                        } else {
-                            drag_start
-                        };
-                        let (step_target, hit_cap) =
-                            compute_vol_drag_step(cur_raw, pending_vol, start_raw);
-                        shared_worker.vol_cap_hit.store(hit_cap, Ordering::Release);
-                        match c.set_volume_checked(step_target, false, false) {
-                            Ok(applied) => {
-                                if let VolumeAtten::HalfDb(r) = applied {
-                                    shared_worker.vol_last_hw_raw.store(r, Ordering::Release);
-                                    if r != pending_vol && !hit_cap {
-                                        // Re-arm remaining tick slew only while still dragging and below +5 dB drag cap.
-                                        if shared_worker.vol_drag_active.load(Ordering::Acquire) {
-                                            let _ = shared_worker.vol_pending_raw.compare_exchange(
-                                                PENDING_NONE,
-                                                pending_vol,
-                                                Ordering::AcqRel,
-                                                Ordering::Acquire,
-                                            );
-                                        }
-                                    }
-                                }
-                                let _ = write_stamp_atomic(&runtime_dir(), "vol");
-                                let w = ui_weak.clone();
-                                let _ = slint::invoke_from_event_loop(move || {
-                                    if let Some(app) = w.upgrade() {
-                                        app.set_vol_cap_warning(hit_cap);
-                                        if let Some(db) = applied.attenuation_db() {
-                                            app.set_vol_db_label(format!("{db:.1} dB").into());
-                                        }
-                                    }
-                                });
-                            }
-                            Err(e) => {
-                                let msg = format!("Volume guard: {e}");
-                                let w = ui_weak.clone();
-                                let _ = slint::invoke_from_event_loop(move || {
-                                    if let Some(app) = w.upgrade() {
-                                        app.set_vol_cap_warning(true);
-                                        app.set_status_banner(msg.into());
-                                    }
-                                });
-                            }
-                        }
-                    }
-
-                    let pending_mic = shared_worker
-                        .mic_pending_pct
-                        .swap(PENDING_NONE, Ordering::AcqRel);
-                    if pending_mic != PENDING_NONE {
-                        let pw = probe_pipewire();
-                        if let Some(src_id) = pw.fosi_source_id {
-                            let _ = set_pw_source_volume(src_id, f64::from(pending_mic) / 100.0);
-                        }
-                    }
-
-                    if !has_pending {
-                        if last_snap.stale_busy
-                            || hotplug.poll_should_refresh(
-                                probe_device_presence_at(Path::new("/sys/class/hidraw")),
-                                last_snap.status.is_some(),
-                            )
-                        {
-                            let probed_presence =
-                                probe_device_presence_at(Path::new("/sys/class/hidraw"));
-                            let mut snap = collect_snapshot(Some(&last_snap), String::new());
-                            snap.vol_cap_warning =
-                                shared_worker.vol_cap_hit.load(Ordering::Acquire);
-                            last_hw = snap.hw_params_text.clone();
-                            hotplug.record_probe(probed_presence, snap.status.is_some());
-                            last_snap = snap.clone();
-                            let w = ui_weak.clone();
-                            let sh = Arc::clone(&shared_worker);
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(app) = w.upgrade() {
-                                    apply_snapshot(&app, snap, &sh);
-                                }
-                            });
-                        } else {
-                            // Diff-gated 1 Hz hw_params polling (pure /proc read, zero subprocesses/HID)
-                            let hp = probe_alsa_hw_params(Path::new("/proc/asound"))
-                                .map(|h| format!("{} {} Hz", h.format, h.rate_hz))
-                                .unwrap_or_else(|| "stream closed".to_string());
-                            if hp != last_hw {
-                                last_hw = hp.clone();
-                                last_snap.hw_params_text = hp.clone();
-                                let w = ui_weak.clone();
-                                let _ = slint::invoke_from_event_loop(move || {
-                                    if let Some(app) = w.upgrade() {
-                                        app.set_hw_params_label(hp.into());
-                                    }
-                                });
-                            }
-                        }
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-        }
-    });
+
+            // MIC Phase 1: claim pending percentage + in-flight marker under lock_state().
+            let claimed_mic = {
+                let _g = shared_worker.lock_state();
+                let mic_due = last_mic_step_at.is_none_or(|t| {
+                    Instant::now().saturating_duration_since(t) >= VOL_TICK_INTERVAL
+                });
+                let peek_mic = shared_worker.mic_pending_pct.load(Ordering::Acquire);
+                if peek_mic != PENDING_NONE && mic_due {
+                    shared_worker
+                        .mic_pending_pct
+                        .store(PENDING_NONE, Ordering::Release);
+                    shared_worker.mic_in_flight.store(true, Ordering::Release);
+                    Some(peek_mic)
+                } else {
+                    None
+                }
+            };
+
+            // MIC Phase 2 & 3: invoke PipeWire outside lock_state(), then commit atomically.
+            if let Some(pending_mic) = claimed_mic {
+                *last_mic_step_at = Some(Instant::now());
+                let pw = probe_pipewire();
+                let res = match pw.fosi_source_id {
+                    Some(src_id) => set_pw_source_volume(src_id, f64::from(pending_mic) / 100.0)
+                        .map_err(|e| format!("Mic volume error: {e}")),
+                    None => Err("PipeWire mic source unavailable".to_string()),
+                };
+                enum MicUiUpdate {
+                    Ok { pct: u8, sync_norm: bool },
+                    Err { msg: String, revert_pct: u8 },
+                }
+                let ui_mic = {
+                    let _g = shared_worker.lock_state();
+                    shared_worker.mic_in_flight.store(false, Ordering::Release);
+                    match res {
+                        Ok(()) => {
+                            shared_worker
+                                .mic_last_pct
+                                .store(pending_mic, Ordering::Release);
+                            let done = shared_worker.mic_pending_pct.load(Ordering::Acquire)
+                                == PENDING_NONE
+                                && !shared_worker.mic_drag_active.load(Ordering::Acquire);
+                            if done {
+                                shared_worker
+                                    .mic_flush_after_drag
+                                    .store(false, Ordering::Release);
+                            }
+                            MicUiUpdate::Ok {
+                                pct: pending_mic,
+                                sync_norm: done,
+                            }
+                        }
+                        Err(msg) => {
+                            eprintln!("fosi-c3-gui: {msg}");
+                            if !shared_worker.mic_drag_active.load(Ordering::Acquire)
+                                && shared_worker.mic_pending_pct.load(Ordering::Acquire)
+                                    == PENDING_NONE
+                            {
+                                shared_worker
+                                    .mic_flush_after_drag
+                                    .store(false, Ordering::Release);
+                            }
+                            let revert_pct = shared_worker.mic_last_pct.load(Ordering::Acquire);
+                            MicUiUpdate::Err { msg, revert_pct }
+                        }
+                    }
+                };
+                let w = ui_weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = w.upgrade() {
+                        match ui_mic {
+                            MicUiUpdate::Ok { pct, sync_norm } => {
+                                app.set_mic_label(format!("{pct}% PW").into());
+                                if sync_norm {
+                                    app.set_mic_norm(f32::from(pct) / 100.0);
+                                }
+                            }
+                            MicUiUpdate::Err { msg, revert_pct } => {
+                                if revert_pct != PENDING_NONE {
+                                    app.set_mic_norm(f32::from(revert_pct) / 100.0);
+                                    app.set_mic_label(format!("{revert_pct}% PW").into());
+                                } else {
+                                    app.set_mic_label("N/A".into());
+                                }
+                                app.set_status_banner(msg.into());
+                            }
+                        }
+                    }
+                });
+            }
+        };
+
+    if let Err(e) = std::thread::Builder::new()
+        .name("hid-worker".into())
+        .spawn(move || {
+            // Initial fetch
+            let init_presence = probe_device_presence_at(Path::new("/sys/class/hidraw"));
+            let init = collect_snapshot(None, String::new());
+            let mut last_snap = init.clone();
+            let mut last_hw = init.hw_params_text.clone();
+            let mut hotplug = HotplugTracker::from_initial(init_presence, init.status.is_some());
+            let mut vol_lock_retries: u8 = 0;
+            let mut last_vol_step_at: Option<Instant> = None;
+            let mut last_mic_step_at: Option<Instant> = None;
+            let w = ui_weak.clone();
+            let sh = Arc::clone(&shared_worker);
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = w.upgrade() {
+                    apply_snapshot(&app, init, &sh);
+                }
+            });
+            loop {
+                let has_pending = shared_worker.vol_pending_raw.load(Ordering::Acquire)
+                    != PENDING_NONE
+                    || shared_worker.mic_pending_pct.load(Ordering::Acquire) != PENDING_NONE;
+                let wait = next_slider_wait(
+                    &shared_worker,
+                    last_vol_step_at,
+                    last_mic_step_at,
+                    Instant::now(),
+                    vol_lock_retries,
+                );
+                match rx.recv_timeout(wait) {
+                    Ok(GuiAction::SliderTick) => {
+                        shared_worker
+                            .slider_wake_queued
+                            .store(false, Ordering::Release);
+                        process_pending_sliders(
+                            &shared_worker,
+                            &ui_weak,
+                            &mut vol_lock_retries,
+                            &mut last_vol_step_at,
+                            &mut last_mic_step_at,
+                        );
+                    }
+                    Ok(action) => {
+                        let banner = handle_action(action, &shared_worker);
+                        let probed_presence =
+                            probe_device_presence_at(Path::new("/sys/class/hidraw"));
+                        let mut snap = collect_snapshot(Some(&last_snap), banner);
+                        snap.vol_cap_warning = shared_worker.vol_cap_hit.load(Ordering::Acquire);
+                        last_hw = snap.hw_params_text.clone();
+                        hotplug.record_probe(probed_presence, snap.status.is_some());
+                        last_snap = snap.clone();
+                        let w = ui_weak.clone();
+                        let sh = Arc::clone(&shared_worker);
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(app) = w.upgrade() {
+                                apply_snapshot(&app, snap, &sh);
+                            }
+                        });
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        process_pending_sliders(
+                            &shared_worker,
+                            &ui_weak,
+                            &mut vol_lock_retries,
+                            &mut last_vol_step_at,
+                            &mut last_mic_step_at,
+                        );
+
+                        if !has_pending {
+                            if last_snap.stale_busy
+                                || hotplug.poll_should_refresh(
+                                    probe_device_presence_at(Path::new("/sys/class/hidraw")),
+                                    last_snap.status.is_some(),
+                                )
+                            {
+                                let probed_presence =
+                                    probe_device_presence_at(Path::new("/sys/class/hidraw"));
+                                let mut snap = collect_snapshot(Some(&last_snap), String::new());
+                                snap.vol_cap_warning =
+                                    shared_worker.vol_cap_hit.load(Ordering::Acquire);
+                                last_hw = snap.hw_params_text.clone();
+                                hotplug.record_probe(probed_presence, snap.status.is_some());
+                                last_snap = snap.clone();
+                                let w = ui_weak.clone();
+                                let sh = Arc::clone(&shared_worker);
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    if let Some(app) = w.upgrade() {
+                                        apply_snapshot(&app, snap, &sh);
+                                    }
+                                });
+                            } else {
+                                // Diff-gated 1 Hz hw_params polling (pure /proc read, zero subprocesses/HID)
+                                let hp = probe_alsa_hw_params(Path::new("/proc/asound"))
+                                    .map(|h| format!("{} {} Hz", h.format, h.rate_hz))
+                                    .unwrap_or_else(|| "stream closed".to_string());
+                                if hp != last_hw {
+                                    last_hw = hp.clone();
+                                    last_snap.hw_params_text = hp.clone();
+                                    let w = ui_weak.clone();
+                                    let _ = slint::invoke_from_event_loop(move || {
+                                        if let Some(app) = w.upgrade() {
+                                            app.set_hw_params_label(hp.into());
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        })
+    {
+        eprintln!("error: failed to spawn hid-worker thread: {e}");
+        std::process::exit(1);
+    }
 
     macro_rules! wire_action {
         ($method:ident, $action:expr) => {{
@@ -1597,7 +2103,9 @@ fn main() {
         ui.on_set_drc(move |idx| {
             let max_lvl = w
                 .upgrade()
-                .map(|app| (app.get_drc_options().row_count().saturating_sub(2)) as u8)
+                .map(|app| {
+                    u8::try_from(app.get_drc_options().row_count().saturating_sub(2)).unwrap_or(4)
+                })
                 .unwrap_or(4);
             if let Some(target) = drc_target_from_index(idx, max_lvl) {
                 let _ = tx.send(GuiAction::SetDrc(target));
@@ -1788,9 +2296,17 @@ fn main() {
                     let msg = match record_s16le_stereo_ram(3, 48_000) {
                         Ok(samples) => match playback_s16le_stereo_ram(&samples, 48_000) {
                             Ok(()) => "Mic check (3s) complete".to_string(),
-                            Err(e) => format!("Playback error: {e}"),
+                            Err(e) => {
+                                let m = format!("Playback error: {e}");
+                                eprintln!("fosi-c3-gui: {m}");
+                                m
+                            }
                         },
-                        Err(e) => format!("Mic record error: {e}"),
+                        Err(e) => {
+                            let m = format!("Mic record error: {e}");
+                            eprintln!("fosi-c3-gui: {m}");
+                            m
+                        }
                     };
                     busy.store(false, Ordering::Release);
                     let _ = slint::invoke_from_event_loop(move || {
@@ -1810,61 +2326,113 @@ fn main() {
 
     {
         let sh = Arc::clone(&shared);
+        let tx = tx.clone();
         ui.on_vol_drag_start(move |v| {
-            let start = sh.vol_last_hw_raw.load(Ordering::Acquire);
-            sh.vol_drag_start_raw.store(start, Ordering::Release);
-            sh.vol_cap_hit.store(false, Ordering::Release);
-            sh.vol_drag_active.store(true, Ordering::Release);
-            if let VolumeAtten::HalfDb(raw) = norm_to_vol_atten(v) {
-                sh.vol_pending_raw.store(raw, Ordering::Release);
-            }
-        });
-    }
-    {
-        let sh = Arc::clone(&shared);
-        ui.on_vol_drag_move(move |v| {
-            if let VolumeAtten::HalfDb(raw) = norm_to_vol_atten(v) {
-                sh.vol_pending_raw.store(raw, Ordering::Release);
+            begin_vol_drag(&sh, v);
+            if sh.vol_pending_raw.load(Ordering::Acquire) != PENDING_NONE {
+                wake_slider(&tx, &sh);
             }
         });
     }
     {
         let sh = Arc::clone(&shared);
         let tx = tx.clone();
+        ui.on_vol_drag_move(move |v| {
+            update_vol_drag(&sh, v);
+            wake_slider(&tx, &sh);
+        });
+    }
+    {
+        let sh = Arc::clone(&shared);
+        let tx = tx.clone();
         ui.on_vol_drag_end(move || {
-            sh.vol_pending_raw.store(PENDING_NONE, Ordering::Release);
-            sh.vol_drag_active.store(false, Ordering::Release);
-            sh.vol_drag_start_raw.store(PENDING_NONE, Ordering::Release);
+            if end_vol_drag(&sh) {
+                wake_slider(&tx, &sh);
+            } else {
+                let _ = tx.send(GuiAction::SyncVolAfterDrag);
+            }
+        });
+    }
+    {
+        let sh = Arc::clone(&shared);
+        let tx = tx.clone();
+        ui.on_vol_drag_cancel(move || {
+            cancel_vol_drag(&sh);
             let _ = tx.send(GuiAction::SyncVolAfterDrag);
         });
     }
     {
         let sh = Arc::clone(&shared);
+        let tx = tx.clone();
+        let w = ui.as_weak();
+        ui.on_vol_step(move |delta| {
+            let Ok(delta_i16) = i16::try_from(delta) else {
+                return;
+            };
+            if let Some((target_raw, hit_cap)) = queue_vol_nudge(&sh, delta_i16) {
+                let target = VolumeAtten::HalfDb(target_raw);
+                if let Some(app) = w.upgrade() {
+                    app.set_vol_cap_warning(hit_cap);
+                    app.set_vol_norm(vol_atten_to_norm(target));
+                    app.set_vol_db_label(format_vol_db_label(target).into());
+                    if hit_cap {
+                        app.set_status_banner(VOL_CAP_WARNING_MSG.into());
+                    }
+                }
+                wake_slider(&tx, &sh);
+            }
+        });
+    }
+    {
+        let sh = Arc::clone(&shared);
+        let tx = tx.clone();
         ui.on_mic_drag_start(move |v| {
-            sh.mic_drag_active.store(true, Ordering::Release);
-            let pct = if v.is_finite() {
-                (v.clamp(0.0, 1.0) * 100.0).round() as u8
-            } else {
-                0
-            };
-            sh.mic_pending_pct.store(pct, Ordering::Release);
+            begin_mic_drag(&sh, v);
+            if sh.mic_pending_pct.load(Ordering::Acquire) != PENDING_NONE {
+                wake_slider(&tx, &sh);
+            }
         });
     }
     {
         let sh = Arc::clone(&shared);
+        let tx = tx.clone();
         ui.on_mic_drag_move(move |v| {
-            let pct = if v.is_finite() {
-                (v.clamp(0.0, 1.0) * 100.0).round() as u8
-            } else {
-                0
-            };
-            sh.mic_pending_pct.store(pct, Ordering::Release);
+            update_mic_drag(&sh, v);
+            wake_slider(&tx, &sh);
         });
     }
     {
         let sh = Arc::clone(&shared);
+        let tx = tx.clone();
         ui.on_mic_drag_end(move || {
-            sh.mic_drag_active.store(false, Ordering::Release);
+            if end_mic_drag(&sh) {
+                wake_slider(&tx, &sh);
+            }
+        });
+    }
+    {
+        let sh = Arc::clone(&shared);
+        let tx = tx.clone();
+        ui.on_mic_drag_cancel(move || {
+            cancel_mic_drag(&sh);
+            let _ = tx.send(GuiAction::Refresh);
+        });
+    }
+    {
+        let sh = Arc::clone(&shared);
+        let tx = tx.clone();
+        let w = ui.as_weak();
+        ui.on_mic_step(move |delta| {
+            let Ok(delta_i16) = i16::try_from(delta) else {
+                return;
+            };
+            if let Some(pct) = queue_mic_nudge(&sh, delta_i16) {
+                if let Some(app) = w.upgrade() {
+                    app.set_mic_norm(f32::from(pct) / 100.0);
+                    app.set_mic_label(format!("{pct}% PW").into());
+                }
+                wake_slider(&tx, &sh);
+            }
         });
     }
     {
@@ -1923,6 +2491,230 @@ mod tests {
             compute_vol_drag_step(0x36, 0x00, 0x40),
             (VolumeAtten::HalfDb(0x36), true)
         );
+    }
+
+    #[test]
+    fn vol_drag_lifecycle_preserves_pending_on_end_and_discards_on_cancel() {
+        let sh = SharedSliderState::new();
+        sh.vol_last_hw_raw.store(0x58, Ordering::Release); // -44.0 dB
+
+        // Grabbing the cap at the current hardware value must NOT queue a redundant HID write.
+        begin_vol_drag(&sh, vol_atten_to_norm(VolumeAtten::HalfDb(0x58)));
+        assert!(sh.vol_drag_active.load(Ordering::Acquire));
+        assert!(!sh.vol_flush_after_drag.load(Ordering::Acquire));
+        assert_eq!(sh.vol_drag_start_raw.load(Ordering::Acquire), 0x58);
+        assert_eq!(sh.vol_pending_raw.load(Ordering::Acquire), PENDING_NONE);
+        assert!(sh.vol_ui_locked());
+
+        // Starting a drag at a different normalized value queues that target immediately.
+        begin_vol_drag(&sh, vol_atten_to_norm(VolumeAtten::HalfDb(0x54)));
+        assert_eq!(sh.vol_drag_start_raw.load(Ordering::Acquire), 0x58);
+        assert_eq!(sh.vol_pending_raw.load(Ordering::Acquire), 0x54);
+
+        update_vol_drag(&sh, vol_atten_to_norm(VolumeAtten::HalfDb(0x50)));
+        assert_eq!(sh.vol_pending_raw.load(Ordering::Acquire), 0x50);
+
+        // Release preserves pending target and start anchor for safe slew flush.
+        assert!(end_vol_drag(&sh));
+        assert!(!sh.vol_drag_active.load(Ordering::Acquire));
+        assert!(sh.vol_flush_after_drag.load(Ordering::Acquire));
+        assert!(sh.vol_ui_locked());
+        assert_eq!(sh.vol_pending_raw.load(Ordering::Acquire), 0x50);
+        assert_eq!(sh.vol_drag_start_raw.load(Ordering::Acquire), 0x58);
+
+        // In-flight worker step keeps flush active and preserves cap anchor even if pending is empty.
+        sh.vol_pending_raw.store(PENDING_NONE, Ordering::Release);
+        sh.vol_in_flight.store(true, Ordering::Release);
+        assert!(end_vol_drag(&sh));
+        assert!(sh.vol_flush_after_drag.load(Ordering::Acquire));
+        assert_eq!(sh.vol_drag_start_raw.load(Ordering::Acquire), 0x58);
+
+        // End with neither pending nor in-flight clears flush and drag start.
+        sh.vol_in_flight.store(false, Ordering::Release);
+        assert!(!end_vol_drag(&sh));
+        assert!(!sh.vol_flush_after_drag.load(Ordering::Acquire));
+        assert_eq!(sh.vol_drag_start_raw.load(Ordering::Acquire), PENDING_NONE);
+        assert!(!sh.vol_ui_locked());
+
+        // Cancel clears every drag flag and pending target.
+        begin_vol_drag(&sh, vol_atten_to_norm(VolumeAtten::HalfDb(0x40)));
+        sh.vol_cap_hit.store(true, Ordering::Release);
+        cancel_vol_drag(&sh);
+        assert!(!sh.vol_drag_active.load(Ordering::Acquire));
+        assert!(!sh.vol_flush_after_drag.load(Ordering::Acquire));
+        assert_eq!(sh.vol_pending_raw.load(Ordering::Acquire), PENDING_NONE);
+        assert_eq!(sh.vol_drag_start_raw.load(Ordering::Acquire), PENDING_NONE);
+        assert!(!sh.vol_cap_hit.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn mic_drag_lifecycle_and_nudge_clamp_and_respect_unknown_last() {
+        assert_eq!(norm_to_mic_pct(f32::NAN), 0);
+        assert_eq!(norm_to_mic_pct(-0.5), 0);
+        assert_eq!(norm_to_mic_pct(1.5), 100);
+        assert_eq!(norm_to_mic_pct(0.754), 75);
+
+        let sh = SharedSliderState::new();
+        assert_eq!(queue_mic_nudge(&sh, 0), None);
+        // No known last pct and no pending target -> refuse blind nudge.
+        assert_eq!(queue_mic_nudge(&sh, 5), None);
+
+        sh.mic_last_pct.store(98, Ordering::Release);
+        assert_eq!(queue_mic_nudge(&sh, 5), Some(100));
+        assert!(sh.mic_flush_after_drag.load(Ordering::Acquire));
+        assert_eq!(queue_mic_nudge(&sh, -120), Some(0));
+
+        // Grabbing the mic cap at the current level does not queue a redundant wpctl write.
+        sh.mic_last_pct.store(50, Ordering::Release);
+        begin_mic_drag(&sh, 0.5);
+        assert!(sh.mic_drag_active.load(Ordering::Acquire));
+        assert!(!sh.mic_flush_after_drag.load(Ordering::Acquire));
+        assert_eq!(sh.mic_pending_pct.load(Ordering::Acquire), PENDING_NONE);
+
+        update_mic_drag(&sh, 0.65);
+        assert_eq!(sh.mic_pending_pct.load(Ordering::Acquire), 65);
+
+        assert!(end_mic_drag(&sh));
+        assert!(!sh.mic_drag_active.load(Ordering::Acquire));
+        assert!(sh.mic_flush_after_drag.load(Ordering::Acquire));
+        assert!(sh.mic_ui_locked());
+
+        // In-flight mic write keeps flush active until worker commits.
+        sh.mic_pending_pct.store(PENDING_NONE, Ordering::Release);
+        sh.mic_in_flight.store(true, Ordering::Release);
+        assert!(end_mic_drag(&sh));
+        sh.mic_in_flight.store(false, Ordering::Release);
+        assert!(!end_mic_drag(&sh));
+
+        cancel_mic_drag(&sh);
+        assert_eq!(sh.mic_pending_pct.load(Ordering::Acquire), PENDING_NONE);
+        assert!(!sh.mic_flush_after_drag.load(Ordering::Acquire));
+        assert!(!sh.mic_ui_locked());
+    }
+
+    #[test]
+    fn wake_slider_coalesces_duplicate_ticks_and_recovers_after_disconnect() {
+        let (tx, rx) = mpsc::channel::<GuiAction>();
+        let sh = SharedSliderState::new();
+        wake_slider(&tx, &sh);
+        wake_slider(&tx, &sh);
+        assert!(matches!(rx.try_recv(), Ok(GuiAction::SliderTick)));
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+        drop(rx);
+        sh.slider_wake_queued.store(false, Ordering::Release);
+        wake_slider(&tx, &sh);
+        assert!(!sh.slider_wake_queued.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn vol_nudge_enforces_bounds_direction_and_per_gesture_cap() {
+        // Zero delta is a no-op.
+        assert_eq!(compute_vol_nudge_target(0x58, 0x58, 0), (0x58, false));
+        // Quieter (-1.0 dB = -2 half-dB) increases attenuation safely up to 0xAA.
+        assert_eq!(compute_vol_nudge_target(0x58, 0x58, -2), (0x5A, false));
+        assert_eq!(compute_vol_nudge_target(0xA9, 0xA9, -10), (0xAA, false));
+        assert_eq!(
+            compute_vol_nudge_target(0x50, 0x50, i16::MIN),
+            (0xAA, false)
+        );
+        // Louder (+1.0 dB = +2 half-dB) decreases attenuation up to +5 dB cap.
+        assert_eq!(compute_vol_nudge_target(0x58, 0x58, 2), (0x56, false));
+        assert_eq!(compute_vol_nudge_target(0x50, 0x58, 4), (0x4E, true));
+        assert_eq!(compute_vol_nudge_target(0x02, 0x04, 10), (0x00, false));
+        assert_eq!(compute_vol_nudge_target(0x58, 0x58, i16::MAX), (0x4E, true));
+
+        let sh = SharedSliderState::new();
+        sh.vol_last_hw_raw.store(0x58, Ordering::Release);
+        assert_eq!(queue_vol_nudge(&sh, 0), None);
+        assert_eq!(queue_vol_nudge(&sh, 6), Some((0x52, false)));
+        assert!(sh.vol_flush_after_drag.load(Ordering::Acquire));
+        assert!(!sh.vol_cap_hit.load(Ordering::Acquire));
+        // Second rapid nudge hits the +5 dB cap (0x58 - 10 = 0x4E).
+        assert_eq!(queue_vol_nudge(&sh, 6), Some((0x4E, true)));
+        assert!(sh.vol_cap_hit.load(Ordering::Acquire));
+        assert_eq!(sh.vol_pending_raw.load(Ordering::Acquire), 0x4E);
+        assert_eq!(sh.vol_drag_start_raw.load(Ordering::Acquire), 0x58);
+
+        // Unlocked nudge resets drag_start to current vol_last_hw_raw and clears vol_cap_hit.
+        sh.vol_flush_after_drag.store(false, Ordering::Release);
+        sh.vol_drag_active.store(false, Ordering::Release);
+        sh.vol_pending_raw.store(PENDING_NONE, Ordering::Release);
+        sh.vol_last_hw_raw.store(0x4E, Ordering::Release);
+        assert_eq!(queue_vol_nudge(&sh, 2), Some((0x4C, false)));
+        assert_eq!(sh.vol_drag_start_raw.load(Ordering::Acquire), 0x4E);
+        assert!(!sh.vol_cap_hit.load(Ordering::Acquire));
+
+        // Locked nudge with PENDING_NONE start anchor falls back to last_hw cleanly.
+        sh.vol_drag_start_raw.store(PENDING_NONE, Ordering::Release);
+        sh.vol_pending_raw.store(PENDING_NONE, Ordering::Release);
+        assert_eq!(queue_vol_nudge(&sh, 2), Some((0x4C, false)));
+        assert_eq!(sh.vol_pending_raw.load(Ordering::Acquire), 0x4C);
+        // Locked nudge with explicit start anchor preserves anchor (0x58 cap -> 0x4E).
+        sh.vol_drag_start_raw.store(0x58, Ordering::Release);
+        sh.vol_last_hw_raw.store(0x52, Ordering::Release);
+        sh.vol_pending_raw.store(0x52, Ordering::Release);
+        assert_eq!(queue_vol_nudge(&sh, 6), Some((0x4E, true)));
+    }
+
+    #[test]
+    fn should_rearm_vol_error_only_retries_lock_busy_below_cap() {
+        let busy = fosi_c3_core::hid::HidError::LockBusy(PathBuf::from("/run/lock"));
+        assert!(should_rearm_vol_error(&busy, 0));
+        assert!(should_rearm_vol_error(&busy, VOL_MAX_LOCK_RETRIES - 1));
+        assert!(!should_rearm_vol_error(&busy, VOL_MAX_LOCK_RETRIES));
+        assert!(!should_rearm_vol_error(
+            &fosi_c3_core::hid::HidError::Disconnected,
+            0
+        ));
+    }
+
+    #[test]
+    fn next_slider_wait_wakes_immediately_then_paces_to_tick_interval() {
+        let sh = SharedSliderState::new();
+        sh.vol_last_hw_raw.store(0x58, Ordering::Release);
+        let now = Instant::now();
+        assert_eq!(
+            next_slider_wait(&sh, None, None, now, 0),
+            Duration::from_secs(1)
+        );
+        // Upward step fires immediately when idle, then paces to tick interval.
+        sh.vol_pending_raw.store(0x50, Ordering::Release);
+        assert_eq!(next_slider_wait(&sh, None, None, now, 0), Duration::ZERO);
+        let recent = now - Duration::from_millis(20);
+        assert_eq!(
+            next_slider_wait(&sh, Some(recent), None, now, 0),
+            Duration::from_millis(46)
+        );
+        // Downward step bypasses pacing when retries == 0, backs off when LockBusy retrying.
+        sh.vol_pending_raw.store(0x60, Ordering::Release);
+        assert_eq!(
+            next_slider_wait(&sh, Some(recent), None, now, 0),
+            Duration::ZERO
+        );
+        assert_eq!(
+            next_slider_wait(&sh, Some(recent), None, now, 1),
+            Duration::from_millis(46)
+        );
+        // Equal-to-hw value does NOT bypass pacing.
+        sh.vol_pending_raw.store(0x58, Ordering::Release);
+        assert_eq!(
+            next_slider_wait(&sh, Some(recent), None, now, 0),
+            Duration::from_millis(46)
+        );
+
+        sh.vol_pending_raw.store(PENDING_NONE, Ordering::Release);
+        sh.mic_pending_pct.store(50, Ordering::Release);
+        assert_eq!(next_slider_wait(&sh, None, None, now, 0), Duration::ZERO);
+        let mic_paced = next_slider_wait(&sh, None, Some(recent), now, 0);
+        assert_eq!(mic_paced, Duration::from_millis(46));
+    }
+
+    #[test]
+    fn format_vol_db_label_formats_mute_and_half_db() {
+        assert_eq!(format_vol_db_label(VolumeAtten::Mute), "MUTE");
+        assert_eq!(format_vol_db_label(VolumeAtten::HalfDb(0x58)), "-44.0 dB");
+        assert_eq!(format_vol_db_label(VolumeAtten::HalfDb(0x01)), "-0.5 dB");
     }
 
     #[test]
@@ -2355,7 +3147,14 @@ mod tests {
         assert_eq!(ui.get_vol_db_label().as_str(), "-33.0 dB");
         assert_eq!(ui.get_mic_label().as_str(), "55% PW");
         assert_eq!(shared.vol_last_hw_raw.load(Ordering::Acquire), 0xAA);
+        assert_eq!(shared.mic_last_pct.load(Ordering::Acquire), PENDING_NONE);
         assert!(!ui.get_peq_clipping());
+
+        // Flush locks also guard labels after finger release until worker finishes.
+        shared.vol_drag_active.store(false, Ordering::Release);
+        shared.mic_drag_active.store(false, Ordering::Release);
+        shared.vol_flush_after_drag.store(true, Ordering::Release);
+        shared.mic_flush_after_drag.store(true, Ordering::Release);
 
         // Mic mute alone must NOT turn output accent red when playback volume is active.
         assert_eq!(
@@ -2438,6 +3237,10 @@ mod tests {
         assert!(ui.get_comms_clarity_active());
         assert_eq!(ui.get_profile_names().row_count(), 1);
         assert_eq!(ui.get_selected_profile_index(), 0);
+        assert_eq!(shared.mic_last_pct.load(Ordering::Acquire), 80);
+        // Labels stay locked while flush_after_drag is active.
+        assert_eq!(ui.get_vol_db_label().as_str(), "-33.0 dB");
+        assert_eq!(ui.get_mic_label().as_str(), "55% PW");
 
         // UAC 1.0 with None FW 1.6.2 fields (e.g. FW 1.4) keeps controls disabled.
         let u1_none_snap = Snapshot {
@@ -2467,6 +3270,71 @@ mod tests {
         assert!(!ui.get_has_work_snapshot());
         assert!(!ui.get_comms_clarity_active());
         assert_eq!(ui.get_selected_profile_index(), -1);
+
+        // UAC 2.0 with fosi_source_available=true must NOT expose mic or store mic_last_pct.
+        let mut u2_with_src = Snapshot {
+            status: Some(gui_test_status("UAC2.0", false, VolumeAtten::HalfDb(40))),
+            bands: vec![],
+            hw_params_text: "S32_LE 96000 Hz".into(),
+            fosi_source_available: true,
+            fosi_source_volume: Some(0.6),
+            report: DoctorReport {
+                schema_version: 1,
+                grade: "A".into(),
+                calls_grade: "A".into(),
+                music_grade: "A".into(),
+                items: vec![],
+            },
+            banner: String::new(),
+            vol_cap_warning: false,
+            stale_busy: false,
+            profile_names: vec![],
+            has_work_snapshot: false,
+            comms_clarity_active: false,
+        };
+        apply_snapshot(&ui, u2_with_src.clone(), &shared);
+        assert!(!ui.get_fosi_source_available());
+        assert_eq!(shared.mic_last_pct.load(Ordering::Acquire), PENDING_NONE);
+
+        // UAC 1.0 without fosi_source_available must also clear mic_last_pct.
+        u2_with_src.status = Some(gui_test_status("UAC1.0", false, VolumeAtten::HalfDb(40)));
+        u2_with_src.fosi_source_available = false;
+        apply_snapshot(&ui, u2_with_src, &shared);
+        assert!(!ui.get_fosi_source_available());
+        assert_eq!(shared.mic_last_pct.load(Ordering::Acquire), PENDING_NONE);
+
+        // Offline snapshot must preserve labels while locked, and overwrite when unlocked.
+        let offline = Snapshot {
+            status: None,
+            bands: vec![],
+            hw_params_text: "stream closed".into(),
+            fosi_source_available: false,
+            fosi_source_volume: None,
+            report: DoctorReport {
+                schema_version: 1,
+                grade: "D".into(),
+                calls_grade: "D".into(),
+                music_grade: "D".into(),
+                items: vec![],
+            },
+            banner: String::new(),
+            vol_cap_warning: false,
+            stale_busy: false,
+            profile_names: vec![],
+            has_work_snapshot: false,
+            comms_clarity_active: false,
+        };
+        ui.set_vol_db_label("-20.0 dB".into());
+        ui.set_mic_label("40% PW".into());
+        apply_snapshot(&ui, offline.clone(), &shared);
+        assert_eq!(ui.get_vol_db_label().as_str(), "-20.0 dB");
+        assert_eq!(ui.get_mic_label().as_str(), "40% PW");
+
+        shared.vol_flush_after_drag.store(false, Ordering::Release);
+        shared.mic_flush_after_drag.store(false, Ordering::Release);
+        apply_snapshot(&ui, offline, &shared);
+        assert_eq!(ui.get_vol_db_label().as_str(), "—");
+        assert_eq!(ui.get_mic_label().as_str(), "Offline");
         assert_eq!(voice_mode_from_index(3), Some(VoiceMode::Male));
         assert_eq!(voice_mode_from_index(99), None);
         assert_eq!(drc_target_from_index(0, 4), Some(None));

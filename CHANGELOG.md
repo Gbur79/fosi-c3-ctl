@@ -1,5 +1,19 @@
 # Changelog
 
+## [Unreleased]
+### Fixed & Hardened
+- **GUI `VOL` & `MIC` Sliders and Wayland Safety (`fosi-c3-gui`, `main.slint`):**
+  - Replaced the up-to-1 s idle sleep latency with coalesced `GuiAction::SliderTick` worker wakeups (`wake_slider`, `next_slider_wait`), keeping immediate first ticks and immediate downward drops (`peek_vol > last_hw` when `vol_lock_retries == 0`) while pacing upward slew to `66 ms` (`+1.0 dB/tick`) and capping each gesture to `+5.0 dB`.
+  - Linearized slider transitions via `state_mu` and `vol_in_flight` / `mic_in_flight` claim/I/O/commit phases so quick releases flush cleanly without dropping targets or losing the `+5.0 dB` cap anchor; `begin_vol_drag` / `begin_mic_drag` skip redundant HID / `wpctl` writes when grabbing at the current value.
+  - Prevented accidental Wayland focus-click volume jumps by requiring left-button grabs on the draggable fader cap (`over-cap` + `grab-offset`, `grab`/`grabbing` cursor), separating `PointerEventKind.cancel` from `up`, keeping `TouchArea` enabled while dragging across unplugs, and rejecting scroll events mid-drag.
+  - Added mouse-wheel scroll control and `−`/`+` nudge buttons (`±1.0 dB` on `VOL`, `±5%` on `MIC`), a fixed-height `14px` cap-warning slot (`"Cap +5 dB/drag"`) to prevent mid-drag track jumps, `ActionBtn` `vertical-stretch: 0`, pre-I/O drag cancellation on `Safe Drop`, bounded `LockBusy` retry backoff, explicit `wrote_hw` gating for `record_stamp("vol")`, and `MIC` error UI revert.
+  - Closed Priority 2 GUI silent-error gaps (`record_stamp`, detached `spawn_restart_after_update` with `Stdio::null()` + `process_group(0)`, named fail-closed `hid-worker`, `update-check` / `mic-check` / mutex-poison logging, `restart_queued` guard on `quit_event_loop()`, `u8::try_from` DRC option cast).
+- **CLI Priority 2 Audit (`fosi-c3` — `80d701d`):** Added POSIX `--` end-of-options separator, extra-arg rejection, fail-closed `supports_dry_run`, `--json` error envelopes on `game`/`uac`/`pipewire`, bounded `read_apo_file_bounded` for `eq import`, and `pw-hybrid` `NO-DOUBLE-EQ` reorder (`set_eq_enabled(false)` before config write).
+
+### Audit Status
+- Priority 1 & Priority 2 audits complete (`hid.rs`, `pipewire_hygiene.rs`, `update.rs`, `proto.rs`, `exec.rs`, `fosi-c3` CLI, `fosi-c3-gui`, `main.slint`).
+- Pending audit: Priority 3 lower-risk modules (`doctor.rs`, `audio.rs`, `peq.rs`, `icon.rs`, `peq_plot.rs`, `flight.rs`, `reducer.rs`).
+
 ## [0.3.4] - 2026-12-24
 ### Fixed & Hardened
 - **Sysfs Hotplug / Power-On Detection (`fosi-c3-core::hid`, `fosi-c3-tray`, `fosi-c3-gui`):** Added pure sysfs `DevicePresence` / `probe_device_presence_at` and `HotplugTracker` (zero `/dev/hidraw` opens, zero USB I/O, zero subprocesses; `MultipleDevices -> None`; bounded `MAX_CONNECT_RETRIES = 3` for `udev` `uaccess` ACL timing races; `record_probe(None, true)` guard against async disconnect swallow). Wired into both `fosi-c3-tray` (guarded by `!switch_busy`) and `fosi-c3-gui` (pre-probe presence linearization) so powering on, unplugging, or externally switching UAC mode updates the tray icon and GUI immediately even while ALSA stays `idle`.

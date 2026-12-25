@@ -178,6 +178,7 @@ component ActionBtn inherits Rectangle {
     callback clicked();
 
     height: 28px;
+    vertical-stretch: 0;
     border-radius: 5px;
     border-width: 1px;
     opacity: root.enabled ? 1.0 : 0.45;
@@ -321,9 +322,13 @@ export component MainWindow inherits Window {
     callback vol-drag-start(float);
     callback vol-drag-move(float);
     callback vol-drag-end();
+    callback vol-drag-cancel();
+    callback vol-step(int);
     callback mic-drag-start(float);
     callback mic-drag-move(float);
     callback mic-drag-end();
+    callback mic-drag-cancel();
+    callback mic-step(int);
     callback switch-uac(bool);
     callback work-call-mode();
     callback work-call-comms-clarity();
@@ -739,20 +744,46 @@ export component MainWindow inherits Window {
                                     }
 
                                     vol-touch := TouchArea {
+                                        enabled: root.connected || self.dragging;
+                                        property <bool> dragging: false;
+                                        private property <length> grab-offset: 14px;
+                                        private property <length> travel: max(1px, self.height - 28px);
+                                        private property <length> cap-y: (1.0 - root.vol-norm) * max(0px, self.height - 28px);
+                                        private property <bool> over-cap: self.mouse-y >= self.cap-y - 6px && self.mouse-y <= self.cap-y + 34px;
+                                        mouse-cursor: !root.connected ? default : (self.dragging ? grabbing : (self.over-cap ? grab : default));
                                         pointer-event(ev) => {
-                                            if ev.kind == PointerEventKind.down {
-                                                let n = clamp(1.0 - (self.mouse-y / self.height), 0.0, 1.0);
-                                                root.vol-norm = n;
-                                                root.vol-db-label = Math.round(((n - 1.0) * 85.0) * 2.0) / 2.0 + " dB";
-                                                root.vol-drag-start(n);
-                                            } else if ev.kind == PointerEventKind.move && self.pressed {
-                                                let n = clamp(1.0 - (self.mouse-y / self.height), 0.0, 1.0);
+                                            if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left && root.connected {
+                                                if self.over-cap {
+                                                    self.grab-offset = self.mouse-y - self.cap-y;
+                                                    self.dragging = true;
+                                                    root.vol-drag-start(root.vol-norm);
+                                                }
+                                            } else if ev.kind == PointerEventKind.move && self.dragging && self.pressed {
+                                                let n = clamp(1.0 - ((self.mouse-y - self.grab-offset) / self.travel), 0.0, 1.0);
                                                 root.vol-norm = n;
                                                 root.vol-db-label = Math.round(((n - 1.0) * 85.0) * 2.0) / 2.0 + " dB";
                                                 root.vol-drag-move(n);
-                                            } else if ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel {
+                                            } else if ev.kind == PointerEventKind.up && self.dragging && ev.button == PointerEventButton.left {
+                                                self.dragging = false;
                                                 root.vol-drag-end();
+                                            } else if ev.kind == PointerEventKind.cancel && self.dragging {
+                                                self.dragging = false;
+                                                root.vol-drag-cancel();
                                             }
+                                        }
+                                        scroll-event(ev) => {
+                                            if !root.connected || self.dragging {
+                                                return reject;
+                                            }
+                                            if ev.delta-y > 0px {
+                                                root.vol-step(2);
+                                                return accept;
+                                            }
+                                            if ev.delta-y < 0px {
+                                                root.vol-step(-2);
+                                                return accept;
+                                            }
+                                            return reject;
                                         }
                                     }
                                 }
@@ -762,11 +793,35 @@ export component MainWindow inherits Window {
                                     color: root.vol-cap-warning ? #F59E0B : root.accent-color;
                                     horizontal-alignment: center;
                                 }
-                                if root.vol-cap-warning: Text {
-                                    text: "Safe cap +5 dB";
+                                Text {
+                                    height: 14px;
+                                    vertical-stretch: 0;
+                                    text: root.vol-cap-warning ? "Cap +5 dB/drag" : "";
                                     font-size: 8px;
                                     color: #F59E0B;
                                     horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                HorizontalLayout {
+                                    height: 22px;
+                                    vertical-stretch: 0;
+                                    spacing: 4px;
+                                    ActionBtn {
+                                        height: 22px;
+                                        horizontal-stretch: 1;
+                                        text: "−";
+                                        enabled: root.connected;
+                                        tooltip-text: "-1.0 dB";
+                                        clicked => { root.vol-step(-2); }
+                                    }
+                                    ActionBtn {
+                                        height: 22px;
+                                        horizontal-stretch: 1;
+                                        text: "+";
+                                        enabled: root.connected;
+                                        tooltip-text: "+1.0 dB (max +5 dB/gesture)";
+                                        clicked => { root.vol-step(2); }
+                                    }
                                 }
                             }
 
@@ -829,21 +884,46 @@ export component MainWindow inherits Window {
                                     }
 
                                     mic-touch := TouchArea {
-                                        enabled: root.is-uac1 && root.fosi-source-available;
+                                        enabled: (root.is-uac1 && root.fosi-source-available) || self.dragging;
+                                        property <bool> dragging: false;
+                                        private property <length> grab-offset: 14px;
+                                        private property <length> travel: max(1px, self.height - 28px);
+                                        private property <length> cap-y: (1.0 - root.mic-norm) * max(0px, self.height - 28px);
+                                        private property <bool> over-cap: self.mouse-y >= self.cap-y - 6px && self.mouse-y <= self.cap-y + 34px;
+                                        mouse-cursor: !(root.is-uac1 && root.fosi-source-available) ? default : (self.dragging ? grabbing : (self.over-cap ? grab : default));
                                         pointer-event(ev) => {
-                                            if ev.kind == PointerEventKind.down {
-                                                let n = clamp(1.0 - (self.mouse-y / self.height), 0.0, 1.0);
-                                                root.mic-norm = n;
-                                                root.mic-label = Math.round(n * 100.0) + "% PW";
-                                                root.mic-drag-start(n);
-                                            } else if ev.kind == PointerEventKind.move && self.pressed {
-                                                let n = clamp(1.0 - (self.mouse-y / self.height), 0.0, 1.0);
+                                            if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left && root.is-uac1 && root.fosi-source-available {
+                                                if self.over-cap {
+                                                    self.grab-offset = self.mouse-y - self.cap-y;
+                                                    self.dragging = true;
+                                                    root.mic-drag-start(root.mic-norm);
+                                                }
+                                            } else if ev.kind == PointerEventKind.move && self.dragging && self.pressed {
+                                                let n = clamp(1.0 - ((self.mouse-y - self.grab-offset) / self.travel), 0.0, 1.0);
                                                 root.mic-norm = n;
                                                 root.mic-label = Math.round(n * 100.0) + "% PW";
                                                 root.mic-drag-move(n);
-                                            } else if ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel {
+                                            } else if ev.kind == PointerEventKind.up && self.dragging && ev.button == PointerEventButton.left {
+                                                self.dragging = false;
                                                 root.mic-drag-end();
+                                            } else if ev.kind == PointerEventKind.cancel && self.dragging {
+                                                self.dragging = false;
+                                                root.mic-drag-cancel();
                                             }
+                                        }
+                                        scroll-event(ev) => {
+                                            if !(root.is-uac1 && root.fosi-source-available) || self.dragging {
+                                                return reject;
+                                            }
+                                            if ev.delta-y > 0px {
+                                                root.mic-step(5);
+                                                return accept;
+                                            }
+                                            if ev.delta-y < 0px {
+                                                root.mic-step(-5);
+                                                return accept;
+                                            }
+                                            return reject;
                                         }
                                     }
                                 }
@@ -852,6 +932,33 @@ export component MainWindow inherits Window {
                                     font-size: 9px;
                                     color: (root.is-uac1 && root.fosi-source-available) ? #22C55E : #64748B;
                                     horizontal-alignment: center;
+                                }
+                                Text {
+                                    height: 14px;
+                                    vertical-stretch: 0;
+                                    text: "";
+                                    font-size: 8px;
+                                }
+                                HorizontalLayout {
+                                    height: 22px;
+                                    vertical-stretch: 0;
+                                    spacing: 4px;
+                                    ActionBtn {
+                                        height: 22px;
+                                        horizontal-stretch: 1;
+                                        text: "−";
+                                        enabled: root.is-uac1 && root.fosi-source-available;
+                                        tooltip-text: "-5% PW mic";
+                                        clicked => { root.mic-step(-5); }
+                                    }
+                                    ActionBtn {
+                                        height: 22px;
+                                        horizontal-stretch: 1;
+                                        text: "+";
+                                        enabled: root.is-uac1 && root.fosi-source-available;
+                                        tooltip-text: "+5% PW mic";
+                                        clicked => { root.mic-step(5); }
+                                    }
                                 }
                             }
                         }
